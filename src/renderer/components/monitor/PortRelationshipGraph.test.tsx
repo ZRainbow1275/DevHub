@@ -105,7 +105,10 @@ describe('PortRelationshipGraph data builder', () => {
       .sort()
 
     expect(graph.portCount).toBe(2)
-    expect(portNodeIds).toEqual(['port-3000-4242', 'port-5432-9393'])
+    expect(portNodeIds).toEqual([
+      'port-3000-4242-TCP-127.0.0.1%3A3000',
+      'port-5432-9393-TCP-127.0.0.1%3A5432'
+    ])
   })
 
   it('marks the real port to process relation as owns', () => {
@@ -117,14 +120,14 @@ describe('PortRelationshipGraph data builder', () => {
       PORT_RELATIONSHIP_DEPTH_MAX,
     )
 
-    const ownsEdge = graph.edges.find((edge) => edge.id === 'edge-port-3000-4242-process-4242')
+    const ownsEdge = graph.edges.find((edge) => edge.id === 'edge-port-3000-4242-TCP-127.0.0.1%3A3000-process-4242')
     const ownsEdgeData = requireEdgeData(ownsEdge)
 
     expect(ownsEdgeData.relationshipKind).toBe('owns')
     expect(ownsEdgeData.edgeType).toBe('port-binds-process')
     expect(ownsEdgeData.sourceKind).toBe('port')
     expect(ownsEdgeData.targetKind).toBe('process')
-    expect(ownsEdge?.source).toBe('port-3000-4242')
+    expect(ownsEdge?.source).toBe('port-3000-4242-TCP-127.0.0.1%3A3000')
     expect(ownsEdge?.target).toBe('process-4242')
   })
 
@@ -146,7 +149,7 @@ describe('PortRelationshipGraph data builder', () => {
     expect(remoteNode.id).toBe('remote-93-184-216-34-443')
     expect(remoteNode.data.remoteAddress).toBe('93.184.216.34:443')
     expect(connectsEdges).toHaveLength(1)
-    expect(connectsEdges[0]?.source).toBe('port-443-4242')
+    expect(connectsEdges[0]?.source).toBe('port-443-4242-TCP-127.0.0.1%3A51000')
     expect(connectsEdges[0]?.target).toBe('remote-93-184-216-34-443')
     expect(connectsEdgeData.edgeType).toBe('port-external')
     expect(connectsEdgeData.remoteAddress).toBe('93.184.216.34:443')
@@ -179,5 +182,22 @@ describe('PortRelationshipGraph data builder', () => {
     expect(isConcreteRemoteAddress('0.0.0.0:0')).toBe(false)
     expect(isConcreteRemoteAddress('[::]:0')).toBe(false)
     expect(isConcreteRemoteAddress('93.184.216.34:443')).toBe(true)
+  })
+
+  it('keeps same-number owners, protocols, and local addresses as distinct nodes', () => {
+    const duplicateNumber = {
+      ...listeningPortFixture,
+      protocol: 'UDP' as const,
+      localAddress: '0.0.0.0:3000'
+    }
+    const graph = buildFlowData([processFixture], [listeningPortFixture, duplicateNumber], [], '')
+    const portNodes = graph.nodes.filter(node => node.type === 'flowPort')
+
+    expect(portNodes).toHaveLength(2)
+    expect(new Set(portNodes.map(node => node.id)).size).toBe(2)
+    expect(portNodes.map(node => node.data)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ port: 3000, pid: 4242, protocol: 'TCP', localAddress: '127.0.0.1:3000' }),
+      expect.objectContaining({ port: 3000, pid: 4242, protocol: 'UDP', localAddress: '0.0.0.0:3000' })
+    ]))
   })
 })

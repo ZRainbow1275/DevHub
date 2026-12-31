@@ -1,14 +1,18 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID, createHash } from 'node:crypto'
-import { cp, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { osNotificationTestRequestSchema, osNotificationTestResultSchema } from '@shared/schemas/notification'
+import { DEVHUB_APP_ID } from '../utils/appIcon'
+import { cp, mkdir, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, type Dirent } from 'node:fs'
 import { freemem, hostname, tmpdir, totalmem, userInfo } from 'node:os'
 import { createServer, type Server, type Socket } from 'node:net'
 import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { pathToFileURL } from 'node:url'
 import { deflateRawSync } from 'node:zlib'
-import { app, BrowserWindow, clipboard, screen, session, shell, type BrowserWindowConstructorOptions, type ProcessMetric, type Session, type WebContents } from 'electron'
+import { app, BrowserWindow, clipboard, screen, session, type BrowserWindowConstructorOptions, type ProcessMetric, type Rectangle, type Session, type WebContents } from 'electron'
+import { isDevObservabilityEnabled } from '../ipc/devObservabilityHandlers'
 import Store from 'electron-store'
 import matter from 'gray-matter'
 import { load as loadYaml } from 'js-yaml'
@@ -53,6 +57,7 @@ import {
   commandRegisterOsProtocolResultSchema,
   commandResolvedUriSchema,
   commandResolveUriRequestSchema,
+  createPopoutPresentationKey,
   customCommandListResponseSchema,
   customCommandSaveResultSchema,
   customCommandSchema,
@@ -123,8 +128,10 @@ import {
   fusedSignalSchema,
   graphExportRequestSchema,
   graphSaveSnapshotRequestSchema,
+  graphSliceSchema,
   injectActionSchema,
   monitorPopoutLayoutSchema,
+  monitorPopoutSnapshotStreamSchema,
   monitorPopoutSchema,
   monitorSnapshotSchema,
   monitorToolSchema,
@@ -140,6 +147,28 @@ import {
   permissionCheckResultSchema,
   permissionConfigurePolicyResponseSchema,
   permissionExpiryStreamPayloadSchema,
+  profileActivateRequestSchema,
+  profileChangedEventSchema,
+  profileDeleteRequestSchema,
+  profileDeleteResultSchema,
+  profileGetActiveRequestSchema,
+  profileGetRequestSchema,
+  profileL1StatusSchema,
+  profileL1UnlockRequestSchema,
+  profileLaunchRequestSchema,
+  profileListRequestSchema,
+  profileSafetySummaryRequestSchema,
+  tabSessionSchema,
+  tabGroupSchema,
+  tabGroupDeleteRequestSchema,
+  tabGetRequestSchema,
+  tabDeleteRequestSchema,
+  tabReorderRequestSchema,
+  tabCaptureCurrentRequestSchema,
+  tabRelaunchRequestSchema,
+  tabBatchRelaunchRequestSchema,
+  tabBatchEstimateSchema,
+  tabRecoverableResponseSchema,
   progressDataPointSchema,
   permissionGrantSchema,
   permissionListActiveResponseSchema,
@@ -150,14 +179,15 @@ import {
   permissionRevokeResponseSchema,
   permissionTtlGrantSchema,
   popoutBridgeMessageSchema,
+  popoutTargetSchema,
   popoutScreenEventSchema,
   popoutThemeSyncPayloadSchema,
+  popoutWindowControlRequestSchema,
+  popoutWindowControlResponseSchema,
   portPopoutBatchRequestSchema,
   portPopoutBatchResponseSchema,
   portPopoutCloseRequestSchema,
   portPopoutCloseResponseSchema,
-  portPopoutDemoteRequestSchema,
-  portPopoutDemoteResponseSchema,
   portPopoutListResponseSchema,
   portPopoutOpenRequestSchema,
   portPopoutOpenResponseSchema,
@@ -176,9 +206,19 @@ import {
   processTreemapDataRequestSchema,
   processViewModeSetRequestSchema,
   processViewModeSetResultSchema,
+  createPortDetailTargetKey,
+  portTargetResolutionRequestSchema,
+  portTargetResolutionResultSchema,
+  windowTargetResolutionRequestSchema,
+  windowTargetResolutionResultSchema,
+  windowExactTargetSchema,
   popoutCreateRequestSchema,
+  parseAiTaskPopoutTarget,
   panelPopoutSurfaceSchema,
+  popoutSingletonSurfaceSchema,
   r8ContractOnlyResponseSchema,
+  sanitizeBrowserPopoutForPersistence,
+  serializePopoutLegacyTargetId,
   r8NotificationSchema,
   recordingExportAsciinemaRequestSchema,
   recordingExportZipRequestSchema,
@@ -213,6 +253,7 @@ import {
   skillLoadErrorSchema,
   skillListStreamPayloadSchema,
   skillSchema,
+  skillGetResultSchema,
   skillTemplateSchema,
   skillValidationResultSchema,
   STATUSBAR_LIMITS,
@@ -332,7 +373,12 @@ import {
 } from '@shared/schemas/r8-runtime'
 import { THEME_DECORATION_KIND_VALUES, type ThemeOption } from '@shared/types'
 import { getPaletteDisplayName } from '@shared/theme-display-names'
-import { PORT_POPOUT_LIMITS, type AITask, type AIToolType } from '@shared/types-extended'
+import {
+  isAIWorkingTask,
+  PORT_POPOUT_LIMITS,
+  type AITask,
+  type AIToolType
+} from '@shared/types-extended'
 import {
   R8_FEATURE_FLAGS,
   assertFeatureFlagRegistry,
@@ -347,18 +393,42 @@ import type { AppStore } from '../store/AppStore'
 import { NodeWindowManagerAdapter } from './integrations/NodeWindowManagerAdapter'
 import { NutJsAdapter } from './integrations/NutJsAdapter'
 import { CLIOutputParser } from './cli-parser'
+import type { CliToolName } from './cli-parser/IParser'
+import {
+  MANAGED_TERMINAL_START_TIME_TOLERANCE_MS,
+  toolTypeToCliParserTool,
+  type AISessionInventoryHint
+} from './AITaskTracker'
+import type { StateFlipLogEntry } from '@shared/schemas/ai-detection-r9'
 import { CursorCopilotDetector } from './cli-parser/CursorCopilotDetector'
 import { ShimRegistry, type ShimTool } from './shim'
 import type { SharedMonitorRuntime } from '../ipc/runtimeBundle'
+import { buildSystemResourceStatusTiles } from '@shared/system-resource-metrics'
+import { ProcessGenerationMismatchError, ProcessGenerationMissingError } from './SystemProcessScanner'
+import { readWin32ProcessStartedAt } from './integrations/Win32ProcessTime'
 import { CsvFileWatcher, CsvParser, CsvTaskDriver, type CsvFileGroup, type CsvFileWatcherEvent, type RuntimeCsvTaskRow } from './csv'
 import { PythonScriptManager } from './csv-launcher'
 import { CsvFileLockService } from './csv-lock'
 import { RecordingService } from './recording'
 import { auditLogger, type AuditEntry, type AuditResult } from './AuditLogger'
+import {
+  consoleReadRequestSchema,
+  launchSpecSchema,
+  managedTerminalCreateRequestSchema,
+  managedTerminalCreateResultSchema,
+  managedTerminalResumeCodexRequestSchema,
+  type LaunchResult,
+  type LaunchSpec,
+  type ManagedTerminalExitEvent,
+  type ManagedTerminalOutputEvent,
+  type ManagedTerminalSessionRequest,
+  type ManagedTerminalSession
+} from '@shared/schemas/external-terminal'
 import { FlowBuilder, GraphService, GraphSnapshotter, type GraphSnapshotterRunResult } from './graph'
 import { SignalContributionTracker } from './detection/SignalContributionTracker'
 import { SignalFusion } from './detection/SignalFusion'
 import { DEFAULT_WEIGHT_PROFILES, coerceWeightProfileId, createWeightProfile } from './detection/WeightProfile'
+import { RequestContinueScheduler, buildGateInputsFromSamples, type RequestContinueGateInputs, type RequestContinueSample } from './detection/RequestContinueScheduler'
 import { StateMachineCoordinator } from './state'
 import { DiagnosticExplainService, MisreportLogger, WeightAdjuster } from './feedback'
 import { getUnifiedNotificationService, type UnifiedNotificationService } from './notification'
@@ -366,11 +436,20 @@ import { SQLiteTaskQueueStore, StoreBackedTaskQueueService, type QueueStorageBac
 import { DagOrchestrator, type DagOrchestratorBuildInput } from './dag'
 import { StatusAggregator } from './StatusAggregator'
 import { CustomSvgStore } from './CustomSvgStore'
-import { PopoutPositionStore } from './PopoutPositionStore'
-import { WatchdogActionExecutor, WatchdogEngine, WatchdogHeartbeatCollector, type PidLivenessState, type WatchdogActionExecutionResult, type WatchdogCollectorSourceConfig, type WatchdogStore } from './watchdog'
+import { WatchdogActionExecutor, WatchdogEngine, WatchdogHeartbeatCollector, type PidLivenessState, type WatchdogActionExecutionResult, type WatchdogCollectorSourceConfig, type WatchdogInstance, type WatchdogStore } from './watchdog'
 import { WatchdogSupervisor, type WatchdogSupervisorStore } from './watchdog-supervisor'
+import { ExternalTerminalLauncher } from './launcher/ExternalTerminalLauncher'
+import { ManagedTerminalService } from './terminal/ManagedTerminalService'
+import { ProfileStore } from './profile/ProfileStore'
+import { ProfileService, ProfileL1UnlockStore } from './profile/ProfileService'
+import { TabSessionStore } from './tab-session/TabSessionStore'
+import { TabCaptureService } from './tab-session/TabCaptureService'
+import { TabBatchExecutor, type RunningInstanceMatch } from './tab-session/TabBatchExecutor'
+import { ConsoleBridgeClient } from './console-bridge/ConsoleBridgeClient'
 import { AppLifecycle } from './AppLifecycle'
+import { sanitizeLegacyPopoutPositionStore } from './PopoutPositionStore'
 import { DirtyStateScanner, RecoveryProbe, RecoveryStrategy, defaultRecoveryBootId } from './recovery'
+import { resolveDevhubIconPath } from '../utils/appIcon'
 import {
   InjectService,
   InjectFirstTimeConfirmRepository,
@@ -399,6 +478,11 @@ import {
   injectResolveTargetInputSchema,
   injectStrictModeConfigSchema,
   injectWhitelistEntrySchema,
+  requestContinueConfigSchema,
+  requestContinueArmRequestSchema,
+  requestContinueConfigSetRequestSchema,
+  requestContinueDisarmRequestSchema,
+  requestContinueSchedulerStreamPayloadSchema,
   type InjectCountdownConfig,
   type InjectCountdownControlRequest,
   type InjectCountdownStreamPayload,
@@ -409,7 +493,8 @@ import {
   type InjectTool,
   type InjectWhitelistDuration,
   type InjectWhitelistEntry,
-  type InjectWhitelistScope
+  type InjectWhitelistScope,
+  type RequestContinueConfig
 } from '@shared/schemas/inject'
 import {
   getRateLimitStats,
@@ -491,6 +576,14 @@ interface CliStrategyAuditEntry {
 interface FlowEventSubscriber {
   timer: NodeJS.Timeout
   seenNodeIds: Set<string>
+  sender: WebContents
+  onDestroyed: () => void
+}
+
+interface ObservabilitySubscriber {
+  timer: NodeJS.Timeout
+  sender: WebContents
+  onDestroyed: () => void
 }
 type RuntimeInjectWhitelistEntry = InjectWhitelistEntry & { alias: string }
 
@@ -523,6 +616,7 @@ interface R8RuntimeStoreShape {
   drawers?: unknown[]
   drawerLayouts?: Record<string, unknown>
   dashboardLayouts?: Record<string, unknown>
+  dashboardLayoutVersion?: unknown
   drawerLayoutVersion?: unknown
   featureOverrides?: Record<string, boolean>
   injectWhitelist?: unknown[]
@@ -574,11 +668,44 @@ interface R8RuntimeStoreShape {
 }
 
 type PopoutRecord = ReturnType<typeof browserPopoutSchema.parse>
+
+function isSupportedBrowserPopoutRecord(record: PopoutRecord): boolean {
+  const handoffState = record.handoffState
+  return record.mode === 'browserwindow'
+    && handoffState?.kind !== 'port-floating'
+    && !(handoffState?.kind === 'drawer' && handoffState.state.slot === 'floating')
+}
+
+function parseSupportedBrowserPopoutRecord(input: unknown): PopoutRecord | null {
+  const parsed = browserPopoutSchema.safeParse(input)
+  if (!parsed.success || !isSupportedBrowserPopoutRecord(parsed.data)) return null
+  if (parsed.data.surface !== 'process' && parsed.data.surface !== 'window') return parsed.data
+
+  // Legacy whole-surface records sometimes persisted the row that happened to be selected. Selection
+  // is renderer state, not the identity of the one whole Process/Window surface. Migrate those rows at
+  // the persistence boundary while leaving exact process-detail/window-detail records untouched.
+  const target = popoutTargetSchema.parse({ kind: 'singleton', surface: parsed.data.surface })
+  return browserPopoutSchema.parse({
+    ...parsed.data,
+    targetId: serializePopoutLegacyTargetId(target),
+    target,
+    presentationKey: createPopoutPresentationKey(parsed.data.surface, target),
+    targetState: 'resolved'
+  })
+}
+
+type PopoutCreateResult = PopoutRecord & { createDisposition: 'created' | 'reused' }
+type PopoutCreateRequest = ReturnType<typeof popoutCreateRequestSchema.parse>
+type PopoutTargetRequest = Pick<PopoutCreateRequest, 'surface' | 'targetId' | 'target'>
+type PopoutTarget = ReturnType<typeof popoutTargetSchema.parse>
+type PopoutHandoffState = NonNullable<PopoutRecord['handoffState']>
 type R8Display = ReturnType<typeof screen.getAllDisplays>[number]
 type PopoutBounds = NonNullable<PopoutRecord['bounds']>
 type PortPopoutRuntimeRecord = ReturnType<typeof portPopoutRuntimeRecordSchema.parse>
 type ParsedPortPopoutTarget = { port: number; pid: number | null }
 type PopoutScreenEvent = ReturnType<typeof popoutScreenEventSchema.parse>
+type PopoutBridgeMessage = ReturnType<typeof popoutBridgeMessageSchema.parse>
+type PopoutContentReadyMessage = Extract<PopoutBridgeMessage, { type: 'content-ready' }>
 type ClosedPopoutRssReleaseStatus = 'released' | 'recovered' | 'shared-process' | 'retained' | 'unknown'
 interface PendingClosedPopoutRssCheck {
   windowId: string
@@ -587,6 +714,10 @@ interface PendingClosedPopoutRssCheck {
   scheduledAt: number
   dueAt: number
   timer: NodeJS.Timeout | null
+}
+interface ClosedPopoutRssBaseline {
+  pid: number | null
+  rssBeforeMb: number | null
 }
 interface ClosedPopoutRssReleaseResult {
   success: boolean
@@ -601,16 +732,46 @@ interface ClosedPopoutRssReleaseResult {
   dueAt: number
   checkedAt: number
 }
-const BROWSER_POPOUT_LIMIT = 10
-// Derived from the Zod single source of truth so adding a detachable surface is a
-// one-line schema edit (process/window/dashboard/topology/r8-ops + the four
-// PR2 detail surfaces).
+interface PendingPopoutContentReadyTransaction {
+  transactionId: string
+  nonce: string
+  windowId: string
+  destinationWebContentsId: number
+  destinationKind: 'browserwindow' | 'main-renderer'
+  presentationKey: string
+  target: PopoutTarget
+  targetGeneration: string
+  handoffRevision: number
+  handoffHash: string
+  handoffState: PopoutHandoffState | null
+  autoCommit: boolean
+  expiresAt: number
+  phase: 'preparing' | 'destination-ready' | 'source-closing' | 'committing' | 'committed' | 'rolled-back'
+  timer: NodeJS.Timeout
+  promise: Promise<void>
+  resolve: () => void
+  reject: (error: Error) => void
+}
+
+type CommittedPopoutContentReadyTransaction = Pick<
+  PendingPopoutContentReadyTransaction,
+  'transactionId' | 'nonce' | 'handoffRevision' | 'handoffHash'
+>
+export const BROWSER_POPOUT_LIMIT = panelPopoutSurfaceSchema.options.length
+const CLOSED_POPOUT_RECORD_LIMIT = BROWSER_POPOUT_LIMIT * 4
+// Derived from the Zod single source of truth so the cap never falls below the
+// simultaneous canonical detachable panel surface count.
 const PANEL_POPOUT_SURFACES = new Set<string>(panelPopoutSurfaceSchema.options)
+const COMPACT_PANEL_POPOUT_SURFACES = new Set<string>(['dashboard-widget'])
+const PANEL_POPOUT_RENDERER_READY_TIMEOUT_MS = 10_000
+const PORT_TARGET_LIVE_LEASE_MS = PANEL_POPOUT_RENDERER_READY_TIMEOUT_MS + 5_000
+const POPOUT_HANDOFF_SCHEMA_VERSION = 1
 const BROWSER_POPOUT_HEARTBEAT_TIMEOUT_MS = 30_000
 const BROWSER_POPOUT_IDLE_AUTO_CLOSE_MS = 60 * 60_000
 const BROWSER_POPOUT_RSS_MONITOR_INTERVAL_MS = 5_000
 const BROWSER_POPOUT_RSS_DEGRADE_GRACE_MS = 30_000
 const BROWSER_POPOUT_RSS_RELEASE_CHECK_DELAY_MS = 5_000
+const BROWSER_POPOUT_RSS_BASELINE_REUSE_MS = 250
 const POPOUT_SESSION_PARTITION = 'persist:popouts'
 const DEVHUB_OS_PROTOCOL_SCHEME = 'devhub'
 const POPOUT_CSP_INSTALLED_SESSIONS = new WeakSet<Session>()
@@ -656,7 +817,9 @@ type DrawerSlot = ReturnType<typeof drawerSlotSchema.parse>
 type DrawerLayoutRecord = ReturnType<typeof drawerLayoutRecordSchema.parse>
 type DashboardLayout = ReturnType<typeof dashboardLayoutSchema.parse>
 type DashboardGridItem = ReturnType<typeof dashboardGridItemSchema.parse>
-const DRAWER_SLOTS: DrawerSlot[] = ['top', 'right', 'bottom', 'floating', 'statusbar']
+// `floating` stays parseable through drawerSlotSchema for legacy records, but
+// active state never restores or creates that retired in-main presentation.
+const DRAWER_SLOTS: DrawerSlot[] = ['top', 'right', 'bottom', 'statusbar']
 const DRAWER_LAYOUT_CURRENT_VERSION = '2'
 const DRAWER_SLOT_DEFAULTS: Record<DrawerSlot, Pick<DrawerState, 'contentId' | 'height' | 'open' | 'pinned' | 'scope' | 'size' | 'width' | 'zIndex'>> = {
   top: { contentId: 'notifications.top', height: 80, open: false, pinned: false, scope: 'global', size: 80, zIndex: 2000 },
@@ -672,8 +835,10 @@ const DRAWER_SIZE_LIMITS: Record<DrawerSlot, { min: number; max: number; default
   floating: { min: 240, max: 640, defaultSize: 320 },
   statusbar: { min: 28, max: 96, defaultSize: 28 }
 }
+
 const DASHBOARD_PRESETS = ['default', 'minimal', 'monitor-focus', 'ai-focus'] as const
 const DASHBOARD_BREAKPOINTS = ['xs', 'sm', 'md', 'lg', 'xl'] as const
+const DASHBOARD_LAYOUT_CURRENT_VERSION = '2'
 const DASHBOARD_COLS = { xs: 4, sm: 6, md: 8, lg: 12, xl: 16 } as const
 const DASHBOARD_WIDGET_DRAWER_CONTENT: Partial<Record<DashboardGridItem['widgetId'], string>> = {
   'process-summary': 'monitor.process',
@@ -710,6 +875,62 @@ type RecordingSession = ReturnType<typeof recordingSessionSchema.parse>
 type RecoveryReport = ReturnType<typeof recoveryReportSchema.parse>
 type ReplayState = ReturnType<typeof replayStateSchema.parse>
 type R8ToolName = ToolDetectResult['tool']
+
+type TerminalLaunchRecordSource = 'terminal' | 'profile' | 'tab'
+type ManagedTerminalTaskBinding = { taskId: string; taskStartedAt: number }
+type ManagedTerminalIdentityProcessRow = { pid: number; ppid: number; startTime: number }
+type ManagedTerminalDiscoveryContext = {
+  tasks: AITask[]
+  processRows: ManagedTerminalIdentityProcessRow[]
+}
+const CODEX_SESSION_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+
+export function explicitCodexSessionIdFromLaunchSpec(
+  spec: Pick<LaunchSpec, 'args' | 'toolType'>
+): string | undefined {
+  if (spec.toolType !== 'codex') return undefined
+  const candidate = spec.args.length === 2 && spec.args[0] === 'resume'
+    ? spec.args[1]
+    : spec.args.length === 4
+      && spec.args[0] === 'resume'
+      && spec.args[1] === '--cd'
+      && spec.args[2]?.trim()
+      ? spec.args[3]
+      : spec.args.length === 4
+        && spec.args[0] === '--cd'
+        && spec.args[1]?.trim()
+        && spec.args[2] === 'resume'
+        ? spec.args[3]
+      : undefined
+  return candidate && CODEX_SESSION_ID_PATTERN.test(candidate) ? candidate : undefined
+}
+
+interface TerminalLaunchRuntimeRecord {
+  id: string
+  source: TerminalLaunchRecordSource
+  alias: string
+  pid: number
+  terminalPid: number | null
+  processStartedAt?: number
+  toolType: AIToolType
+  tool: InjectTool | null
+  cwd: string
+  stableKey?: string
+  profileId?: string
+  profileConfigDir?: string
+  tabId?: string
+  codexSessionId?: string
+  createdAt: number
+  updatedAt: number
+}
+
+interface RecordTerminalLaunchResultInput {
+  source: TerminalLaunchRecordSource
+  spec: LaunchSpec
+  result: LaunchResult
+  stableKey?: string
+  alias?: string
+}
 
 interface PythonExecutable {
   command: string
@@ -777,6 +998,10 @@ const ON_FAIL_SKILL_MAX_BUFFER_BYTES = 1_048_576
 const SKILL_READ_ONLY_PERMISSIONS = new Set(['fs-read'])
 const SKILL_READ_WRITE_PERMISSIONS = new Set(['fs-read', 'fs-write'])
 const CLI_VERSION_PROBE_TIMEOUT_MS = 10_000
+const CLI_DETECTION_DISABLED_ERROR = 'E_FEATURE_DISABLED:R8.C.cli.detect'
+const TERMINAL_LAUNCH_RECORD_TTL_MS = 8 * 60 * 60 * 1000
+const TERMINAL_LAUNCH_RECORD_LIMIT = 128
+const TERMINAL_LAUNCH_PROCESS_BIND_WINDOW_MS = 30_000
 const GEMINI_LOW_MATCH_WARN_MIN_LINES = 5
 const GEMINI_LOW_MATCH_WARN_MAX_MATCH_RATIO = 0.5
 const GEMINI_STDOUT_TIMEOUT_MS = 30_000
@@ -817,6 +1042,8 @@ const TOOL_DETECT_COMMANDS: Record<R8ToolName, { command: string; args: string[]
   codex: { command: 'codex', args: ['--version'], parser: 'shim', capabilities: ['exec', 'stream-json'] },
   claude: { command: 'claude', args: ['--version'], parser: 'ndjson', capabilities: ['stream-json', 'json-flag', 'mcp', 'permissions'] },
   gemini: { command: 'gemini', args: ['--version'], parser: 'line', capabilities: ['prompt', 'mcp'] },
+  // source: 0602/01-spec §3.1 — antigravity (agy) detection command.
+  antigravity: { command: 'agy', args: ['--version'], parser: 'line', capabilities: ['prompt', 'mcp'] },
   cursor: { command: 'cursor', args: ['--version'], parser: 'window-title', capabilities: ['window-only', 'window-title-detect'] },
   copilot: { command: 'gh', args: ['copilot', '--version'], parser: 'line', capabilities: ['window-only', 'gh-copilot'] }
 }
@@ -1177,6 +1404,11 @@ function monotonicNowMs(): number {
   return performance.now()
 }
 
+// source: 0602/01-spec §3.8 ④ — short non-blocking delay between request-continue idle re-samples.
+function delayMs(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
 function stableStringify(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
   if (isRecord(value)) {
@@ -1270,23 +1502,137 @@ function parseStoredNotifications(value: unknown): DevhubNotification[] {
 
 export class R8RuntimeService {
   private readonly popoutWindows = new Map<string, BrowserWindow>()
+  private readonly runtimePopoutRecords = new Map<string, PopoutRecord>()
+  private readonly livePopoutRecords = new Map<string, Pick<PopoutRecord, 'surface' | 'targetId' | 'target'>>()
+  private readonly livePopoutHeartbeatAt = new Map<string, number>()
+  private readonly livePortTargetLeases = new Map<string, number>()
+  private readonly closingPopoutRequests = new Map<string, number>()
+  private readonly panelPopoutReadyTimers = new Map<string, NodeJS.Timeout>()
+  private readonly pendingPopoutContentReady = new Map<string, PendingPopoutContentReadyTransaction>()
+  private readonly committedPopoutContentReady = new Map<string, CommittedPopoutContentReadyTransaction>()
+  private readonly popoutRestoreBounds = new WeakMap<BrowserWindow, Rectangle>()
   private readonly popoutSession = session.fromPartition(POPOUT_SESSION_PARTITION)
   private readonly store = new Store<R8RuntimeStoreShape>({ name: 'devhub-r8-runtime' })
   private readonly customSvgStore = new CustomSvgStore()
-  private readonly popoutPositionStore = new PopoutPositionStore()
+  private readonly runtimePortPopoutPositions = new Map<number, {
+    x: number
+    y: number
+    w?: number
+    h?: number
+    updatedAt: number
+  }>()
   private readonly firstTimeConfirmRepository = new InjectFirstTimeConfirmRepository({
     dbPath: join(app.getPath('userData'), 'inject-first-time.sqlite')
   })
   private popoutRssMonitorTimer: NodeJS.Timeout | null = null
   private readonly closedPopoutRssChecks = new Map<string, PendingClosedPopoutRssCheck>()
+  private readonly closingPopoutRssBaselines = new Map<string, ClosedPopoutRssBaseline>()
   private readonly nutJsAdapter = new NutJsAdapter()
   private readonly nodeWindowManagerAdapter = new NodeWindowManagerAdapter()
+  // source: 0602/03-spec §5.1 — external terminal launcher (detect + spawn detached + NDJSON audit).
+  private readonly externalTerminalLauncher = new ExternalTerminalLauncher({
+    auditDir: join(this.resolveUserDataPath(), 'logs')
+  })
+  // source: 0602/03-spec + 05-spec continuation — bridge LaunchResult.pid (attachable
+  // ConsoleBridge target) into later inject/reattach surfaces without mutating AITaskTracker.
+  private readonly terminalLaunchRecords = new Map<string, TerminalLaunchRuntimeRecord>()
+  private readonly managedTerminalService: ManagedTerminalService
+  private readonly managedTerminalTaskBindings = new Map<string, ManagedTerminalTaskBinding>()
+  private readonly managedTerminalBindingTaskRevisions = new Map<string, number>()
+  private readonly managedTerminalBindingMissAt = new Map<string, number>()
+  private readonly managedTerminalTaskIdentityById = new Map<string, string>()
+  private readonly managedTerminalObservedTaskSessionIds = new Set<string>()
+  private readonly managedTerminalStreamSubscriptions = new Map<number, Map<string, number>>()
+  private readonly managedTerminalStreamCleanupSenders = new Set<number>()
+  private managedTerminalTaskRevision = 0
+  private managedTerminalTaskTrackerDetach: (() => void) | null = null
+  private disposePromise: Promise<void> | null = null
+  // source: 0602/04-spec §3.6 / §5 — F3 Profile persistence (sqlite primary, electron-store fallback)
+  // + service (launch-time injection only, NEVER global config rewrite) + minimal L1 unlock (danger gate).
+  private readonly profileStore = new ProfileStore({
+    dbPath: join(this.resolveUserDataPath(), 'profiles.sqlite3'),
+    fallbackStore: {
+      get: (key, defaultValue) => (this.store as unknown as { get(k: string, d?: unknown): unknown }).get(`profile.${key}`, defaultValue),
+      set: (key, value) => (this.store as unknown as { set(k: string, v: unknown): void }).set(`profile.${key}`, value)
+    }
+  })
+  private readonly profileL1UnlockStore = new ProfileL1UnlockStore()
+  private readonly profileService = new ProfileService({ store: this.profileStore })
+  // source: 0602/05-spec §3 / §5 — F4 TabSession persistence (sqlite primary, electron-store fallback
+  // in the shared devhub-r8-runtime store), capture-current snapshot, and one-click batch relaunch that
+  // spawns ONLY through terminal:launch (P1). Danger argv is double-gated (per-tab opt-in AND L1 unlock
+  // AND R9.F3.danger flag); reattach-first by stableKey; persistence is non-degradable (Q-21.B.2).
+  private readonly tabSessionStore = new TabSessionStore({
+    dbPath: join(this.resolveUserDataPath(), 'tab-sessions.sqlite3'),
+    fallbackStore: {
+      get: (key, defaultValue) => (this.store as unknown as { get(k: string, d?: unknown): unknown }).get(`tab.${key}`, defaultValue),
+      set: (key, value) => (this.store as unknown as { set(k: string, v: unknown): void }).set(`tab.${key}`, value)
+    }
+  })
+  private readonly tabCaptureService = new TabCaptureService({ store: this.tabSessionStore })
+  private readonly tabBatchExecutor = new TabBatchExecutor({
+    store: this.tabSessionStore,
+    launchTerminal: async spec => {
+      const result = await this.externalTerminalLauncher.launch(spec)
+      const tab = spec.audit.tabId ? this.tabSessionStore.getSession(spec.audit.tabId) : null
+      this.recordTerminalLaunchResult({
+        source: 'tab',
+        spec,
+        result,
+        stableKey: tab?.stableKey,
+        alias: tab?.label
+      })
+      return result
+    },
+    launchManaged: async (spec, metadata) => {
+      const result = await this.managedTerminalService.createFromLaunchSpec(spec, {
+        launchMode: 'tab',
+        stableKey: metadata.stableKey
+      })
+      if (!result.ok || !result.session) {
+        return {
+          ok: false,
+          error: result.error ?? 'E_MANAGED_TERMINAL_CREATE_FAILED',
+          errorKind: 'spawn-failed' as const
+        }
+      }
+      return {
+        ok: true,
+        pid: result.session.pid,
+        managedSessionId: result.session.id
+      }
+    },
+    resolveProfilePlan: (tab, l1Unlocked, confirmedBy) => this.resolveTabProfilePlan(tab, l1Unlocked, confirmedBy),
+    isL1Unlocked: () => this.profileL1UnlockStore.isUnlocked(),
+    isDangerFlagEnabled: () => this.isFeatureEnabled('R9.F3.danger'),
+    listRunningInstances: () => this.listRunningTabInstances(),
+    emitProgress: event => { this.getMainWindow()?.webContents.send('tab:batch-progress', event) }
+  })
+  // source: 0602/03-spec §5.2 — ConsoleBridge client (utility process under R9.console.bridge flag).
+  private readonly consoleBridgeClient = new ConsoleBridgeClient({
+    isEnabled: () => this.isFeatureEnabled('R9.console.bridge'),
+    audit: (event, detail) => auditLogger.log(event, detail, 'success')
+  })
+  // source: 0602/01-spec §3.8 — request-continue self-driving scheduler (NORMAL->ARMED->RECOVERING->
+  // INJECTING->COOLING). MONOTONIC clock (performance.now). Whole loop gated by R9.F1.requestContinue
+  // when override/config is OFF; arm/tick are rejected and nothing auto-injects.
+  private readonly requestContinueScheduler = new RequestContinueScheduler({
+    config: requestContinueConfigSchema.parse({}),
+    isEnabled: () => this.isFeatureEnabled('R9.F1.requestContinue'),
+    monotonicNow: monotonicNowMs,
+    audit: (event, detail) => auditLogger.log(event, detail, 'success')
+  })
+  private readonly requestContinueArmBindings = new Map<string, {
+    managedSessionId: string
+    processStartedAt: number
+  }>()
   private readonly injectTargetResolver = new InjectTargetResolver({
     records: () => this.listInjectTargetRecords(),
     whitelistEntries: () => this.listInjectWhitelist(),
     strictMode: () => this.getInjectStrictModeConfig(),
     countdown: () => this.getInjectCountdownConfig()
   })
+  private readonly injectScreenshotExactTargets = new WeakMap<object, Extract<PopoutTarget, { kind: 'window' }>>()
 
   private readonly injectService = new InjectService({
     store: this.store as unknown as InjectAuditStore,
@@ -1324,6 +1670,17 @@ export class R8RuntimeService {
           : { success: false, error: result.error ?? 'E_SHIM_NOT_CONNECTED:SHIM control channel rejected meta-command' }
       }
     },
+    consoleBridge: {
+      // source: finding #37 — forward charDelayMs (omit -> consoleInjectRequestSchema default 5) so a
+      // caller's per-char pacing reaches the bridge instead of being dropped at the wiring layer.
+      inject: async input => this.consoleBridgeClient.inject({
+        pid: input.pid,
+        text: input.text,
+        appendEnter: input.appendEnter ?? true,
+        ...(typeof input.charDelayMs === 'number' ? { charDelayMs: input.charDelayMs } : {})
+      })
+    },
+    shimInstalledForAction: action => this.isShimInstalledForAlias(action.targetAlias),
     screenshotBridge: {
       capture: async input => this.captureInjectScreenshot(input.target, input.phase)
     },
@@ -1347,6 +1704,8 @@ export class R8RuntimeService {
     flagOverrides: () => this.getBooleanFeatureOverrides()
   })
   private readonly cliOutputParser = new CLIOutputParser()
+  private cliVersionProbeTail: Promise<void> = Promise.resolve()
+  private readonly cliVersionProbeInFlight = new Map<string, Promise<ToolDetectResult>>()
   private aiTaskTrackerCliUnsubscribe: (() => void) | null = null
   private mainWindowCloseDetach: (() => void) | null = null
   private screenWatcherDetach: (() => void) | null = null
@@ -1394,6 +1753,8 @@ export class R8RuntimeService {
   private lastTaskStateStreamAt = 0
   private readonly pendingTaskStateTransitions: ReturnType<typeof taskStateStreamPayloadSchema.parse>['transitions'] = []
   private watchdogEventStreamTimer: NodeJS.Timeout | null = null
+  private watchdogLifecycleTimer: NodeJS.Timeout | null = null
+  private watchdogLifecycleInFlight: Promise<void> | null = null
   private lastWatchdogEventStreamAt = 0
   private readonly pendingWatchdogEvents: WatchdogEventStreamPayload['events'] = []
   private watchdogActionExecutor: WatchdogActionExecutor | null = null
@@ -1420,9 +1781,11 @@ export class R8RuntimeService {
   private readonly diagnosticExplainService = new DiagnosticExplainService()
   private readonly misreportLogger: MisreportLogger
   private readonly notificationSystem: UnifiedNotificationService
+  private notificationHistoryChangeDetach: (() => void) | null = null
+  private notificationSettingsDetach: (() => void) | null = null
   private readonly observabilityStore = new RingBufferStore()
   private readonly observabilitySnapshotBuilder = new SnapshotBuilder()
-  private readonly observabilitySubscribers = new Map<string, NodeJS.Timeout>()
+  private readonly observabilitySubscribers = new Map<string, ObservabilitySubscriber>()
   private readonly flowEventSubscribers = new Map<string, FlowEventSubscriber>()
   private readonly schemaRegistry = createR8SchemaRegistry()
   private statusAggregator: StatusAggregator | null = null
@@ -1455,12 +1818,26 @@ export class R8RuntimeService {
   private readonly taskRecordingStartPromises = new Map<string, Promise<string | null>>()
   private readonly claudeStreamJsonRestartChildren = new Map<string, ChildProcessWithoutNullStreams>()
   private readonly csvPythonChildren = new Map<string, ChildProcessWithoutNullStreams>()
-  private readonly csvPythonPipeServers = new Map<string, Server>()
+  private readonly ownedChildIdentities = new WeakMap<ChildProcessWithoutNullStreams, { id: string; startedAt: number }>()
+  private readonly residentResources = new Set<ChildProcessWithoutNullStreams | Server>()
+  private pendingResidentOperations = 0
+  private residentHandoffHeld = false
+  private readonly csvPythonPipeServers = new Map<string, Server[]>()
   private readonly csvPythonControlSockets = new Map<string, Socket>()
+  private readonly csvPythonPendingControls = new Map<string, {
+    requestId: string
+    action: 'pause' | 'resume'
+    resolve: () => void
+    reject: (error: Error) => void
+  }>()
+  private readonly pendingCsvCliEvents: CliOutputEvent[] = []
+  private csvCliEventFlushTimer: NodeJS.Timeout | null = null
   private readonly injectSessionStartedAt = Date.now()
   private injectWhitelistCleanupTimer: NodeJS.Timeout | null = null
-  private readonly watchdog = new WatchdogEngine(this.store as unknown as WatchdogStore, () => Date.now(), pid => this.probeWatchdogPidLiveness(pid))
-  private readonly watchdogCollector = new WatchdogHeartbeatCollector()
+  private readonly watchdog = new WatchdogEngine(this.store as unknown as WatchdogStore, () => Date.now(), target => this.probeWatchdogProcessIdentity(target))
+  private readonly watchdogCollector = new WatchdogHeartbeatCollector({
+    validateProcessIdentity: target => this.probeWatchdogProcessIdentity(target)
+  })
   private readonly watchdogSupervisor = new WatchdogSupervisor({
     store: this.store as unknown as WatchdogSupervisorStore,
     markerRoot: this.resolveUserDataPath(),
@@ -1479,10 +1856,26 @@ export class R8RuntimeService {
     private readonly getMainWindow: () => BrowserWindow | null,
     private readonly runtime?: SharedMonitorRuntime
   ) {
+    this.sanitizeStoredPopoutRecords()
+    sanitizeLegacyPopoutPositionStore()
     this.installPopoutSessionCsp()
+    this.managedTerminalService = new ManagedTerminalService({
+      resolveProcessStartedAt: pid => this.resolveManagedProcessStartedAt(pid),
+      onOutput: payload => this.handleManagedTerminalOutput(payload),
+      onExit: payload => this.broadcastManagedTerminalExit(payload),
+      onSessionPruned: sessionId => this.forgetManagedTerminalSession(sessionId),
+      audit: (event, detail, result, reason) => auditLogger.log(event, detail, result, reason)
+    })
+    this.attachManagedTerminalTaskTracker()
     this.misreportLogger = new MisreportLogger({ dbPath: join(this.resolveUserDataPath(), 'feedback', 'misreports.sqlite') })
     this.notificationSystem = getUnifiedNotificationService(this.getMainWindow())
+    this.notificationSettingsDetach = this.notificationSystem.setNotificationSettingsReader(() => this.appStore.getSettings().notification)
     this.notificationSystem.hydrate(parseStoredNotifications(this.store.get('notifications', [])))
+    this.registerResourceNotificationAction()
+    this.notificationHistoryChangeDetach = this.notificationSystem.setHistoryChangeHandler(notifications => {
+      this.store.set('notifications', notifications)
+    })
+    this.restoreClaudeStreamJsonRestartActions()
     void this.ensureShimReconciliation().catch(error => {
       auditLogger.log('shim:ensure', { error: error instanceof Error ? error.message : String(error) }, 'error', 'E_INTERNAL')
     })
@@ -1520,6 +1913,7 @@ export class R8RuntimeService {
       process.pid,
       this.resolveAppVersion()
     )
+    const sharedProcessScanner = this.runtime?.processScanner
     this.recoveryScanner = new DirtyStateScanner({
       userDataRoot,
       recoveryRoot,
@@ -1527,7 +1921,13 @@ export class R8RuntimeService {
       auditLogPath: auditLogger.getAuditLogPath(),
       listTasks: () => this.listTasks(),
       getStoreSnapshot: () => this.getRecoveryStoreSnapshot(),
-      sqlitePaths: () => this.recoverySqlitePaths()
+      sqlitePaths: () => this.recoverySqlitePaths(),
+      processProbe: process.platform === 'win32' && sharedProcessScanner
+        ? () => sharedProcessScanner.getRecoveryProcessSnapshot()
+        : undefined,
+      // source: 05-spec §5.5 — wire the F4 TabSession list into the dirty scanner so an unclean exit
+      // with launching/running sessions surfaces the "restore N sessions" offer (ASSERT_TAB_CRASH_RECOVERY).
+      listTabSessions: () => this.tabSessionStore.listSessions()
     })
     this.recoveryStrategy = new RecoveryStrategy({
       snapshotRoot: join(recoveryRoot, 'snapshots'),
@@ -1541,17 +1941,186 @@ export class R8RuntimeService {
       persistReport: report => this.persistRecoveryReport(report)
     })
     this.aiTaskTrackerCliUnsubscribe = this.runtime?.aiTaskTracker?.subscribeToCliOutputParser(this.cliOutputParser) ?? null
+    // The tracker grants one global external read permit per shared refresh cycle. DevHub-owned
+    // terminals still feed the parser directly from the native PTY event stream below.
+    this.runtime?.aiTaskTracker?.setDetectionDependencies?.({
+      isFlagEnabled: flag => this.isFeatureEnabled(flag),
+      contentReader: {
+        readTail: input => this.consoleBridgeClient.readTail(input)
+      },
+      titleReader: {
+        readTitle: input => this.consoleBridgeClient.readTitle(input)
+      },
+      contentParser: {
+        parseTail: (toolType: AIToolType, instanceId: string, text: string, observedAt: number) =>
+          this.cliOutputParser.parseSnapshot({
+            chunk: text,
+            tool: toolTypeToCliParserTool(toolType),
+            stream: 'stdout',
+            instanceId,
+            strategy: 'line',
+            observedAt
+          })
+      },
+      stateFlipLog: (entry: StateFlipLogEntry) => {
+        auditLogger.log('ai:state-flip', entry, entry.terminationReason === 'error' ? 'error' : 'success')
+      }
+    })
+    this.runtime?.aiTaskTracker?.setSessionHintProvider?.(() => this.getAISessionInventoryHints())
     this.attachMainWindowClosePolicy()
     this.attachPopoutScreenWatcher()
+    const storedPopouts = this.listPopouts()
+    if (storedPopouts.filter(popout => popout.bridgeState === 'closed').length > CLOSED_POPOUT_RECORD_LIMIT) {
+      this.setPopoutRecords(storedPopouts)
+    }
     this.syncPopoutRssMonitor()
     this.syncBackupScheduleTask(this.getBackupSchedule())
     this.startInjectWhitelistCleanupJob()
+    const persistedWatchdog = this.getWatchdogStatus()
+    if (persistedWatchdog.enabled && persistedWatchdog.monitoredInstances.some(instance => instance.state !== 'dead')) {
+      this.startWatchdogLifecycle(true)
+    }
   }
 
-  dispose(): void {
+  private async resolveManagedProcessStartedAt(pid: number): Promise<number | null> {
+    if (process.platform !== 'win32' || !Number.isSafeInteger(pid) || pid <= 0) {
+      return null
+    }
+    const native = await readWin32ProcessStartedAt(pid)
+    if (native !== undefined) return native
+
+    const powershell = join(
+      process.env.SystemRoot ?? 'C:\\Windows',
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe'
+    )
+    const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; ([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()`
+    return new Promise(resolveStartedAt => {
+      execFile(
+        powershell,
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command],
+        { timeout: 3_000, windowsHide: true, shell: false },
+        (error, stdout) => {
+          if (error) {
+            resolveStartedAt(null)
+            return
+          }
+          const startedAt = Number(String(stdout ?? '').trim())
+          resolveStartedAt(Number.isSafeInteger(startedAt) && startedAt > 0 ? startedAt : null)
+        }
+      )
+    })
+  }
+
+  private handleManagedTerminalOutput(payload: ManagedTerminalOutputEvent): void {
+    const session = this.managedTerminalService.getSession(payload.sessionId)
+    if (!session) return
+    if (session.toolType) {
+      try {
+        const cachedBinding = this.managedTerminalTaskBindings.get(session.id)
+        const observedTaskSession = this.managedTerminalObservedTaskSessionIds.has(session.id)
+        const cachedBindingCurrent = cachedBinding && (
+          session.ownerTaskId
+          || session.status !== 'running'
+          || this.managedTerminalBindingTaskRevisions.get(session.id) === this.managedTerminalTaskRevision
+        )
+          ? cachedBinding
+          : null
+        const taskBinding = cachedBindingCurrent
+          ?? (!session.ownerTaskId && observedTaskSession
+            ? this.managedTerminalTaskBinding(session, session.status === 'exited')
+            : null)
+        const trackedTask = taskBinding
+          ? this.runtime?.aiTaskTracker?.getTaskById(taskBinding.taskId)
+          : session.ownerTaskId
+            ? this.runtime?.aiTaskTracker?.getTaskById(session.ownerTaskId)
+            : null
+        const currentTaskId = trackedTask
+          && trackedTask.startTime === (taskBinding?.taskStartedAt ?? session.ownerTaskStartedAt)
+          && trackedTask.managedSessionId === session.id
+          ? trackedTask.id
+          : session.ownerTaskId || cachedBinding || observedTaskSession
+            ? null
+            : session.id
+        if (currentTaskId) {
+          this.cliOutputParser.parseChunk({
+            chunk: payload.data,
+            tool: toolTypeToCliParserTool(session.toolType),
+            stream: 'stdout',
+            instanceId: currentTaskId,
+            sessionId: session.id,
+            strategy: 'line',
+            observedAt: payload.emittedAt,
+            exposeLine: false
+          })
+        }
+      } catch (error) {
+        console.warn(
+          'R8RuntimeService: managed terminal parser failed:',
+          error instanceof Error ? error.message : String(error)
+        )
+      }
+    }
+    for (const window of this.getManagedTerminalStreamTargets(payload.sessionId)) {
+      try {
+        window.webContents.send('terminal:managed-output', payload)
+      } catch (error) {
+        this.forgetManagedTerminalSender(window.webContents.id)
+        console.warn(
+          'R8RuntimeService: managed terminal output delivery failed:',
+          error instanceof Error ? error.message : String(error)
+        )
+      }
+    }
+  }
+
+  private broadcastManagedTerminalExit(payload: ManagedTerminalExitEvent): void {
+    for (const window of this.getManagedTerminalStreamTargets(payload.sessionId, true)) {
+      try {
+        window.webContents.send('terminal:managed-exit', payload)
+      } catch (error) {
+        console.warn(
+          'R8RuntimeService: managed terminal exit delivery failed:',
+          error instanceof Error ? error.message : String(error)
+        )
+      }
+    }
+  }
+
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
+    this.notificationHistoryChangeDetach?.()
+    this.notificationHistoryChangeDetach = null
+    this.notificationSettingsDetach?.()
+    this.notificationSettingsDetach = null
+    this.persistCliEvents([])
     this.recoveryProbe.markCleanShutdown()
     this.stopStatusAggregator()
     this.stopBackupScheduleTask()
+    this.consoleBridgeClient.dispose()
+    this.managedTerminalTaskTrackerDetach?.()
+    this.managedTerminalTaskTrackerDetach = null
+    this.managedTerminalTaskBindings.clear()
+    this.managedTerminalBindingTaskRevisions.clear()
+    this.managedTerminalBindingMissAt.clear()
+    this.managedTerminalTaskIdentityById.clear()
+    this.managedTerminalObservedTaskSessionIds.clear()
+    this.managedTerminalStreamSubscriptions.clear()
+    this.managedTerminalStreamCleanupSenders.clear()
+    this.livePopoutRecords.clear()
+    this.livePortTargetLeases.clear()
+    for (const windowId of [...this.pendingPopoutContentReady.keys()]) {
+      this.rollbackPopoutContentReadyTransaction(windowId, new Error('E_DISPOSED:popout content-ready transaction'))
+    }
+    this.runtimePopoutRecords.clear()
+    this.runtimePortPopoutPositions.clear()
+    this.committedPopoutContentReady.clear()
+    this.closingPopoutRequests.clear()
+    this.closingPopoutRssBaselines.clear()
+    const managedTerminalDisposal = Promise.resolve().then(() => this.managedTerminalService.dispose())
+    this.runtime?.aiTaskTracker?.setSessionHintProvider?.(null)
     if (this.aiTaskTrackerCliUnsubscribe) {
       this.aiTaskTrackerCliUnsubscribe()
       this.aiTaskTrackerCliUnsubscribe = null
@@ -1568,6 +2137,8 @@ export class R8RuntimeService {
       clearTimeout(this.monitorSnapshotStreamTimer)
       this.monitorSnapshotStreamTimer = null
     }
+    for (const timer of this.panelPopoutReadyTimers.values()) clearTimeout(timer)
+    this.panelPopoutReadyTimers.clear()
     this.stopPopoutRssMonitor()
     this.clearClosedPopoutRssReleaseChecks()
     if (this.skillListStreamTimer) {
@@ -1587,19 +2158,25 @@ export class R8RuntimeService {
       this.watchdogEventStreamTimer = null
     }
     this.stopInjectWhitelistCleanupJob()
-    void this.watchdogSupervisor.dispose()
-    void this.closeSkillWatcher()
-    void this.closeGeminiPatternWatcher()
+    const watchdogLifecycleDisposal = this.stopWatchdogLifecycle()
+    const watchdogDisposal = this.watchdogSupervisor.dispose()
+    const skillWatcherDisposal = this.closeSkillWatcher()
+    const geminiPatternWatcherDisposal = this.closeGeminiPatternWatcher()
     this.closeCsvWatcher()
     this.closeDagEditorCsvWatcher()
-    for (const timer of this.observabilitySubscribers.values()) {
-      clearInterval(timer)
+    for (const subscriber of this.observabilitySubscribers.values()) {
+      clearInterval(subscriber.timer)
+      subscriber.sender.removeListener('destroyed', subscriber.onDestroyed)
     }
     this.observabilitySubscribers.clear()
     for (const subscriber of this.flowEventSubscribers.values()) {
       clearInterval(subscriber.timer)
+      subscriber.sender.removeListener('destroyed', subscriber.onDestroyed)
     }
     this.flowEventSubscribers.clear()
+    for (const sessionId of this.csvPythonPendingControls.keys()) {
+      this.cancelPythonCsvControl(sessionId, new Error('E_ABORTED:runtime disposed'))
+    }
     for (const child of this.csvPythonChildren.values()) {
       if (!child.killed) child.kill()
     }
@@ -1612,13 +2189,28 @@ export class R8RuntimeService {
       socket.destroy()
     }
     this.csvPythonControlSockets.clear()
-    for (const server of this.csvPythonPipeServers.values()) {
-      server.close()
+    for (const servers of this.csvPythonPipeServers.values()) {
+      for (const server of servers) server.close()
     }
     this.csvPythonPipeServers.clear()
     this.misreportLogger.close()
     this.stopTopologySnapshotter()
     this.flowBuilder.close()
+    const disposal = Promise.allSettled([
+      managedTerminalDisposal,
+      watchdogDisposal,
+      skillWatcherDisposal,
+      geminiPatternWatcherDisposal,
+      watchdogLifecycleDisposal
+    ]).then(results => {
+      const managedTerminalResult = results[0]
+      if (managedTerminalResult.status === 'rejected') throw managedTerminalResult.reason
+    })
+    this.disposePromise = disposal.catch(error => {
+      this.disposePromise = null
+      throw error
+    })
+    return this.disposePromise
   }
 
   listFeatureFlags() {
@@ -1781,108 +2373,429 @@ export class R8RuntimeService {
     return zodMigrationStatusResponseSchema.parse(this.schemaMigration.status())
   }
 
-  async createPopout(input: unknown): Promise<PopoutRecord> {
-    const request = popoutCreateRequestSchema.parse(input)
-    this.reapStalePopouts()
-    this.closeIdlePopouts()
-    if (request.mode === 'browserwindow') {
-      if (PANEL_POPOUT_SURFACES.has(request.surface)) {
-        const existingPanelPopout = this.findLiveBrowserPopout(popout => (
-          popout.mode === 'browserwindow'
-          && popout.surface === request.surface
-          && popout.targetId === request.targetId
-        ))
-        if (existingPanelPopout) {
-          this.focusPopoutWindow(existingPanelPopout.windowId)
-          this.touchPopoutInteraction(existingPanelPopout.windowId)
-          return this.listPopouts().find(popout => popout.windowId === existingPanelPopout.windowId) ?? existingPanelPopout
+  private resolveDeterministicLegacyPopoutTarget(request: PopoutTargetRequest): PopoutTarget | null {
+    const singleton = popoutSingletonSurfaceSchema.options.some(surface => surface === request.surface)
+      && request.targetId === `r8-panel-${request.surface}`
+      ? { kind: 'singleton' as const, surface: request.surface }
+      : null
+    if (singleton) {
+      const parsed = popoutTargetSchema.safeParse(singleton)
+      return parsed.success ? parsed.data : null
+    }
+
+    if (request.surface === 'monitor') {
+      const candidate = request.targetId === 'r8-monitor'
+        ? { kind: 'monitor-main' as const }
+        : { kind: 'monitor-tool' as const, tool: request.targetId }
+      const parsed = popoutTargetSchema.safeParse(candidate)
+      return parsed.success ? parsed.data : null
+    }
+
+    if (request.surface === 'drawer' && typeof request.targetId === 'string' && request.targetId.startsWith('contentId:')) {
+      const parsed = popoutTargetSchema.safeParse({
+        kind: 'drawer',
+        contentId: request.targetId.slice('contentId:'.length)
+      })
+      return parsed.success ? parsed.data : null
+    }
+
+    return null
+  }
+
+  private requireCurrentProcessGeneration(pid: number, processStartedAt: number, label: string): void {
+    const process = this.currentIdentityProcessRows().find(row => row.pid === pid)
+    if (!process) throw new Error(`E_UNRESOLVED:${label} process generation`)
+    if (process.startTime !== processStartedAt) throw new Error(`E_STALE:${label} process generation`)
+  }
+
+  private resolveAndValidatePopoutTarget(request: PopoutTargetRequest): PopoutTarget {
+    let target = request.target ?? this.resolveDeterministicLegacyPopoutTarget(request)
+
+    if (!target && request.surface === 'ai-task-detail') {
+      const legacyTarget = parseAiTaskPopoutTarget(request.targetId)
+      const task = legacyTarget ? this.runtime?.aiTaskTracker?.getTaskById(legacyTarget.taskId) : null
+      if (!legacyTarget || !task) throw new Error('E_NOT_FOUND:AI task popout target')
+      if (task.identitySource !== 'managed-terminal') throw new Error('E_UNSUPPORTED:EXTERNAL_AI_TASK_RECALL_ONLY')
+      if (legacyTarget.taskStartedAt === null || legacyTarget.taskStartedAt !== task.startTime) {
+        throw new Error('E_STALE:AI task popout target')
+      }
+      target = popoutTargetSchema.parse({
+        kind: 'ai-task',
+        taskId: task.id,
+        taskStartedAt: task.startTime,
+        ...(task.managedSessionId ? { managedSessionId: task.managedSessionId } : {})
+      })
+    }
+
+    if (!target) throw new Error('E_UNRESOLVED:popout target identity')
+
+    if (target.kind === 'process') {
+      this.requireCurrentProcessGeneration(target.pid, target.processStartedAt, 'popout target')
+      return target
+    }
+
+    if (target.kind === 'window') {
+      const exactTarget = windowExactTargetSchema.safeParse(target)
+      if (!exactTarget.success) throw new Error('E_NOT_READY:window target requires a current incarnation lease')
+      const windowInfo = this.runtime?.windowManager?.getCachedWindows?.()
+        .find(window => window.hwnd === exactTarget.data.hwnd)
+      if (!windowInfo) throw new Error('E_UNRESOLVED:window target identity')
+      if (windowInfo.pid !== exactTarget.data.ownerPid) throw new Error('E_STALE:window owner identity')
+      if (windowInfo.windowLeaseId !== exactTarget.data.windowLeaseId) throw new Error('E_STALE:window incarnation')
+      this.requireCurrentProcessGeneration(exactTarget.data.ownerPid, exactTarget.data.ownerProcessStartedAt, 'window owner')
+      const fingerprint = this.runtime?.windowManager?.getWindowFingerprintHash?.(windowInfo)
+      if (!fingerprint) throw new Error('E_UNRESOLVED:window fingerprint')
+      if (fingerprint !== exactTarget.data.fingerprintHash) throw new Error('E_STALE:window fingerprint')
+      return exactTarget.data
+    }
+
+    if (target.kind === 'port') {
+      const portOwner = target.owner
+      if (portOwner.kind === 'process') {
+        const currentOwner = this.currentIdentityProcessRows().find(row => row.pid === portOwner.pid)
+        if (currentOwner) {
+          if (currentOwner.startTime !== portOwner.processStartedAt) {
+            throw new Error('E_STALE:port owner process generation')
+          }
+        } else {
+          const leaseKey = createPortDetailTargetKey(target)
+          const expiresAt = this.livePortTargetLeases.get(leaseKey) ?? 0
+          if (expiresAt < Date.now()) {
+            this.livePortTargetLeases.delete(leaseKey)
+            throw new Error('E_UNRESOLVED:port owner process generation')
+          }
         }
       }
-      const liveBrowserPopouts = this.listPopouts().filter(popout => popout.mode === 'browserwindow' && this.isLivePopout(popout))
-      if (liveBrowserPopouts.length >= BROWSER_POPOUT_LIMIT) throw new Error('E_RATE_LIMITED:popout browserwindow limit reached')
+      const ports = this.runtime?.scannerCache?.getPorts?.() ?? []
+      if (ports.length === 0) throw new Error('E_UNRESOLVED:port target identity')
+      const exactPort = ports.some(port => (
+        port.port === target.port
+        && port.protocol === target.protocol
+        && port.localAddress === target.localAddress
+        && (target.owner.kind === 'process' ? port.pid === target.owner.pid : port.pid <= 0)
+      ))
+      if (!exactPort) throw new Error('E_STALE:port target identity')
+      return target
     }
+
+    if (target.kind === 'ai-task') {
+      const task = this.runtime?.aiTaskTracker?.getTaskById(target.taskId)
+      if (!task) throw new Error('E_NOT_FOUND:AI task popout target')
+      if (task.identitySource !== 'managed-terminal') throw new Error('E_UNSUPPORTED:EXTERNAL_AI_TASK_RECALL_ONLY')
+      if (task.startTime !== target.taskStartedAt) throw new Error('E_STALE:AI task popout target')
+      if (target.managedSessionId && target.managedSessionId !== task.managedSessionId) {
+        throw new Error('E_STALE:AI task managed session')
+      }
+      return task.managedSessionId && target.managedSessionId === undefined
+        ? popoutTargetSchema.parse({ ...target, managedSessionId: task.managedSessionId })
+        : target
+    }
+
+    if (target.kind === 'dashboard-widget') {
+      const layout = this.getDashboardLayout({ name: 'default' }).layout
+      const widget = DASHBOARD_BREAKPOINTS
+        .flatMap(breakpoint => layout.layouts[breakpoint])
+        .find(item => item.i === target.instanceId)
+      if (!widget) throw new Error('E_UNRESOLVED:dashboard widget identity')
+      if (widget.widgetId !== target.widgetId) throw new Error('E_STALE:dashboard widget identity')
+    }
+
+    return target
+  }
+
+  async createPopout(input: unknown, senderId?: number): Promise<PopoutRecord>
+  async createPopout(input: unknown, senderId: number | undefined, includeDisposition: true): Promise<PopoutCreateResult>
+  async createPopout(input: unknown, senderId: number | undefined, includeDisposition: boolean, holdContentReadyTransaction: true): Promise<PopoutRecord | PopoutCreateResult>
+  async createPopout(
+    input: unknown,
+    senderId?: number,
+    includeDisposition = false,
+    holdContentReadyTransaction = false
+  ): Promise<PopoutRecord | PopoutCreateResult> {
+    if (typeof input === 'object' && input !== null && Reflect.get(input, 'mode') === 'floating') {
+      throw new Error('E_FEATURE_RETIRED:local floating popouts')
+    }
+    const request = popoutCreateRequestSchema.parse(input)
+    const requestedAiTask = request.target?.kind === 'ai-task'
+      ? request.target
+      : request.surface === 'ai-task-detail'
+        ? parseAiTaskPopoutTarget(request.targetId)
+        : null
+    if (requestedAiTask && senderId !== undefined) {
+      const scope = this.managedTerminalSenderScope(senderId)
+      if (
+        !scope
+        || (scope.kind !== 'main' && (
+          scope.kind !== 'task'
+          || scope.taskId !== requestedAiTask.taskId
+          || scope.taskStartedAt !== requestedAiTask.taskStartedAt
+        ))
+      ) {
+        throw new Error('E_FORBIDDEN:AI task popout target')
+      }
+    }
+    const target = this.resolveAndValidatePopoutTarget(request)
+    if (request.handoffState?.kind === 'drawer' && request.handoffState.detailSelection) {
+      if (senderId !== undefined && !this.isMainRendererSender(senderId)) throw new Error('E_FORBIDDEN:drawer detail handoff sender')
+      if (target.kind !== 'drawer' || target.contentId !== request.handoffState.state.contentId) throw new Error('E_VALIDATION:drawer detail handoff content')
+      const detailTarget = request.handoffState.detailSelection.target
+      this.resolveAndValidatePopoutTarget({ surface: detailTarget.kind, targetId: serializePopoutLegacyTargetId(detailTarget), target: detailTarget })
+    }
+    const targetId = serializePopoutLegacyTargetId(target)
+    const presentationKey = createPopoutPresentationKey(request.surface, target)
+    if (
+      [...this.pendingPopoutContentReady.values()].some(transaction => (
+        transaction.destinationKind === 'main-renderer'
+        && transaction.presentationKey === presentationKey
+      ))
+    ) {
+      throw new Error('E_BUSY:popout is returning to the main renderer')
+    }
+    this.reapStalePopouts()
+    this.closeIdlePopouts()
+    const existingPopout = this.findLiveBrowserPopout(popout => (
+      popout.mode === 'browserwindow'
+      && popout.presentationKey === presentationKey
+    ))
+    if (existingPopout) {
+      const pending = this.pendingPopoutContentReady.get(existingPopout.windowId)
+      if (
+        request.awaitContentReady
+        && request.handoffState
+        && JSON.stringify(existingPopout.handoffState ?? null) !== JSON.stringify(request.handoffState)
+      ) {
+        throw new Error('E_CONFLICT:existing popout has different handoff state')
+      }
+      if (request.awaitContentReady && !this.committedPopoutContentReady.has(existingPopout.windowId)) {
+        if (!pending) throw new Error('E_NOT_READY:existing popout has no content-ready transaction')
+        await pending.promise
+      }
+      const reused = this.findLiveBrowserPopout(popout => popout.windowId === existingPopout.windowId)
+      if (!reused) throw new Error('E_STALE:existing popout closed during content-ready')
+      this.focusPopoutWindow(reused.windowId)
+      this.touchPopoutInteraction(reused.windowId)
+      const visible = senderId === undefined ? reused : this.popoutRecordForSender(reused, senderId)
+      return includeDisposition ? { ...visible, createDisposition: 'reused' } : visible
+    }
+    const liveBrowserPopouts = this.listPopouts().filter(popout => popout.mode === 'browserwindow' && this.isLivePopout(popout))
+    if (liveBrowserPopouts.length >= BROWSER_POPOUT_LIMIT) throw new Error('E_RATE_LIMITED:popout browserwindow limit reached')
 
     const createdAt = Date.now()
     const windowId = `popout-${randomUUID()}`
-    const title = request.title ?? `DevHub ${request.surface} ${String(request.targetId)}`
+    const title = request.title ?? `DevHub ${request.surface} ${String(targetId)}`
     const displayId = request.bounds ? this.resolveDisplayIdForBounds(request.bounds, screen.getAllDisplays()) : null
     let record = browserPopoutSchema.parse({
       windowId,
       surface: request.surface,
-      targetId: request.targetId,
-      mode: request.mode,
+      targetId,
+      target,
+      presentationKey,
+      targetState: 'resolved',
+      handoffState: request.handoffState,
+      mode: 'browserwindow',
       route: request.route,
       title,
       pinned: false,
+      ...(PANEL_POPOUT_SURFACES.has(request.surface)
+        ? { alwaysOnTop: true }
+        : {}),
       bounds: request.bounds ?? null,
       createdAt,
       lastInteractedAt: createdAt,
-      lastHeartbeatAt: request.mode === 'browserwindow' ? createdAt : undefined,
+      lastHeartbeatAt: createdAt,
       ...(displayId === null ? {} : { displayId }),
       bridgeState: 'pending'
     })
-    const upsertPopoutRecord = (nextRecord: PopoutRecord) => {
-      const popouts = this.listPopouts().filter(popout => popout.windowId !== windowId)
-      popouts.push(nextRecord)
-      this.store.set('popouts', popouts)
-    }
-
-    if (request.mode === 'browserwindow') {
-      const popoutWindow = this.createBrowserPopout(record)
-      this.popoutWindows.set(windowId, popoutWindow)
-      popoutWindow.once('closed', () => {
-        this.popoutWindows.delete(windowId)
-        this.updatePopoutBridgeState(windowId, 'closed')
-      })
-      upsertPopoutRecord(record)
-      try {
-        await this.loadPopoutWindow(popoutWindow, record)
-        const latestRecord = this.listPopouts().find(popout => popout.windowId === windowId)
-        record = browserPopoutSchema.parse({
-          ...(latestRecord ?? record),
-          bridgeState: 'connected'
-        })
-        upsertPopoutRecord(record)
-      } catch (error) {
-        console.error('[popout] createPopout failed loading window', { windowId, surface: request.surface, targetId: request.targetId, mode: request.mode }, error)
-        this.popoutWindows.delete(windowId)
-        this.store.set('popouts', this.listPopouts().filter(popout => popout.windowId !== windowId))
-        if (!popoutWindow.isDestroyed()) popoutWindow.close()
-        throw error
-      }
-    } else {
-      upsertPopoutRecord(record)
+    const popoutWindow = this.createBrowserPopout(record, request.awaitContentReady)
+    this.popoutWindows.set(windowId, popoutWindow)
+    this.livePopoutRecords.set(windowId, { surface: record.surface, targetId: record.targetId, target: record.target })
+    this.bindPopoutWindowLifecycle(windowId, popoutWindow)
+    this.upsertPopoutRecord(record)
+    const contentReadyTransaction = request.awaitContentReady
+      ? this.beginPopoutContentReadyTransaction(record, popoutWindow, !holdContentReadyTransaction)
+      : null
+    if (this.panelRendererSurface(record) && !contentReadyTransaction) this.armPanelPopoutReadyTimeout(windowId)
+    try {
+      await this.loadPopoutWindow(popoutWindow, record, contentReadyTransaction)
+      if (contentReadyTransaction) await contentReadyTransaction.promise
+      const popouts = this.listPopouts()
+      const latestRecord = popouts.find(popout => popout.windowId === windowId)
+      record = contentReadyTransaction || this.panelRendererSurface(record)
+        ? browserPopoutSchema.parse(latestRecord ?? record)
+        : browserPopoutSchema.parse({
+            ...(latestRecord ?? record),
+            bridgeState: 'connected'
+          })
+      this.setPopoutRecords([...popouts.filter(popout => popout.windowId !== windowId), record])
+    } catch (error) {
+      this.clearPanelPopoutReadyTimer(windowId)
+      this.rollbackPopoutContentReadyTransaction(windowId, error)
+      console.error('[popout] createPopout failed loading window', { windowId, surface: request.surface }, error)
+      if (!popoutWindow.isDestroyed()) this.closePopout({ windowId })
+      throw error
     }
 
     this.syncPopoutRssMonitor()
-    return record
+    const visible = senderId === undefined ? record : this.popoutRecordForSender(record, senderId)
+    return includeDisposition ? { ...visible, createDisposition: 'created' } : visible
   }
 
-  closePopout(input: { windowId: string }) {
+  closePopout(input: { windowId: string; closedAt?: number }) {
     const windowId = String(input.windowId)
     const popoutWindow = this.popoutWindows.get(windowId)
     const existingPopout = this.listPopouts().find(popout => popout.windowId === windowId) ?? null
-    this.scheduleClosedPopoutRssReleaseCheck(existingPopout, popoutWindow ?? null)
-    if (popoutWindow && !popoutWindow.isDestroyed()) popoutWindow.close()
-    this.popoutWindows.delete(windowId)
-    this.store.set('popouts', this.listPopouts().map(popout => (
-      popout.windowId === windowId ? { ...popout, bridgeState: 'closed' } : popout
-    )))
-    this.syncPopoutRssMonitor()
-    return { success: true, windowId }
+    const closedAt = Math.max(0, Math.round(input.closedAt ?? Date.now()))
+    if (!existingPopout) return { success: true, windowId, closed: true }
+    if (existingPopout.bridgeState === 'closed') return { success: true, windowId, closed: true }
+
+    if (existingPopout.mode !== 'browserwindow' || !popoutWindow || popoutWindow.isDestroyed()) {
+      this.finalizePopoutClosed(windowId, popoutWindow ?? null, closedAt)
+      return { success: true, windowId, closed: true }
+    }
+
+    if (!this.closingPopoutRequests.has(windowId)) {
+      this.closingPopoutRequests.set(windowId, closedAt)
+      this.captureClosingPopoutRssBaseline(existingPopout, popoutWindow)
+      popoutWindow.close()
+      if (!popoutWindow.isDestroyed()) {
+        queueMicrotask(() => {
+          if (!popoutWindow.isDestroyed()) this.closingPopoutRequests.delete(windowId)
+        })
+      }
+    }
+
+    return {
+      success: true,
+      windowId,
+      closed: popoutWindow.isDestroyed()
+    }
+  }
+
+  controlPopoutWindow(input: unknown) {
+    const request = popoutWindowControlRequestSchema.parse(input)
+    const popoutWindow = this.popoutWindows.get(request.windowId)
+    if (!popoutWindow || popoutWindow.isDestroyed()) throw new Error('E_NOT_FOUND:popout window')
+
+    if (request.action === 'focus') {
+      if (!this.focusPopoutWindow(request.windowId)) throw new Error('E_NOT_READY:popout window')
+      this.touchPopoutInteraction(request.windowId)
+      return popoutWindowControlResponseSchema.parse({
+        success: true,
+        windowId: request.windowId,
+        action: request.action,
+        maximized: popoutWindow.isMaximized() || this.popoutRestoreBounds.has(popoutWindow)
+      })
+    }
+
+    if (request.action === 'close') {
+      return this.closePopoutWindowAndConfirm(request.windowId).then(closed => {
+        if (!closed) throw new Error('E_CLOSE_VETOED:independent popout remains open')
+        return popoutWindowControlResponseSchema.parse({
+          success: true,
+          windowId: request.windowId,
+          action: request.action,
+          maximized: false
+        })
+      })
+    }
+
+    if (request.action === 'minimize') {
+      popoutWindow.minimize()
+    } else {
+      const restoreBounds = this.popoutRestoreBounds.get(popoutWindow)
+      if (restoreBounds) {
+        if (popoutWindow.isMaximized()) popoutWindow.unmaximize()
+        popoutWindow.setBounds(restoreBounds)
+        this.popoutRestoreBounds.delete(popoutWindow)
+      } else if (popoutWindow.isMaximized()) {
+        popoutWindow.unmaximize()
+      } else {
+        this.popoutRestoreBounds.set(popoutWindow, popoutWindow.getBounds())
+        popoutWindow.maximize()
+      }
+    }
+    this.touchPopoutInteraction(request.windowId)
+
+    return popoutWindowControlResponseSchema.parse({
+      success: true,
+      windowId: request.windowId,
+      action: request.action,
+      maximized: popoutWindow.isMaximized() || this.popoutRestoreBounds.has(popoutWindow)
+    })
   }
 
   listPopouts(): PopoutRecord[] {
-    return asArray(this.store.get('popouts', []), item => browserPopoutSchema.parse(item))
+    const records = new Map<string, PopoutRecord>()
+    const stored = this.store.get('popouts', [])
+    if (Array.isArray(stored)) {
+      for (const item of stored) {
+        const record = parseSupportedBrowserPopoutRecord(item)
+        if (record) records.set(record.windowId, record)
+      }
+    }
+    for (const [windowId, record] of this.runtimePopoutRecords) {
+      if (isSupportedBrowserPopoutRecord(record)) records.set(windowId, record)
+    }
+    return [...records.values()].map(popout => {
+      const lastHeartbeatAt = this.livePopoutHeartbeatAt.get(popout.windowId)
+      return lastHeartbeatAt === undefined
+        ? popout
+        : { ...popout, lastHeartbeatAt }
+    })
+  }
+
+  listPopoutsForSender(senderId: number): PopoutRecord[] {
+    const records = this.listPopouts()
+    if (this.isMainRendererSender(senderId)) return records
+    const ownWindowId = this.getPopoutSelfContext(senderId).windowId
+    return records.map(record => (
+      record.windowId === ownWindowId ? record : sanitizeBrowserPopoutForPersistence(record)
+    ))
+  }
+
+  private popoutRecordForSender(record: PopoutRecord, senderId: number): PopoutRecord {
+    if (this.isMainRendererSender(senderId)) return record
+    return this.getPopoutSelfContext(senderId).windowId === record.windowId
+      ? record
+      : sanitizeBrowserPopoutForPersistence(record)
+  }
+
+  getPopoutSelfContext(senderId: number): PopoutRecord {
+    for (const [windowId, popoutWindow] of this.popoutWindows) {
+      if (popoutWindow.isDestroyed() || popoutWindow.webContents.id !== senderId) continue
+      const record = this.runtimePopoutRecords.get(windowId)
+      if (!record || record.mode !== 'browserwindow' || record.bridgeState === 'closed') break
+      return browserPopoutSchema.parse(record)
+    }
+    throw new Error('E_FORBIDDEN:popout self context sender')
+  }
+
+  private livePopoutRecordEntries(): IterableIterator<[string, Pick<PopoutRecord, 'surface' | 'targetId' | 'target'>]> {
+    if (this.livePopoutRecords.size !== this.popoutWindows.size) {
+      const records = new Map(this.listPopouts().map(record => [record.windowId, record] as const))
+      this.livePopoutRecords.clear()
+      for (const [windowId, window] of this.popoutWindows) {
+        const record = records.get(windowId)
+        if (record && !window.isDestroyed()) {
+          this.livePopoutRecords.set(windowId, { surface: record.surface, targetId: record.targetId, target: record.target })
+        }
+      }
+    }
+    return this.livePopoutRecords.entries()
   }
 
   savePortPopoutPosition(input: unknown) {
     const request = portPopoutPositionSaveRequestSchema.parse(input)
-    const record = this.popoutPositionStore.set({
-      port: request.port,
-      position: request.position,
-      size: request.size
-    })
+    const record = {
+      x: Math.round(request.position.x),
+      y: Math.round(request.position.y),
+      ...(request.size ? {
+        w: Math.round(request.size.width),
+        h: Math.round(request.size.height)
+      } : {}),
+      updatedAt: Date.now()
+    }
+    this.runtimePortPopoutPositions.set(request.port, record)
     return portPopoutPositionSaveResponseSchema.parse({
       success: true,
       port: request.port,
@@ -1894,7 +2807,7 @@ export class R8RuntimeService {
 
   getPortPopoutPosition(input: unknown) {
     const request = portPopoutPositionGetRequestSchema.parse(input)
-    const record = this.popoutPositionStore.get(request.port)
+    const record = this.runtimePortPopoutPositions.get(request.port) ?? null
     return portPopoutPositionGetResponseSchema.parse({
       success: true,
       port: request.port,
@@ -1905,8 +2818,12 @@ export class R8RuntimeService {
   }
 
   async openPortPopout(input: unknown) {
+    if (typeof input === 'object' && input !== null && Reflect.get(input, 'mode') === 'floating') {
+      throw new Error('E_FEATURE_RETIRED:local floating popouts')
+    }
     const request = portPopoutOpenRequestSchema.parse(input)
-    const storedPosition = this.popoutPositionStore.get(request.port)
+    const target = this.resolveCachedPortPopoutTarget(request.port, request.pid)
+    const storedPosition = this.runtimePortPopoutPositions.get(request.port)
     const hintPosition = request.hintPosition ?? request.hint_position
     const position = hintPosition ?? (storedPosition ? { x: storedPosition.x, y: storedPosition.y } : { x: 24, y: 24 })
     const size = request.size ?? (
@@ -1922,8 +2839,9 @@ export class R8RuntimeService {
     }
     const popout = await this.createPopout({
       surface: 'port',
-      targetId: this.formatPortPopoutTarget(request.port, request.pid),
-      mode: request.mode,
+      targetId: serializePopoutLegacyTargetId(target),
+      target,
+      mode: 'browserwindow',
       route: '/monitor',
       bounds,
       title: `Port ${request.port} / PID ${request.pid}`
@@ -1940,10 +2858,13 @@ export class R8RuntimeService {
     })
   }
 
-  closePortPopout(input: unknown) {
+  async closePortPopout(input: unknown) {
     const request = portPopoutCloseRequestSchema.parse(input)
-    this.requirePortPopoutRecord(request.popoutId)
-    this.closePopout({ windowId: request.popoutId })
+    const { popout } = this.requirePortPopoutRecord(request.popoutId)
+    const closed = popout.mode === 'browserwindow'
+      ? await this.closePopoutWindowAndConfirm(request.popoutId)
+      : this.closePopout({ windowId: request.popoutId }).closed
+    if (!closed) throw new Error('E_CLOSE_VETOED:port popout remains open')
     return portPopoutCloseResponseSchema.parse({
       success: true,
       popoutId: request.popoutId,
@@ -1956,6 +2877,18 @@ export class R8RuntimeService {
     return portPopoutListResponseSchema.parse({
       success: true,
       popouts: this.getActivePortPopoutRecords().map(({ popout }) => this.toPortPopoutRuntimeRecord(popout)),
+      listedAt: Date.now()
+    })
+  }
+
+  listPortPopoutsForSender(senderId: number) {
+    if (this.isMainRendererSender(senderId)) return this.listPortPopouts()
+    const own = this.getPopoutSelfContext(senderId)
+    return portPopoutListResponseSchema.parse({
+      success: true,
+      popouts: this.getActivePortPopoutRecords()
+        .filter(({ popout }) => popout.windowId === own.windowId)
+        .map(({ popout }) => this.toPortPopoutRuntimeRecord(popout)),
       listedAt: Date.now()
     })
   }
@@ -1973,21 +2906,22 @@ export class R8RuntimeService {
     })
   }
 
-  batchPortPopouts(input: unknown) {
+  async batchPortPopouts(input: unknown) {
     const request = portPopoutBatchRequestSchema.parse(input)
-    const results = request.operations.map(operation => {
+    const results = []
+    for (const operation of request.operations) {
       try {
         if (operation.action === 'close') {
-          this.closePortPopout({ popoutId: operation.popoutId, reason: 'force' })
+          await this.closePortPopout({ popoutId: operation.popoutId, reason: 'force' })
         } else {
           this.pinPortPopout({ popoutId: operation.popoutId, pinned: operation.action === 'pin' })
         }
-        return { popoutId: operation.popoutId, action: operation.action, success: true }
+        results.push({ popoutId: operation.popoutId, action: operation.action, success: true })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        return { popoutId: operation.popoutId, action: operation.action, success: false, message }
+        results.push({ popoutId: operation.popoutId, action: operation.action, success: false, message })
       }
-    })
+    }
 
     return portPopoutBatchResponseSchema.parse({
       success: results.every(result => result.success),
@@ -2018,21 +2952,8 @@ export class R8RuntimeService {
     })
   }
 
-  async demotePortPopout(input: unknown) {
-    const request = portPopoutDemoteRequestSchema.parse(input)
-    const existing = this.requirePortPopoutRecord(request.popoutId)
-    if (existing.popout.mode !== 'browserwindow') {
-      throw new Error('E_VALIDATION:port popout is not a BrowserWindow')
-    }
-    const demoted = await this.demotePopout({ windowId: request.popoutId })
-
-    return portPopoutDemoteResponseSchema.parse({
-      success: true,
-      popoutId: request.popoutId,
-      floatingId: demoted.floatingId,
-      popout: this.toPortPopoutRuntimeRecord(demoted.popout),
-      demotedAt: Date.now()
-    })
+  async demotePortPopout(_input: unknown): Promise<never> {
+    throw new Error('E_FEATURE_RETIRED:local floating popouts')
   }
 
   pinPopout(input: { windowId: string; pinned: boolean }) {
@@ -2042,26 +2963,25 @@ export class R8RuntimeService {
     const popoutWindow = this.popoutWindows.get(windowId)
     popoutWindow?.setAlwaysOnTop(pinned)
     const popouts = this.listPopouts().map(popout => (
-      popout.windowId === windowId ? { ...popout, pinned, lastInteractedAt: updatedAt } : popout
+      popout.windowId === windowId ? { ...popout, pinned, alwaysOnTop: pinned, lastInteractedAt: updatedAt } : popout
     ))
-    this.store.set('popouts', popouts)
+    this.setPopoutRecords(popouts)
     void this.closeRssHeavyPopouts({ now: updatedAt })
     return popouts.find(popout => popout.windowId === windowId) ?? null
   }
 
-  savePopoutBounds(input: { windowId: string; bounds: { x: number; y: number; width: number; height: number } }) {
-    const windowId = String(input.windowId)
-    const updatedAt = Date.now()
-    const bounds = {
-      x: Math.round(input.bounds.x),
-      y: Math.round(input.bounds.y),
-      width: Math.max(280, Math.round(input.bounds.width)),
-      height: Math.max(200, Math.round(input.bounds.height))
+  private normalizePopoutBounds(bounds: { x: number; y: number; width: number; height: number }): PopoutBounds {
+    return {
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.max(280, Math.round(bounds.width)),
+      height: Math.max(200, Math.round(bounds.height))
     }
-    const popoutWindow = this.popoutWindows.get(windowId)
-    if (popoutWindow && !popoutWindow.isDestroyed()) popoutWindow.setBounds(bounds)
+  }
+
+  private persistPopoutBoundsRecord(windowId: string, bounds: PopoutBounds, updatedAt = Date.now()): void {
     const displayId = this.resolveDisplayIdForBounds(bounds, screen.getAllDisplays())
-    const popouts = this.listPopouts().map(popout => (
+    this.setPopoutRecords(this.listPopouts().map(popout => (
       popout.windowId === windowId
         ? browserPopoutSchema.parse({
           ...popout,
@@ -2073,8 +2993,15 @@ export class R8RuntimeService {
           lastInteractedAt: updatedAt
         })
         : popout
-    ))
-    this.store.set('popouts', popouts)
+    )))
+  }
+
+  savePopoutBounds(input: { windowId: string; bounds: { x: number; y: number; width: number; height: number } }) {
+    const windowId = String(input.windowId)
+    const bounds = this.normalizePopoutBounds(input.bounds)
+    const popoutWindow = this.popoutWindows.get(windowId)
+    if (popoutWindow && !popoutWindow.isDestroyed()) popoutWindow.setBounds(bounds)
+    this.persistPopoutBoundsRecord(windowId, bounds)
     return { success: true, windowId, bounds }
   }
 
@@ -2094,52 +3021,33 @@ export class R8RuntimeService {
     return { ...saved, monitorIndex: input.monitorIndex }
   }
 
-  async promotePopoutFromFloating(input: { floatingId: string; bounds?: { x: number; y: number; width: number; height: number }; alwaysOnTop?: boolean }) {
-    const existing = this.listPopouts().find(popout => popout.windowId === input.floatingId)
-    if (existing) this.closePopout({ windowId: existing.windowId })
-    const popout = await this.createPopout({
-      surface: existing?.surface ?? 'port',
-      targetId: existing?.targetId ?? input.floatingId,
-      mode: 'browserwindow',
-      route: existing?.route ?? '/monitor',
-      bounds: input.bounds ?? existing?.bounds ?? undefined,
-      title: existing?.title ?? 'DevHub Popout'
-    })
-    // 0525 R2: "悬浮" always implies setAlwaysOnTop=true
-    this.pinPopout({ windowId: popout.windowId, pinned: true })
-    return { success: true, browserPopoutId: popout.windowId, popout }
+  async promotePopoutFromFloating(_input: { floatingId: string; bounds?: { x: number; y: number; width: number; height: number }; alwaysOnTop?: boolean }): Promise<never> {
+    throw new Error('E_FEATURE_RETIRED:local floating popouts')
   }
 
-  async demotePopout(input: { windowId: string }) {
-    const existing = this.listPopouts().find(popout => popout.windowId === input.windowId)
-    if (!existing) throw new Error('E_NOT_FOUND:popout')
-    this.closePopout({ windowId: existing.windowId })
-    const floating = await this.createPopout({
-      surface: existing.surface,
-      targetId: existing.targetId,
-      mode: 'floating',
-      route: existing.route,
-      bounds: existing.bounds ?? undefined,
-      title: existing.title
-    })
-    return { success: true, floatingId: floating.windowId, popout: floating }
+  async demotePopout(_input: { windowId: string }): Promise<never> {
+    throw new Error('E_FEATURE_RETIRED:local floating popouts')
   }
 
-  handlePopoutBridgeMessage(input: unknown) {
+  handlePopoutBridgeMessage(input: unknown, senderId?: number) {
     const message = popoutBridgeMessageSchema.parse(input)
 
     if (message.type === 'heartbeat') {
       return this.recordPopoutHeartbeat({ windowId: message.windowId, at: message.at })
     }
 
+    if (message.type === 'content-ready') {
+      if (senderId === undefined) throw new Error('E_FORBIDDEN:popout content-ready sender')
+      return this.recordPopoutContentReady(message, senderId)
+    }
+
+    if (message.type === 'handoff-prepare' || message.type === 'handoff-rollback' || message.type === 'handoff-commit') {
+      throw new Error('E_FORBIDDEN:main-only popout bridge message')
+    }
+
     if (message.type === 'close-request') {
       this.touchPopoutInteraction(message.windowId)
       return this.closePopout({ windowId: message.windowId })
-    }
-
-    if (message.type === 'demote-request') {
-      this.touchPopoutInteraction(message.windowId)
-      return this.demotePopout({ windowId: message.windowId })
     }
 
     if (message.type === 'focus-main') {
@@ -2151,6 +3059,36 @@ export class R8RuntimeService {
         return { success: true, windowId: message.windowId, type: message.type }
       }
       return { success: false, windowId: message.windowId, type: message.type }
+    }
+
+    if (message.type === 'drawer-terminal-selection') {
+      if (senderId === undefined || !this.isPopoutBridgeSender(message.windowId, senderId)) {
+        throw new Error('E_FORBIDDEN:popout bridge sender')
+      }
+      const existing = this.listPopouts().find(popout => popout.windowId === message.windowId)
+      if (
+        !existing
+        || existing.surface !== 'drawer'
+        || existing.target?.kind !== 'drawer'
+        || existing.target.contentId !== 'terminal'
+        || existing.handoffState?.kind !== 'drawer'
+      ) {
+        throw new Error('E_VALIDATION:terminal selection requires a terminal drawer popout')
+      }
+      const updated = browserPopoutSchema.parse({
+        ...existing,
+        handoffState: { ...existing.handoffState, terminalSelection: message.terminalSelection },
+        lastInteractedAt: Date.now()
+      })
+      this.upsertPopoutRecord(updated)
+      const pending = this.pendingPopoutContentReady.get(message.windowId)
+      if (pending?.destinationKind === 'main-renderer') {
+        this.rollbackPopoutContentReadyTransaction(
+          message.windowId,
+          new Error('E_STALE:terminal selection changed during handoff')
+        )
+      }
+      return { success: true, windowId: message.windowId, type: message.type }
     }
 
     if (message.type === 'sync') {
@@ -2211,19 +3149,233 @@ export class R8RuntimeService {
     return { success: true, windowId: message.windowId, type: message.type, sentWindowIds }
   }
 
+  isPopoutBridgeSender(windowId: string, senderId: number): boolean {
+    const record = this.listPopouts().find(popout => popout.windowId === windowId)
+    const popoutWindow = this.popoutWindows.get(windowId)
+    return Boolean(record && this.isLivePopout(record) && popoutWindow && popoutWindow.webContents.id === senderId)
+  }
+
+  isPopoutContentReadySender(windowId: string, senderId: number): boolean {
+    const transaction = this.pendingPopoutContentReady.get(windowId)
+    if (!transaction) return this.isPopoutBridgeSender(windowId, senderId)
+    if (transaction.destinationWebContentsId !== senderId) return false
+    return transaction.destinationKind === 'main-renderer'
+      ? this.isMainRendererSender(senderId)
+      : this.isPopoutBridgeSender(windowId, senderId)
+  }
+
+  isMainRendererSender(senderId: number): boolean {
+    const mainWindow = this.getMainWindow()
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.id !== senderId) return false
+    const webContents = mainWindow.webContents
+    return !(typeof webContents.isDestroyed === 'function' && webContents.isDestroyed())
+      && !(typeof webContents.isCrashed === 'function' && webContents.isCrashed())
+  }
+
+  isTrustedRendererSender(senderId: number): boolean {
+    if (this.isMainRendererSender(senderId)) return true
+    return this.listLiveBrowserPopouts().some(popout => this.isPopoutBridgeSender(popout.windowId, senderId))
+  }
+
+  isPortFullSender(senderId: number): boolean {
+    return this.listLiveBrowserPopouts().some(popout => (
+      popout.surface === 'port-full'
+      && popout.target?.kind === 'singleton'
+      && popout.target.surface === 'port-full'
+      && this.isPopoutBridgeSender(popout.windowId, senderId)
+    ))
+  }
+
+  isPortDetailSender(senderId: number, target: Extract<PopoutTarget, { kind: 'port' }>): boolean {
+    if (this.isMainRendererSender(senderId)) return true
+    const requestedKey = createPortDetailTargetKey(target)
+    return this.listLiveBrowserPopouts().some(popout => {
+      if (!this.isPopoutBridgeSender(popout.windowId, senderId)) return false
+      if (
+        popout.surface === 'port-full'
+        && popout.target?.kind === 'singleton'
+        && popout.target.surface === 'port-full'
+      ) return true
+      if ((popout.surface === 'port' || popout.surface === 'port-detail') && popout.target?.kind === 'port') {
+        return createPortDetailTargetKey(popout.target) === requestedKey
+      }
+      const handoffState = popout.handoffState as PopoutHandoffState & {
+        portDetailTarget?: Extract<PopoutTarget, { kind: 'port' }>
+      }
+      return popout.surface === 'drawer'
+        && popout.target?.kind === 'drawer'
+        && popout.target.contentId === 'monitor.port-detail'
+        && handoffState?.kind === 'drawer'
+        && handoffState.portDetailTarget !== undefined
+        && createPortDetailTargetKey(handoffState.portDetailTarget) === requestedKey
+    })
+  }
+
+  isWindowDetailSender(senderId: number, target: Extract<PopoutTarget, { kind: 'window' }>): boolean {
+    if (this.isMainRendererSender(senderId)) return true
+    return this.listLiveBrowserPopouts().some(popout => {
+      if (!this.isPopoutBridgeSender(popout.windowId, senderId)) return false
+      if (
+        popout.surface === 'window'
+        && popout.target?.kind === 'singleton'
+        && popout.target.surface === 'window'
+      ) return true
+      const ownedTarget = (popout.surface === 'window' || popout.surface === 'window-detail') && popout.target?.kind === 'window'
+        ? popout.target
+        : popout.surface === 'drawer' && popout.target?.kind === 'drawer'
+          && popout.target.contentId === 'monitor.window-detail' && popout.handoffState?.kind === 'drawer'
+          && popout.handoffState.detailSelection?.target.kind === 'window'
+            ? popout.handoffState.detailSelection.target : null
+      return ownedTarget?.hwnd === target.hwnd
+        && ownedTarget.ownerPid === target.ownerPid
+        && ownedTarget.ownerProcessStartedAt === target.ownerProcessStartedAt
+        && ownedTarget.fingerprintHash === target.fingerprintHash
+        && ownedTarget.windowLeaseId === target.windowLeaseId
+    })
+  }
+
+  isWindowInventorySender(senderId: number): boolean {
+    if (this.isMainRendererSender(senderId)) return true
+    return this.listLiveBrowserPopouts().some(popout => (
+      this.isPopoutBridgeSender(popout.windowId, senderId)
+      && popout.surface === 'window'
+      && popout.target?.kind === 'singleton'
+      && popout.target.surface === 'window'
+    ))
+  }
+
+  isProcessOperationSender(senderId: number, target: Extract<PopoutTarget, { kind: 'process' }>): boolean {
+    if (this.isMainRendererSender(senderId)) return true
+    return this.listLiveBrowserPopouts().some(popout => {
+      if (!this.isPopoutBridgeSender(popout.windowId, senderId)) return false
+      if (
+        popout.surface === 'process'
+        && popout.target?.kind === 'singleton'
+        && popout.target.surface === 'process'
+      ) return true
+      const ownedTarget = (popout.surface === 'process' || popout.surface === 'process-detail') && popout.target?.kind === 'process'
+        ? popout.target
+        : popout.surface === 'drawer' && popout.target?.kind === 'drawer'
+          && popout.target.contentId === 'monitor.process-detail' && popout.handoffState?.kind === 'drawer'
+          && popout.handoffState.detailSelection?.target.kind === 'process'
+            ? popout.handoffState.detailSelection.target : null
+      return ownedTarget?.pid === target.pid
+        && ownedTarget.processStartedAt === target.processStartedAt
+    })
+  }
+
+  isPopoutMutationSender(windowId: string, senderId: number): boolean {
+    if (this.isMainRendererSender(senderId) || this.isPopoutBridgeSender(windowId, senderId)) return true
+    return this.listLiveBrowserPopouts().some(popout => (
+      this.isPopoutBridgeSender(popout.windowId, senderId)
+      && (
+        popout.surface === 'r8-ops'
+        || (popout.target?.kind === 'drawer' && popout.target.contentId === 'popout.manager')
+      )
+    ))
+  }
+
+  recordPopoutContentReady(message: PopoutContentReadyMessage, senderId: number) {
+    if (!this.isPopoutContentReadySender(message.windowId, senderId)) {
+      throw new Error('E_FORBIDDEN:popout content-ready sender')
+    }
+    const transaction = this.pendingPopoutContentReady.get(message.windowId)
+    if (!transaction) {
+      const committed = this.committedPopoutContentReady.get(message.windowId)
+      if (!committed || committed.transactionId !== message.transactionId) {
+        throw new Error('E_STALE:popout content-ready transaction')
+      }
+      if (committed.nonce !== message.nonce) throw new Error('E_FORBIDDEN:popout content-ready nonce')
+      if (committed.handoffRevision !== message.handoffRevision || committed.handoffHash !== message.handoffHash) {
+        throw new Error('E_STALE:popout content-ready handoff')
+      }
+      return { success: true, windowId: message.windowId, type: message.type, duplicate: true }
+    }
+    if (transaction.destinationWebContentsId !== senderId) throw new Error('E_FORBIDDEN:popout content-ready sender')
+    if (transaction.transactionId !== message.transactionId) throw new Error('E_STALE:popout content-ready transaction')
+    if (transaction.nonce !== message.nonce) throw new Error('E_FORBIDDEN:popout content-ready nonce')
+    if (transaction.handoffRevision !== message.handoffRevision || transaction.handoffHash !== message.handoffHash) {
+      throw new Error('E_STALE:popout content-ready handoff')
+    }
+    if (Date.now() > transaction.expiresAt) {
+      const error = new Error('E_TIMEOUT:popout content-ready transaction')
+      this.rollbackPopoutContentReadyTransaction(message.windowId, error)
+      throw error
+    }
+
+    const existing = this.listPopouts().find(popout => popout.windowId === message.windowId)
+    const popoutWindow = this.popoutWindows.get(message.windowId)
+    const destinationAvailable = transaction.destinationKind === 'main-renderer'
+      ? this.isMainRendererSender(senderId)
+      : Boolean(popoutWindow && !popoutWindow.isDestroyed())
+    if (!existing || existing.mode !== 'browserwindow' || !popoutWindow || popoutWindow.isDestroyed() || !destinationAvailable) {
+      const error = new Error('E_NOT_FOUND:popout content-ready destination')
+      this.rollbackPopoutContentReadyTransaction(message.windowId, error)
+      throw error
+    }
+
+    try {
+      this.assertPopoutHandoffSourceCurrent(transaction)
+    } catch (error) {
+      this.rollbackPopoutContentReadyTransaction(message.windowId, error)
+      throw error
+    }
+
+    transaction.phase = 'destination-ready'
+    const contentReadyAt = Date.now()
+    if (transaction.destinationKind === 'main-renderer') {
+      clearTimeout(transaction.timer)
+      transaction.resolve()
+      return {
+        success: true,
+        windowId: message.windowId,
+        type: message.type,
+        contentReadyAt,
+        bridgeState: existing.bridgeState
+      }
+    }
+    const updated = browserPopoutSchema.parse({
+      ...existing,
+      bridgeState: 'connected',
+      lastHeartbeatAt: Math.max(existing.lastHeartbeatAt ?? 0, contentReadyAt)
+    })
+    this.livePopoutHeartbeatAt.set(message.windowId, updated.lastHeartbeatAt ?? contentReadyAt)
+    this.upsertPopoutRecord(updated)
+    this.clearPanelPopoutReadyTimer(message.windowId)
+    if (transaction.autoCommit) this.commitBrowserWindowContentReadyTransaction(transaction)
+    transaction.resolve()
+    this.focusPopoutWindow(message.windowId)
+    return {
+      success: true,
+      windowId: message.windowId,
+      type: message.type,
+      contentReadyAt,
+      bridgeState: updated.bridgeState
+    }
+  }
+
   recordPopoutHeartbeat(input: { windowId: string; at?: number }) {
     const heartbeatAt = Math.max(0, Math.round(input.at ?? Date.now()))
     const existing = this.listPopouts().find(popout => popout.windowId === input.windowId)
     if (!existing) throw new Error('E_NOT_FOUND:popout')
     if (existing.mode !== 'browserwindow') throw new Error('E_VALIDATION:heartbeat is only valid for browserwindow popouts')
+    if (!this.isLivePopout(existing)) throw new Error('E_NOT_FOUND:popout window')
+    const transactionPending = this.pendingPopoutContentReady.has(input.windowId)
+    const bridgeState = transactionPending ? 'pending' : 'connected'
+    this.livePopoutHeartbeatAt.set(input.windowId, heartbeatAt)
+    if (existing.bridgeState === bridgeState) {
+      return { success: true, windowId: input.windowId, heartbeatAt, bridgeState }
+    }
     const updated = browserPopoutSchema.parse({
       ...existing,
-      bridgeState: 'connected',
+      bridgeState,
       lastHeartbeatAt: heartbeatAt
     })
-    this.store.set('popouts', this.listPopouts().map(popout => (
-      popout.windowId === input.windowId ? updated : popout
-    )))
+    this.upsertPopoutRecord(updated)
+    if (!transactionPending) {
+      this.clearPanelPopoutReadyTimer(input.windowId)
+      if (this.panelRendererSurface(updated)) this.focusPopoutWindow(input.windowId)
+    }
     return { success: true, windowId: input.windowId, heartbeatAt, bridgeState: updated.bridgeState }
   }
 
@@ -2235,17 +3387,11 @@ export class R8RuntimeService {
       if (popout.mode !== 'browserwindow' || popout.bridgeState === 'closed' || !popout.lastHeartbeatAt) return popout
       if (now - popout.lastHeartbeatAt <= timeoutMs) return popout
 
-      const popoutWindow = this.popoutWindows.get(popout.windowId)
-      if (popoutWindow && !popoutWindow.isDestroyed()) popoutWindow.close()
-      this.popoutWindows.delete(popout.windowId)
-      closedWindowIds.push(popout.windowId)
-      return browserPopoutSchema.parse({
-        ...popout,
-        bridgeState: 'closed',
-        closedAt: now
-      })
+      const result = this.closePopout({ windowId: popout.windowId, closedAt: now })
+      if (result.closed) closedWindowIds.push(popout.windowId)
+      return this.listPopouts().find(item => item.windowId === popout.windowId) ?? popout
     })
-    if (closedWindowIds.length > 0) this.store.set('popouts', popouts)
+    if (closedWindowIds.length > 0) this.setPopoutRecords(popouts)
     this.syncPopoutRssMonitor()
     return { success: true, closedWindowIds, closedAt: now, timeoutMs }
   }
@@ -2254,41 +3400,116 @@ export class R8RuntimeService {
     const restoredAt = Math.max(0, Math.round(input.now ?? Date.now()))
     const restoredWindowIds: string[] = []
     const skipped: Array<{ windowId: string; reason: string }> = []
+    const records = this.listPopouts()
+    const activePresentationKeys = new Set<string>()
+    let activeBrowserPopoutCount = 0
 
-    for (const popout of this.listPopouts()) {
-      if (popout.mode !== 'browserwindow' || !popout.pinned || popout.bridgeState === 'closed') continue
+    for (const popout of records) {
+      if (!this.isLivePopout(popout)) continue
+      activeBrowserPopoutCount += 1
+      if (popout.presentationKey) activePresentationKeys.add(popout.presentationKey)
+    }
+
+    for (const popout of records) {
+      if (!popout.pinned || popout.bridgeState === 'closed') continue
+      if (popout.targetState === 'unresolved') {
+        skipped.push({ windowId: popout.windowId, reason: 'unresolved-runtime-context' })
+        continue
+      }
       if (this.isLivePopout(popout)) {
         skipped.push({ windowId: popout.windowId, reason: 'already-live' })
+        continue
+      }
+      let target: PopoutTarget
+      try {
+        target = this.resolveAndValidatePopoutTarget({
+          surface: popout.surface,
+          targetId: popout.targetId,
+          ...(popout.target ? { target: popout.target } : {})
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const stale = message.startsWith('E_STALE:') || message.startsWith('E_NOT_FOUND:')
+        const targetNotReady = Boolean(popout.target) && (
+          message.startsWith('E_UNRESOLVED:') || message.startsWith('E_NOT_FOUND:')
+        )
+        const reason = message.includes('EXTERNAL_AI_TASK_RECALL_ONLY')
+          ? 'external-ai-task-recall-only'
+          : targetNotReady
+            ? 'target-not-ready'
+            : popout.surface === 'ai-task-detail'
+              ? 'stale-ai-task-generation'
+              : stale
+                ? 'stale-target-identity'
+                : 'unresolved-legacy-target'
+        const skippedRecord = browserPopoutSchema.parse({
+          ...popout,
+          targetState: targetNotReady ? 'pending' : stale ? 'stale' : 'unresolved',
+          bridgeState: targetNotReady ? 'pending' : 'closed',
+          closedAt: targetNotReady ? undefined : restoredAt
+        })
+        if (targetNotReady) delete skippedRecord.closedAt
+        this.upsertPopoutRecord(skippedRecord)
+        skipped.push({ windowId: popout.windowId, reason })
+        continue
+      }
+
+      const presentationKey = createPopoutPresentationKey(popout.surface, target)
+      if (activePresentationKeys.has(presentationKey)) {
+        skipped.push({ windowId: popout.windowId, reason: 'duplicate-presentation' })
+        continue
+      }
+      if (activeBrowserPopoutCount >= BROWSER_POPOUT_LIMIT) {
+        skipped.push({ windowId: popout.windowId, reason: 'browserwindow-limit' })
         continue
       }
 
       const restoredRecord = browserPopoutSchema.parse({
         ...popout,
+        targetId: serializePopoutLegacyTargetId(target),
+        target,
+        presentationKey,
+        targetState: 'resolved',
         bridgeState: 'pending',
+        closedAt: undefined,
         restoredAt,
         lastHeartbeatAt: restoredAt
       })
+      delete restoredRecord.closedAt
+      activePresentationKeys.add(presentationKey)
+      activeBrowserPopoutCount += 1
       const popoutWindow = this.createBrowserPopout(restoredRecord)
       this.popoutWindows.set(restoredRecord.windowId, popoutWindow)
-      popoutWindow.once('closed', () => {
-        this.popoutWindows.delete(restoredRecord.windowId)
-        this.updatePopoutBridgeState(restoredRecord.windowId, 'closed')
+      this.livePopoutRecords.set(restoredRecord.windowId, {
+        surface: restoredRecord.surface,
+        targetId: restoredRecord.targetId,
+        target: restoredRecord.target
       })
+      this.bindPopoutWindowLifecycle(restoredRecord.windowId, popoutWindow)
+      this.upsertPopoutRecord(restoredRecord)
+      if (this.panelRendererSurface(restoredRecord)) this.armPanelPopoutReadyTimeout(restoredRecord.windowId)
 
       try {
         await this.loadPopoutWindow(popoutWindow, restoredRecord)
-        this.upsertPopoutRecord(browserPopoutSchema.parse({
-          ...restoredRecord,
-          bridgeState: 'connected'
-        }))
+        if (!this.panelRendererSurface(restoredRecord)) {
+          this.upsertPopoutRecord(browserPopoutSchema.parse({
+            ...restoredRecord,
+            bridgeState: 'connected'
+          }))
+        }
         restoredWindowIds.push(restoredRecord.windowId)
       } catch (error) {
+        activePresentationKeys.delete(presentationKey)
+        activeBrowserPopoutCount -= 1
+        this.clearPanelPopoutReadyTimer(restoredRecord.windowId)
         if (!popoutWindow.isDestroyed()) popoutWindow.close()
-        this.upsertPopoutRecord(browserPopoutSchema.parse({
+        const pendingRecord = browserPopoutSchema.parse({
           ...restoredRecord,
-          bridgeState: 'closed',
-          closedAt: restoredAt
-        }))
+          bridgeState: 'pending',
+          closedAt: undefined
+        })
+        delete pendingRecord.closedAt
+        this.upsertPopoutRecord(pendingRecord)
         skipped.push({ windowId: restoredRecord.windowId, reason: error instanceof Error ? error.message : String(error) })
       }
     }
@@ -2311,16 +3532,11 @@ export class R8RuntimeService {
         return popout
       }
 
-      if (popoutWindow && !popoutWindow.isDestroyed()) popoutWindow.close()
-      this.popoutWindows.delete(popout.windowId)
-      closedWindowIds.push(popout.windowId)
-      return browserPopoutSchema.parse({
-        ...popout,
-        bridgeState: 'closed',
-        closedAt
-      })
+      const result = this.closePopout({ windowId: popout.windowId, closedAt })
+      if (result.closed) closedWindowIds.push(popout.windowId)
+      return this.listPopouts().find(item => item.windowId === popout.windowId) ?? popout
     })
-    if (closedWindowIds.length > 0) this.store.set('popouts', popouts)
+    if (closedWindowIds.length > 0) this.setPopoutRecords(popouts)
     this.syncPopoutRssMonitor()
     return { success: true, closedWindowIds, survivingPinnedWindowIds, closedAt }
   }
@@ -2384,7 +3600,7 @@ export class R8RuntimeService {
       })
     })
 
-    if (affectedPopouts.length > 0) this.store.set('popouts', popouts)
+    if (affectedPopouts.length > 0) this.setPopoutRecords(popouts)
     const event = popoutScreenEventSchema.parse({
       type: input.type,
       affectedPopouts,
@@ -2404,17 +3620,11 @@ export class R8RuntimeService {
       const lastInteractedAt = popout.lastInteractedAt ?? popout.createdAt
       if (closedAt - lastInteractedAt <= idleMs) return popout
 
-      const popoutWindow = this.popoutWindows.get(popout.windowId)
-      if (popoutWindow && !popoutWindow.isDestroyed()) popoutWindow.close()
-      this.popoutWindows.delete(popout.windowId)
-      closedWindowIds.push(popout.windowId)
-      return browserPopoutSchema.parse({
-        ...popout,
-        bridgeState: 'closed',
-        closedAt
-      })
+      const result = this.closePopout({ windowId: popout.windowId, closedAt })
+      if (result.closed) closedWindowIds.push(popout.windowId)
+      return this.listPopouts().find(item => item.windowId === popout.windowId) ?? popout
     })
-    if (closedWindowIds.length > 0) this.store.set('popouts', popouts)
+    if (closedWindowIds.length > 0) this.setPopoutRecords(popouts)
     this.syncPopoutRssMonitor()
     return { success: true, closedWindowIds, closedAt, idleMs }
   }
@@ -2422,8 +3632,7 @@ export class R8RuntimeService {
   closeRssHeavyPopouts(input: { now?: number; appMetrics?: readonly ProcessMetric[]; popoutRssByWindowId?: Record<string, number> } = {}) {
     const closedAt = Math.max(0, Math.round(input.now ?? Date.now()))
     const appMetrics = input.appMetrics ?? this.getAppMetricsSnapshot()
-    const popouts = this.listPopouts()
-      .filter(popout => popout.mode === 'browserwindow' && this.isLivePopout(popout))
+    const popouts = this.listRssManagedBrowserPopouts()
       .map(popout => {
         const rssOverride = input.popoutRssByWindowId?.[popout.windowId]
         if (typeof rssOverride === 'number' && Number.isFinite(rssOverride) && rssOverride >= 0) {
@@ -2486,9 +3695,11 @@ export class R8RuntimeService {
         continue
       }
 
-      this.closePopout({ windowId: item.popout.windowId })
-      closedWindowIds.push(item.popout.windowId)
-      totalRssMb = Math.max(0, totalRssMb - item.rssMb)
+      const closeResult = this.closePopout({ windowId: item.popout.windowId })
+      if (closeResult.closed) {
+        closedWindowIds.push(item.popout.windowId)
+        totalRssMb = Math.max(0, totalRssMb - item.rssMb)
+      }
     }
 
     this.syncPopoutRssMonitor()
@@ -2508,14 +3719,18 @@ export class R8RuntimeService {
     return this.listPopouts().filter(popout => popout.mode === 'browserwindow' && this.isLivePopout(popout))
   }
 
+  private listRssManagedBrowserPopouts(): PopoutRecord[] {
+    return this.listLiveBrowserPopouts().filter(popout => popout.surface === 'port')
+  }
+
   private startPopoutRssMonitor(): void {
     if (this.popoutRssMonitorTimer) return
     if (process.env.NODE_ENV === 'test' || process.env.VITEST) return
-    if (this.listLiveBrowserPopouts().length === 0) return
+    if (this.listRssManagedBrowserPopouts().length === 0) return
 
     this.popoutRssMonitorTimer = setInterval(() => {
       void this.closeRssHeavyPopouts()
-      if (this.listLiveBrowserPopouts().length === 0) this.stopPopoutRssMonitor()
+      if (this.listRssManagedBrowserPopouts().length === 0) this.stopPopoutRssMonitor()
     }, BROWSER_POPOUT_RSS_MONITOR_INTERVAL_MS)
     this.popoutRssMonitorTimer.unref?.()
   }
@@ -2527,7 +3742,7 @@ export class R8RuntimeService {
   }
 
   private syncPopoutRssMonitor(): void {
-    if (this.listLiveBrowserPopouts().length > 0) {
+    if (this.listRssManagedBrowserPopouts().length > 0) {
       this.startPopoutRssMonitor()
       return
     }
@@ -2617,14 +3832,14 @@ export class R8RuntimeService {
   private scheduleClosedPopoutRssReleaseCheck(popout: PopoutRecord | null, popoutWindow: BrowserWindow | null): void {
     if (!popout || popout.mode !== 'browserwindow') return
     if (!this.shouldScheduleClosedPopoutRssReleaseChecks()) return
-    if (!popoutWindow || popoutWindow.isDestroyed()) return
 
-    const pid = this.resolveBrowserWindowProcessId(popoutWindow)
+    const baseline = this.closingPopoutRssBaselines.get(popout.windowId)
+    const pid = baseline?.pid ?? this.resolveBrowserWindowProcessId(popoutWindow)
     const scheduledAt = Date.now()
     const pending: PendingClosedPopoutRssCheck = {
       windowId: popout.windowId,
       pid,
-      rssBeforeMb: pid == null ? null : this.readProcessRssMb(pid),
+      rssBeforeMb: baseline?.rssBeforeMb ?? (pid == null ? null : this.readProcessRssMb(pid)),
       scheduledAt,
       dueAt: scheduledAt + BROWSER_POPOUT_RSS_RELEASE_CHECK_DELAY_MS,
       timer: null
@@ -2638,6 +3853,21 @@ export class R8RuntimeService {
     }, BROWSER_POPOUT_RSS_RELEASE_CHECK_DELAY_MS)
     pending.timer.unref?.()
     this.closedPopoutRssChecks.set(popout.windowId, pending)
+  }
+
+  private captureClosingPopoutRssBaseline(popout: PopoutRecord, popoutWindow: BrowserWindow): void {
+    if (!this.shouldScheduleClosedPopoutRssReleaseChecks()) return
+    const pid = this.resolveBrowserWindowProcessId(popoutWindow)
+    const now = Date.now()
+    const recentSharedBaseline = pid == null
+      ? null
+      : [...this.closedPopoutRssChecks.values()].find(pending => (
+          pending.pid === pid && now - pending.scheduledAt <= BROWSER_POPOUT_RSS_BASELINE_REUSE_MS
+        ))?.rssBeforeMb ?? null
+    this.closingPopoutRssBaselines.set(popout.windowId, {
+      pid,
+      rssBeforeMb: pid == null ? null : recentSharedBaseline ?? this.readProcessRssMb(pid)
+    })
   }
 
   private clearClosedPopoutRssReleaseChecks(): void {
@@ -2709,11 +3939,18 @@ export class R8RuntimeService {
     })
   }
 
-  private normalizeDrawerStates(input: unknown): DrawerState[] {
+  private parseDrawerStates(input: unknown): DrawerState[] {
     const rawStates = Array.isArray(input)
       ? input
       : DRAWER_SLOTS.map(slot => (input as Partial<Record<DrawerSlot, unknown>> | null | undefined)?.[slot]).filter(Boolean)
-    const parsed = asArray(rawStates, item => this.normalizeDrawerState(item))
+    return rawStates.flatMap(item => {
+      const parsed = drawerStateSchema.safeParse(item)
+      return parsed.success ? [this.normalizeDrawerState(parsed.data)] : []
+    })
+  }
+
+  private normalizeDrawerStates(input: unknown): DrawerState[] {
+    const parsed = this.parseDrawerStates(input).filter(state => state.slot !== 'floating')
     const bySlot = new Map<DrawerSlot, DrawerState>(parsed.map(state => [state.slot, state]))
     return DRAWER_SLOTS.map(slot => bySlot.get(slot) ?? this.defaultDrawerState(slot))
   }
@@ -2724,33 +3961,47 @@ export class R8RuntimeService {
       return states
     }
 
-    const now = Date.now()
-    const migrated = states.map(state => this.normalizeDrawerState({
-      ...state,
-      open: false,
-      updatedAt: now
-    }))
-    this.store.set('drawers', migrated)
     this.store.set('drawerLayoutVersion', DRAWER_LAYOUT_CURRENT_VERSION)
-    return migrated
+    return states
   }
 
   getDrawerState(): DrawerState[] {
-    const existing = asArray(this.store.get('drawers', []), item => this.normalizeDrawerState(item))
-    if (existing.length === 0) return this.migrateDrawerStatesIfNeeded(DRAWER_SLOTS.map(slot => this.defaultDrawerState(slot)))
-    const bySlot = new Map<DrawerSlot, DrawerState>(existing.map(state => [state.slot, state]))
-    return this.migrateDrawerStatesIfNeeded(DRAWER_SLOTS.map(slot => bySlot.get(slot) ?? this.defaultDrawerState(slot)))
+    const stored = this.store.get('drawers', [])
+    const rawRecords = Array.isArray(stored)
+      ? stored
+      : stored && typeof stored === 'object'
+        ? Object.values(stored as Record<string, unknown>)
+        : []
+    const existing = this.parseDrawerStates(stored)
+    if (existing.length === 0) {
+      const states = this.migrateDrawerStatesIfNeeded(DRAWER_SLOTS.map(slot => this.defaultDrawerState(slot)))
+      if (!Array.isArray(stored) || rawRecords.length > 0) this.store.set('drawers', states)
+      return states
+    }
+    const bySlot = new Map<DrawerSlot, DrawerState>(
+      existing.filter(state => state.slot !== 'floating').map(state => [state.slot, state])
+    )
+    const states = this.migrateDrawerStatesIfNeeded(DRAWER_SLOTS.map(slot => bySlot.get(slot) ?? this.defaultDrawerState(slot)))
+    if (!Array.isArray(stored) || existing.length !== rawRecords.length || existing.some(state => state.slot === 'floating')) {
+      this.store.set('drawers', states)
+    }
+    return states
   }
 
   setDrawerState(input: unknown): DrawerState {
     const raw = input && typeof input === 'object' ? input as Record<string, unknown> : {}
     const slot = drawerSlotSchema.parse(raw.slot)
+    if (slot === 'floating') {
+      this.store.set('drawers', this.getDrawerState())
+      throw new Error('E_FEATURE_RETIRED:floating drawer slot')
+    }
     const existing = this.getDrawerState().find(drawer => drawer.slot === slot) ?? this.defaultDrawerState(slot)
     const state = this.normalizeDrawerState({
       ...existing,
       ...raw,
       slot,
-      updatedAt: Date.now()
+      // Every explicit write invalidates handoff CAS, including A -> B -> A in one clock tick.
+      updatedAt: Math.max(Date.now(), existing.updatedAt + 1)
     })
     const next = this.getDrawerState().map(drawer => drawer.slot === state.slot ? state : drawer)
     this.store.set('drawers', next)
@@ -2779,14 +4030,29 @@ export class R8RuntimeService {
 
   listDrawerLayouts(): DrawerLayoutRecord[] {
     const layouts = this.store.get('drawerLayouts', {}) as Record<string, unknown>
-    return Object.values(layouts).map(layout => drawerLayoutRecordSchema.parse(layout))
+    return Object.values(layouts).map(layout => {
+      const record = drawerLayoutRecordSchema.parse(layout)
+      return drawerLayoutRecordSchema.parse({ ...record, states: this.normalizeDrawerStates(record.states) })
+    })
   }
 
   async morphDrawerToPopout(input: unknown) {
     const request = drawerMorphToPopoutRequestSchema.parse(input)
+    if (request.slot === 'floating') throw new Error('E_VALIDATION:floating drawer slot is retired')
     const current = this.getDrawerState().find(drawer => drawer.slot === request.slot)
     const contentId = request.contentId ?? current?.contentId
     if (!contentId) throw new Error('E_VALIDATION:drawer contentId is required')
+    const sourceState = current ?? this.defaultDrawerState(request.slot)
+    if (request.detailSelection) this.resolveAndValidatePopoutTarget({
+      surface: request.detailSelection.target.kind,
+      targetId: serializePopoutLegacyTargetId(request.detailSelection.target),
+      target: request.detailSelection.target
+    })
+    const target = popoutTargetSchema.parse({ kind: 'drawer', contentId })
+    const presentationKey = createPopoutPresentationKey('drawer', target)
+    const existingDestination = this.findLiveBrowserPopout(popout => (
+      popout.mode === 'browserwindow' && popout.presentationKey === presentationKey
+    ))
     // Tear the drawer out into a REAL, visible BrowserWindow on the dedicated
     // `drawer` surface — the same mechanism the panel detach button uses. The
     // `contentId:<id>` target hydrates DrawerPopoutView inside the window so the
@@ -2796,35 +4062,136 @@ export class R8RuntimeService {
     const popout = await this.createPopout({
       surface: 'drawer',
       targetId: `contentId:${contentId}`,
+      target,
       mode: 'browserwindow',
       route: '/panel/drawer',
-      title: `Drawer ${contentId}`
-    })
+      title: `Drawer ${contentId}`,
+      handoffState: {
+        schemaVersion: 1,
+        kind: 'drawer',
+        state: {
+          ...sourceState,
+          contentId
+        },
+        ...(request.terminalSelection ? { terminalSelection: request.terminalSelection } : {}),
+        ...(request.portDetailTarget
+          ? {
+              portDetailTarget: request.portDetailTarget,
+              portSelectionRevision: request.portSelectionRevision
+            }
+          : {}),
+        ...(request.detailSelection ? { detailSelection: request.detailSelection } : {})
+      },
+      awaitContentReady: true
+    }, undefined, false, true)
+    const contentReadyTransaction = this.pendingPopoutContentReady.get(popout.windowId)
+    if (existingDestination?.windowId !== popout.windowId && (
+      !contentReadyTransaction
+      || contentReadyTransaction.destinationKind !== 'browserwindow'
+      || contentReadyTransaction.phase !== 'destination-ready'
+    )) {
+      throw new Error('E_STALE:popout content-ready transaction')
+    }
+    const latestSourceState = this.getDrawerState().find(drawer => drawer.slot === request.slot)
+      ?? this.defaultDrawerState(request.slot)
+    if (JSON.stringify(latestSourceState) !== JSON.stringify(sourceState)) {
+      if (contentReadyTransaction) {
+        this.rollbackPopoutContentReadyTransaction(
+          popout.windowId,
+          new Error('E_STALE:drawer source changed during handoff')
+        )
+      }
+      if (existingDestination?.windowId !== popout.windowId) {
+        await this.closePopoutWindowAndConfirm(popout.windowId)
+      }
+      throw new Error('E_STALE:drawer source changed during handoff')
+    }
+    if (contentReadyTransaction) this.commitBrowserWindowContentReadyTransaction(contentReadyTransaction)
     this.setDrawerState({
-      ...(current ?? this.defaultDrawerState(request.slot)),
+      ...sourceState,
       open: false,
       contentId
     })
     return drawerMorphToPopoutResultSchema.parse({ popoutId: popout.windowId })
   }
 
-  morphPopoutToDrawer(input: unknown) {
+  async morphPopoutToDrawer(input: unknown) {
     const request = drawerMorphFromPopoutRequestSchema.parse(input)
     const popout = this.listPopouts().find(item => item.windowId === request.popoutId)
     if (!popout) throw new Error('E_NOT_FOUND:popout')
-    this.closePopout({ windowId: request.popoutId })
-    // The drawer surface encodes its content as `contentId:<id>`; strip the prefix
-    // so recalling the popout re-opens the original drawer content (legacy records
-    // that stored a bare targetId still resolve to themselves).
-    const rawTarget = String(popout.targetId)
-    const contentId = rawTarget.startsWith('contentId:') ? rawTarget.slice('contentId:'.length) : rawTarget
-    const drawerState = this.setDrawerState({
-      slot: request.slot,
-      open: true,
-      contentId,
-      scope: 'global'
+    if (popout.mode !== 'browserwindow' || popout.surface !== 'drawer' || popout.target?.kind !== 'drawer') {
+      throw new Error('E_VALIDATION:popout is not a drawer BrowserWindow')
+    }
+    if (popout.handoffState?.kind !== 'drawer') {
+      throw new Error('E_VALIDATION:drawer popout is missing canonical handoff state')
+    }
+    if (
+      popout.handoffState.state.contentId !== popout.target.contentId
+      || popout.targetId !== serializePopoutLegacyTargetId(popout.target)
+    ) {
+      throw new Error('E_VALIDATION:drawer target does not match canonical handoff content')
+    }
+    const originalHandoffSlot = popout.handoffState.state.slot
+    if (originalHandoffSlot === 'floating') {
+      throw new Error('E_FEATURE_RETIRED:floating drawer handoff')
+    }
+    const originalSlot = originalHandoffSlot
+    if (request.slot !== originalSlot) {
+      throw new Error('E_VALIDATION:drawer slot does not match original handoff slot')
+    }
+    const previous = this.getDrawerState().find(drawer => drawer.slot === originalSlot) ?? this.defaultDrawerState(originalSlot)
+    // An explicit return may replace its manager view, never another business view.
+    if (previous.open && previous.contentId !== popout.target.contentId && previous.contentId !== 'popout.manager') {
+      throw new Error('E_CONFLICT:drawer slot already contains different content')
+    }
+    const preserved = popout.handoffState.state
+    if (popout.handoffState.detailSelection) this.resolveAndValidatePopoutTarget({
+      surface: popout.handoffState.detailSelection.target.kind,
+      targetId: serializePopoutLegacyTargetId(popout.handoffState.detailSelection.target),
+      target: popout.handoffState.detailSelection.target
     })
-    return drawerMorphFromPopoutResultSchema.parse({ drawerState })
+    const sourceHandoffState = JSON.stringify(popout.handoffState ?? null)
+    const drawerState = this.setDrawerState({
+      ...preserved,
+      slot: originalSlot,
+      open: true,
+      contentId: popout.target.contentId
+    })
+    let transaction: PendingPopoutContentReadyTransaction | null = null
+    try {
+      transaction = this.beginMainRendererHandoffTransaction(popout, {
+        schemaVersion: 1,
+        kind: 'drawer',
+        state: { ...drawerState, contentId: popout.target.contentId },
+        ...(popout.handoffState?.kind === 'drawer' && popout.handoffState.terminalSelection
+          ? { terminalSelection: popout.handoffState.terminalSelection }
+          : {}),
+        ...(popout.handoffState?.kind === 'drawer' && popout.handoffState.portDetailTarget
+          ? {
+              portDetailTarget: popout.handoffState.portDetailTarget,
+              portSelectionRevision: popout.handoffState.portSelectionRevision
+            }
+          : {}),
+        ...(popout.handoffState.detailSelection ? { detailSelection: popout.handoffState.detailSelection } : {})
+      })
+      await transaction.promise
+      const latestPopout = this.listPopouts().find(item => item.windowId === popout.windowId)
+      if (!latestPopout || JSON.stringify(latestPopout.handoffState ?? null) !== sourceHandoffState) {
+        throw new Error('E_STALE:popout source state changed during handoff')
+      }
+      this.assertPopoutHandoffSourceCurrent(transaction)
+      this.assertMainRendererHandoffDestinationCurrent(transaction)
+      if (!await this.closeMainRendererHandoffSourceAndConfirm(transaction)) {
+        throw new Error('E_CLOSE_VETOED:independent popout remains open')
+      }
+      this.commitMainRendererHandoffTransaction(transaction)
+      return drawerMorphFromPopoutResultSchema.parse({ drawerState })
+    } catch (error) {
+      const current = this.getDrawerState().find(drawer => drawer.slot === originalSlot)
+      if (current && JSON.stringify(current) === JSON.stringify(drawerState)) this.setDrawerState(previous)
+      if (transaction) this.rollbackPopoutContentReadyTransaction(popout.windowId, error)
+      throw error
+    }
   }
 
   private dashboardPresetItems(name: string): DashboardGridItem[] {
@@ -2836,7 +4203,8 @@ export class R8RuntimeService {
       { i: 'widget-system-resource', widgetId: 'system-resource', x: 0, y: 3, w: 4, h: 4, minW: 3, minH: 3 },
       { i: 'widget-notifications', widgetId: 'notifications', x: 4, y: 3, w: 4, h: 4, minW: 3, minH: 3 },
       { i: 'widget-topology-mini', widgetId: 'topology-mini', x: 8, y: 3, w: 4, h: 4, minW: 3, minH: 3 },
-      { i: 'widget-treemap-mini', widgetId: 'treemap-mini', x: 0, y: 7, w: 6, h: 4, minW: 4, minH: 3 }
+      { i: 'widget-treemap-mini', widgetId: 'treemap-mini', x: 0, y: 7, w: 6, h: 4, minW: 4, minH: 3 },
+      { i: 'widget-recent-uri', widgetId: 'recent-uri', x: 6, y: 7, w: 6, h: 4, minW: 4, minH: 3 }
     ])
     if (name === 'minimal') return defaultItems.slice(0, 4)
     if (name === 'monitor-focus') return defaultItems.filter(item => item.widgetId !== 'notifications')
@@ -2857,8 +4225,13 @@ export class R8RuntimeService {
     let cursorY = 0
     let rowH = 0
     return items.map(item => {
-      const w = Math.max(1, Math.min(item.w, cols))
-      const h = Math.max(1, item.h)
+      const w = cols <= DASHBOARD_COLS.md ? cols : Math.max(1, Math.min(item.w, cols))
+      const h = Math.max(
+        1,
+        cols <= DASHBOARD_COLS.md && ['process-summary', 'port-summary', 'window-summary', 'ai-task-queue', 'notifications'].includes(item.widgetId)
+          ? Math.max(item.h, 5)
+          : item.h
+      )
       if (cursorX + w > cols) {
         cursorX = 0
         cursorY += Math.max(rowH, 1)
@@ -2887,19 +4260,29 @@ export class R8RuntimeService {
     })
   }
 
-  private normalizeDashboardLayout(input: unknown, fallbackName = 'default'): DashboardLayout {
+  private normalizeDashboardLayout(input: unknown, fallbackName = 'default', migrateResponsive = false): DashboardLayout {
     const raw = input && typeof input === 'object' ? input as Record<string, unknown> : {}
     const rawLayouts = raw.layouts && typeof raw.layouts === 'object' ? raw.layouts as Record<string, unknown> : {}
-    const baseItems = this.dashboardPresetItems(typeof raw.name === 'string' ? raw.name : fallbackName)
+    const name = typeof raw.name === 'string' && raw.name.trim().length > 0 ? raw.name : fallbackName
+    const baseItems = this.dashboardPresetItems(name)
     const layouts = Object.fromEntries(
       DASHBOARD_BREAKPOINTS.map(breakpoint => {
-        const items = Array.isArray(rawLayouts[breakpoint]) ? rawLayouts[breakpoint] : this.adaptDashboardItems(baseItems, DASHBOARD_COLS[breakpoint])
-        return [breakpoint, items]
+        const cols = DASHBOARD_COLS[breakpoint]
+        const defaults = this.adaptDashboardItems(baseItems, cols)
+        const items = dashboardGridItemSchema.array().parse(Array.isArray(rawLayouts[breakpoint]) ? rawLayouts[breakpoint] : defaults)
+        const recentWork = defaults.find(item => item.widgetId === 'recent-uri')
+        const completeItems = name === 'default' && recentWork && !items.some(item => item && typeof item === 'object' && (item as { widgetId?: unknown }).widgetId === 'recent-uri')
+          ? [...items, { ...recentWork, x: 0, y: items.reduce((bottom, item) => Math.max(bottom, item.y + item.h), 0) }]
+          : items
+        const isBuiltIn = (DASHBOARD_PRESETS as readonly string[]).includes(name)
+        return [breakpoint, migrateResponsive && isBuiltIn && cols <= DASHBOARD_COLS.md
+          ? this.adaptDashboardItems(completeItems, cols)
+          : completeItems]
       })
     )
     const layout = dashboardLayoutSchema.parse({
       ...raw,
-      name: typeof raw.name === 'string' && raw.name.trim().length > 0 ? raw.name : fallbackName,
+      name,
       layouts,
       cols: raw.cols ?? DASHBOARD_COLS,
       updatedAt: Date.now()
@@ -2909,10 +4292,21 @@ export class R8RuntimeService {
     return layout
   }
 
+  private ensureDashboardLayoutMigration(): Record<string, unknown> {
+    const layouts = { ...(this.store.get('dashboardLayouts', {}) as Record<string, unknown>) }
+    if (this.store.get('dashboardLayoutVersion') === DASHBOARD_LAYOUT_CURRENT_VERSION) return layouts
+    for (const name of DASHBOARD_PRESETS) {
+      if (layouts[name]) layouts[name] = this.normalizeDashboardLayout(layouts[name], name, true)
+    }
+    this.store.set('dashboardLayouts', layouts)
+    this.store.set('dashboardLayoutVersion', DASHBOARD_LAYOUT_CURRENT_VERSION)
+    return layouts
+  }
+
   getDashboardLayout(input?: unknown) {
     const request = dashboardGetLayoutRequestSchema.parse(input ?? {})
     const name = request.name ?? 'default'
-    const layouts = this.store.get('dashboardLayouts', {}) as Record<string, unknown>
+    const layouts = this.ensureDashboardLayoutMigration()
     const existing = layouts[name]
     const layout = existing ? this.normalizeDashboardLayout(existing, name) : this.defaultDashboardLayout(name)
     return dashboardLayoutResponseSchema.parse({ layout })
@@ -2920,7 +4314,7 @@ export class R8RuntimeService {
 
   saveDashboardLayout(input: unknown) {
     const layout = this.normalizeDashboardLayout(input)
-    const layouts = { ...(this.store.get('dashboardLayouts', {}) as Record<string, unknown>), [layout.name]: layout }
+    const layouts = { ...this.ensureDashboardLayoutMigration(), [layout.name]: layout }
     this.store.set('dashboardLayouts', layouts)
     return dashboardSaveLayoutResultSchema.parse({ success: true, layout })
   }
@@ -2944,8 +4338,9 @@ export class R8RuntimeService {
   resetDashboardLayout(input?: unknown) {
     const request = dashboardResetRequestSchema.parse(input ?? {})
     const layout = this.defaultDashboardLayout(request.preset ?? 'default')
-    const layouts = { ...(this.store.get('dashboardLayouts', {}) as Record<string, unknown>), [layout.name]: layout }
+    const layouts = { ...this.ensureDashboardLayoutMigration(), [layout.name]: layout }
     this.store.set('dashboardLayouts', layouts)
+    this.store.set('dashboardLayoutVersion', DASHBOARD_LAYOUT_CURRENT_VERSION)
     return dashboardLayoutResponseSchema.parse({ layout })
   }
 
@@ -3213,13 +4608,13 @@ export class R8RuntimeService {
       commandPaletteEntrySchema.parse({ id: 'monitor.r8-ops', title: 'Open R8 ops tab', category: 'monitor', description: 'Switch the system monitor to its R8 operations tab' }),
       commandPaletteEntrySchema.parse({ id: 'ai.tasks.open', title: 'Open AI task actions', category: 'ai-action', description: 'Jump to the live AI task monitor from the AI command scope', keywords: ['ai', 'assistant', 'codex', 'claude', 'gemini', 'monitor'], scope: 'monitor' }),
       commandPaletteEntrySchema.parse({ id: 'settings.open', title: 'Open settings', category: 'settings', description: 'Open the DevHub settings dialog', keywords: ['settings', 'preferences', 'advanced'] }),
-      commandPaletteEntrySchema.parse({ id: 'popout.port', title: '打开端口 BrowserWindow Popout', category: 'port', description: 'Create a real BrowserWindow popout for a port by number', keywords: ['popout', 'browserwindow', 'floating', 'port'], handler: 'popout:create', scope: 'monitor' }),
+      commandPaletteEntrySchema.parse({ id: 'popout.port', title: '打开端口独立窗口', category: 'port', description: 'Create a real independent BrowserWindow for a port by number', keywords: ['independent', 'window', 'popout', 'browserwindow', 'port'], handler: 'popout:create', scope: 'monitor' }),
       commandPaletteEntrySchema.parse({ id: 'topology.global', title: '打开全局拓扑', category: 'navigation', description: 'Open the fullscreen network, neural, and flow topology view', keywords: ['topology', 'graph', 'relationship', '拓扑', '关系', 'tuopu', 'guanxi'], shortcut: 'Ctrl+T' }),
       commandPaletteEntrySchema.parse({ id: 'topology.flow', title: '打开全局流程图', category: 'navigation', description: 'Open the fullscreen topology view directly in flow graph mode', keywords: ['topology', 'flow', 'graph', 'relationship', '流程图', '全局流程', '拓扑', '关系', 'tuopu', 'guanxi', 'liucheng'] }),
       commandPaletteEntrySchema.parse({ id: 'drawer.notifications', title: '打开通知 Drawer', category: 'navigation', description: 'Open the top notifications drawer' }),
       commandPaletteEntrySchema.parse({ id: 'drawer.observability', title: '打开观测 Drawer', category: 'diagnostics', description: 'Open the bottom observability drawer' }),
       commandPaletteEntrySchema.parse({ id: 'drawer.statusbar', title: '打开状态栏聚合 Drawer', category: 'navigation', description: 'Open the statusbar aggregate drawer' }),
-      commandPaletteEntrySchema.parse({ id: 'dashboard.open', title: '打开仪表板', category: 'navigation', description: 'Open the draggable R8 dashboard grid' }),
+      commandPaletteEntrySchema.parse({ id: 'dashboard.open', title: '打开仪表盘', category: 'navigation', description: 'Open the draggable R8 dashboard grid' }),
       commandPaletteEntrySchema.parse({ id: 'dashboard.layout.default', title: '应用布局：default', category: 'navigation', description: 'Apply the default dashboard preset' }),
       commandPaletteEntrySchema.parse({ id: 'dashboard.layout.minimal', title: '应用布局：minimal', category: 'navigation', description: 'Apply the compact dashboard preset' }),
       commandPaletteEntrySchema.parse({ id: 'dashboard.layout.monitor-focus', title: '应用布局：monitor-focus', category: 'navigation', description: 'Apply the monitor-focused dashboard preset' }),
@@ -3234,9 +4629,35 @@ export class R8RuntimeService {
       commandPaletteEntrySchema.parse({ id: 'process.view.tree', title: '切到 Tree 视图', category: 'process', description: 'Switch process monitor to the hierarchy tree view' }),
       commandPaletteEntrySchema.parse({ id: 'process.view.treemap', title: '切到 Treemap 视图', category: 'process', description: 'Switch process monitor to the RSS proportional treemap view' }),
       commandPaletteEntrySchema.parse({ id: 'process.batch.tag', title: '为已选进程设标签', category: 'process', description: 'Open the batch tag dialog for selected process identities', keywords: ['process', 'batch', 'tag', 'label', '进程', '标签', '批量'], handler: 'process:batch-tag-open', scope: 'monitor' }),
+      // source: 02-spec §6 — scan-mode toggle entry point #2 (command palette). Dispatches to the
+      // renderer scan-mode store, which calls process:set-mode (gated by R9.F2.allProcessMode).
+      commandPaletteEntrySchema.parse({ id: 'process.scan-mode.toggle', title: '进程: 切换全部/开发进程', category: 'process', description: 'Toggle the process monitor between dev-only and all-process scan modes', keywords: ['process', 'all', 'dev', 'mode', '进程', '全部', '开发', '切换'], handler: 'process:scan-mode-toggle', scope: 'monitor' }),
       commandPaletteEntrySchema.parse({ id: 'window.batch.focus-filtered', title: '批量聚焦当前过滤窗口', category: 'window', description: 'Focus every window currently visible in the Window monitor filter', keywords: ['window', 'batch', 'focus', 'filter', '窗口', '批量', '聚焦', '过滤'], handler: 'window:batch-focus-filtered', scope: 'monitor' }),
       commandPaletteEntrySchema.parse({ id: 'port.blocklist.add', title: 'Add port to blocklist', category: 'port', description: 'Add a port or bind address to the user security blocklist', requiresConfirmation: true }),
-      commandPaletteEntrySchema.parse({ id: 'diagnostics.export', title: 'Export diagnostics', category: 'diagnostics', requiresConfirmation: false })
+      commandPaletteEntrySchema.parse({ id: 'diagnostics.export', title: 'Export diagnostics', category: 'diagnostics', requiresConfirmation: false }),
+      // source: 04-spec §6 — Profile command-palette entries (entry point #2 of >=3). Navigate to the
+      // Profile manager / new-profile flow. Launch-time injection only; never mutates global config.
+      ...(this.isFeatureEnabled('R9.F3.profiles') ? [
+        commandPaletteEntrySchema.parse({ id: 'profile.open', title: 'Profile: 打开管理面板', category: 'navigation', description: 'Open the per-CLI Profile manager (launch-time injection, no global config rewrite)', keywords: ['profile', 'cli', 'claude', 'codex', 'launch', '配置', '启动'], handler: 'profile:open', scope: 'monitor' }),
+        commandPaletteEntrySchema.parse({ id: 'profile.new', title: 'Profile: 新建', category: 'navigation', description: 'Create a new launch profile for an AI CLI', keywords: ['profile', 'new', 'create', '新建', '配置'], handler: 'profile:new', scope: 'monitor' }),
+        commandPaletteEntrySchema.parse({ id: 'profile.launch', title: 'Profile: 启动最近使用', category: 'navigation', description: 'Launch the last-used profile in an external terminal', keywords: ['profile', 'launch', '启动'], handler: 'profile:launch', scope: 'monitor' })
+      ] : []),
+      // source: 0602/05-spec §6 — entry point #3: command-palette commands for F4 Tab persistence.
+      // All tabs.* actions route to the same Tabs panel and preserve its confirmation boundary.
+      ...(this.isFeatureEnabled('R9.F4.tabPersistence') ? [
+        commandPaletteEntrySchema.parse({ id: 'tabs.create-workset', title: 'Tabs: 新建任务组', category: 'monitor', description: 'Open the Tabs panel and start a new saved-session workset', keywords: ['tabs', 'workset', 'group', '任务组', '新建', '会话'], handler: 'tabs:create-workset', scope: 'monitor' }),
+        commandPaletteEntrySchema.parse({ id: 'tabs.batch-relaunch', title: 'Tabs: 批量重启全部', category: 'monitor', description: 'Open the Tabs panel and start a confirmed batch relaunch of every saved session', keywords: ['tabs', 'relaunch', 'batch', '重启', '批量', '会话'], handler: 'tabs:batch-relaunch', scope: 'monitor' }),
+        commandPaletteEntrySchema.parse({ id: 'tabs.capture-current', title: 'Tabs: 保存当前为 Tab', category: 'monitor', description: 'Capture the current running AI task as a re-launchable TabSession', keywords: ['tabs', 'capture', 'save', '保存', '会话'], handler: 'tabs:capture-current', scope: 'monitor' }),
+        commandPaletteEntrySchema.parse({ id: 'tabs.relaunch-this', title: 'Tabs: 重启此 Tab', category: 'monitor', description: 'Open the Tabs panel to relaunch a saved session', keywords: ['tabs', 'relaunch', '重启', '会话'], handler: 'tabs:relaunch-this', scope: 'monitor' })
+      ] : []),
+      // source: 0602/01-spec §3.8/§5 — entry point #3: command-palette 请继续 arm/disarm (gated on
+      // R9.F1.requestContinue visibility). Operable with consent: arm routes to
+      // the AI-task tab where the per-task toggle owns the first-time confirmation modal (no parallel
+      // consent). requiresConfirmation marks arm as a high-intent command.
+      ...(this.isFeatureEnabled('R9.F1.requestContinue') ? [
+        commandPaletteEntrySchema.parse({ id: 'request-continue.arm', title: '请继续: arm', category: 'ai-action', description: 'Arm conservative 请继续 auto-continue for the selected AI task (default OFF, first-time consent required)', keywords: ['请继续', 'continue', 'arm', 'resume', 'auto', 'watchdog', 'nudge', 'ai'], handler: 'request-continue:arm', scope: 'monitor', requiresConfirmation: true }),
+        commandPaletteEntrySchema.parse({ id: 'request-continue.disarm', title: '请继续: disarm', category: 'ai-action', description: 'Disarm 请继续 auto-continue for the selected AI task', keywords: ['请继续', 'continue', 'disarm', 'stop', 'auto', 'watchdog', 'ai'], handler: 'request-continue:disarm', scope: 'monitor' })
+      ] : [])
     ]
     const customCommands = this.listCustomCommands().commands
       .filter(command => command.enabled)
@@ -3315,8 +4736,8 @@ export class R8RuntimeService {
         keywords: compactKeywords('port', port, pid, protocol, address),
         scope: 'monitor'
       })
-      if (pid !== null) {
-        const portNodeId = `port-${port}-${pid}-${protocol}`
+      if (pid !== null && address) {
+        const portNodeId = `port-${port}-${pid}-${protocol}-${encodeURIComponent(address)}`
         pushCommand({
           id: `topology.port.${port}.${pid}`,
           title: `Open topology for port ${port}`,
@@ -3488,10 +4909,44 @@ export class R8RuntimeService {
     }
     const tab = commandId.startsWith('monitor.') ? commandId.slice('monitor.'.length) : null
     if (mainWindow && !mainWindow.isDestroyed() && tab) {
-      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab })
+      let detail: Record<string, unknown> | undefined
+      if (input.args !== undefined) {
+        if (tab !== 'process' || !isRecord(input.args)) throw new Error('E_VALIDATION:unsupported monitor navigation detail')
+        const pid = input.args.pid
+        if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) throw new Error('E_VALIDATION:process pid is required')
+        const processStartedAt = input.args.processStartedAt
+        if (processStartedAt !== undefined && (
+          typeof processStartedAt !== 'number'
+          || !Number.isSafeInteger(processStartedAt)
+          || processStartedAt <= 0
+        )) throw new Error('E_VALIDATION:process generation is invalid')
+        detail = {
+          pid,
+          ...(processStartedAt === undefined ? {} : { processStartedAt }),
+          scope: { kind: 'process', targetId: pid, depth: 2 }
+        }
+      }
+      mainWindow.webContents.send('r8:command-event', {
+        type: 'monitor-navigate',
+        tab,
+        ...(detail ? { detail } : {})
+      })
     }
     if (mainWindow && !mainWindow.isDestroyed() && commandId === 'topology.global') {
-      mainWindow.webContents.send('r8:command-event', { type: 'topology-navigate' })
+      const args = isRecord(input.args) ? input.args : null
+      const selectedNodeId = args ? readStringValue(args.selectedNodeId) : null
+      if (input.args !== undefined && (!selectedNodeId || selectedNodeId.length > 256 || /[^\x20-\x7e]/.test(selectedNodeId))) {
+        throw new Error('E_VALIDATION:selected topology node is invalid')
+      }
+      const scopeIntent = args && (args.scope !== undefined || args.targetIds !== undefined)
+        ? graphSliceSchema.pick({ scope: true, targetIds: true }).safeParse({ scope: args.scope, targetIds: args.targetIds })
+        : null
+      if (scopeIntent && !scopeIntent.success) throw new Error('E_VALIDATION:topology scope intent is invalid')
+      mainWindow.webContents.send('r8:command-event', {
+        type: 'topology-navigate',
+        ...(selectedNodeId ? { selectedNodeId } : {}),
+        ...(scopeIntent?.success ? scopeIntent.data : {})
+      })
     }
     if (mainWindow && !mainWindow.isDestroyed() && commandId === 'topology.flow') {
       mainWindow.webContents.send('r8:command-event', { type: 'topology-navigate', graphKind: 'flow' })
@@ -3528,9 +4983,11 @@ export class R8RuntimeService {
       const args = isRecord(input.args) ? input.args : {}
       const rawPort = typeof args.port === 'number' ? args.port : typeof args.port === 'string' ? Number(args.port) : NaN
       if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) throw new Error('E_VALIDATION:port is required')
+      const target = this.resolveCachedPortPopoutTarget(rawPort)
       await this.createPopout({
         surface: 'port',
-        targetId: rawPort,
+        targetId: serializePopoutLegacyTargetId(target),
+        target,
         mode: 'browserwindow',
         route: '/monitor',
         title: `DevHub port ${rawPort}`
@@ -3546,9 +5003,58 @@ export class R8RuntimeService {
       mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'process' })
       mainWindow.webContents.send('r8:command-event', { type: 'process-batch-tag-open' })
     }
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'process.scan-mode.toggle') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'process' })
+      mainWindow.webContents.send('r8:command-event', { type: 'process-scan-mode-toggle' })
+    }
     if (mainWindow && !mainWindow.isDestroyed() && commandId === 'window.batch.focus-filtered') {
       mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'window' })
       mainWindow.webContents.send('r8:command-event', { type: 'window-batch-focus-filtered' })
+    }
+    // source: 0602/05-spec §6 — command-palette entry point for F4 Tabs. Navigate to the Tabs sub-tab,
+    // then fire the matching tabs event the panel listens for (create / capture / batch-relaunch).
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'tabs.create-workset') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'tabs' })
+      mainWindow.webContents.send('r8:command-event', { type: 'tabs-create-workset' })
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'tabs.batch-relaunch') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'tabs' })
+      mainWindow.webContents.send('r8:command-event', { type: 'tabs-batch-relaunch' })
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'tabs.capture-current') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'tabs' })
+      mainWindow.webContents.send('r8:command-event', { type: 'tabs-capture-current' })
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'tabs.relaunch-this') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'tabs' })
+    }
+    // source: 0602/01-spec §3.8/§5 — entry point #3: command-palette 请继续 arm/disarm. Navigate to the
+    // AI-task tab then fire the matching request-continue event the AITaskView listens for (the per-task
+    // toggle owns the first-time consent modal; disarm is consent-free).
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'request-continue.arm') {
+      const args = isRecord(input.args) ? input.args : {}
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'ai-task' })
+      mainWindow.webContents.send('r8:command-event', { type: 'request-continue-arm', taskKey: readStringValue(args.taskKey) ?? undefined })
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'request-continue.disarm') {
+      const args = isRecord(input.args) ? input.args : {}
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'ai-task' })
+      mainWindow.webContents.send('r8:command-event', { type: 'request-continue-disarm', taskKey: readStringValue(args.taskKey) ?? undefined })
+    }
+    // source: 0602/04-spec §6 entry #2 — command-palette entry points for F3 Profile. Navigate to the
+    // 'profile' sub-tab, then fire the matching profile event the ProfileManager listens for (new -> open
+    // editor; launch -> focus launcher for the last-used profile). 'open' just navigates to the panel.
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'profile.open') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'profile' })
+      mainWindow.webContents.send('r8:command-event', { type: 'profile-open' })
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'profile.new') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'profile' })
+      mainWindow.webContents.send('r8:command-event', { type: 'profile-new' })
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && commandId === 'profile.launch') {
+      mainWindow.webContents.send('r8:command-event', { type: 'monitor-navigate', tab: 'profile' })
+      mainWindow.webContents.send('r8:command-event', { type: 'profile-launch' })
     }
     if (commandId === 'port.blocklist.add') {
       const args = isRecord(input.args) ? input.args : {}
@@ -3706,7 +5212,21 @@ export class R8RuntimeService {
 
   private createStatusAggregator(): StatusAggregator {
     return new StatusAggregator({
-      readAggregate: () => this.statusAggregate(),
+      // This stream feeds the main window's status bar, not background monitoring.
+      shouldPublishPeriodically: () => {
+        const mainWindow = this.getMainWindow()
+        return !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()
+      },
+      readAggregate: async () => {
+        try {
+          if (this.isFeatureEnabled('R9.F2.trueSystemMetrics')) await this.runtime?.systemMetricsCollector?.sample('summary')
+        } catch (error) {
+          auditLogger.log('statusbar:system-metrics', {
+            error: error instanceof Error ? error.message : String(error)
+          }, 'error', 'E_INTERNAL')
+        }
+        return this.statusAggregate()
+      },
       publish: aggregate => {
         const mainWindow = this.getMainWindow()
         if (!mainWindow || mainWindow.isDestroyed()) return
@@ -3820,8 +5340,7 @@ export class R8RuntimeService {
       })
     }
 
-    const cpuPct = Math.round(numberField(summary, 'cpuTotal'))
-    const memPct = Math.round(numberField(summary, 'memoryUsedPercent'))
+    const systemMetricsCollector = this.isFeatureEnabled('R9.F2.trueSystemMetrics') ? this.runtime?.systemMetricsCollector : undefined
     const listeningPortsCount = ports.length > 0
       ? ports.filter(port => stringField(port, 'state') === 'LISTENING').length
       : numberField(summary, 'activePortCount')
@@ -3832,7 +5351,7 @@ export class R8RuntimeService {
     const suspiciousPortsCount = portClassifications.filter(port => port.tier === 'Suspicious').length
     const projectsCount = this.appStore.getProjects().filter(project => project.status === 'running').length
     const aiTasksRunning = aiTasks.length > 0
-      ? aiTasks.filter(task => ['running', 'waiting'].includes(nestedState(task))).length
+      ? aiTasks.filter(task => isAIWorkingTask(task as unknown as AITask)).length
       : numberField(summary, 'aiToolCount')
     const aiTasksFailed = aiTasks.filter(task => ['failed', 'error'].includes(nestedState(task))).length
     const notificationsUnread = this.countUnreadNotifications()
@@ -3859,22 +5378,7 @@ export class R8RuntimeService {
     })
 
     const rawTiles = [
-      tile('cpu', 'CPU', cpuPct, {
-        tone: cpuPct >= 80 ? 'warning' : 'neutral',
-        badgeType: cpuPct >= 80 ? 'warning' : 'number',
-        badgeValue: `${cpuPct}%`,
-        iconToken: 'MonitorIcon',
-        tooltip: 'CPU 使用率',
-        clickAction: { type: 'open-drawer', args: { slot: 'bottom', contentId: 'observability' } }
-      }),
-      tile('mem', 'MEM', memPct, {
-        tone: memPct >= 80 ? 'warning' : 'neutral',
-        badgeType: memPct >= 80 ? 'warning' : 'number',
-        badgeValue: `${memPct}%`,
-        iconToken: 'ProcessIcon',
-        tooltip: '内存使用率',
-        clickAction: { type: 'open-drawer', args: { slot: 'bottom', contentId: 'observability' } }
-      }),
+      ...buildSystemResourceStatusTiles(systemMetricsCollector?.getLast('summary'), systemMetricsCollector?.getLastUpdatedAt('summary')),
       tile('net', 'NET', 0, {
         badgeType: 'experimental',
         badgeValue: 'EXP',
@@ -3901,7 +5405,7 @@ export class R8RuntimeService {
         badgeValue: aiTasksFailed > 0 ? aiTasksFailed : aiTasksRunning,
         iconToken: 'AIIcon',
         tooltip: 'AI 任务运行数',
-        clickAction: { type: 'open-drawer', args: { slot: 'right', contentId: 'ai-task.detail', monitorTab: 'ai-task' } }
+        clickAction: { type: 'navigate', args: { route: 'monitor', tab: 'ai-task' } }
       }),
       tile('public-ports', '公网端口', publicPortsCount, {
         tone: suspiciousPortsCount > 0 ? 'danger' : publicPortsCount > 0 ? 'warning' : 'success',
@@ -3927,13 +5431,13 @@ export class R8RuntimeService {
         tooltip: '通知中心未处理事件',
         clickAction: { type: 'open-drawer', args: { slot: 'top', contentId: 'notifications.top' } }
       }),
-      tile('popouts', '浮卡', popoutsActive, {
+      tile('popouts', '独立窗', popoutsActive, {
         tone: popoutsActive > 0 ? 'accent' : 'neutral',
         badgeType: 'number',
         badgeValue: popoutsActive,
         iconToken: 'WindowIcon',
-        tooltip: '当前浮卡数量',
-        clickAction: { type: 'open-drawer', args: { slot: 'floating', contentId: 'popout.manager' } }
+        tooltip: '当前独立窗口数量',
+        clickAction: { type: 'open-drawer', args: { slot: 'right', contentId: 'popout.manager' } }
       }),
       tile('theme', '主题', getPaletteDisplayName(currentTheme), {
         tone: 'accent',
@@ -4286,14 +5790,47 @@ export class R8RuntimeService {
     return status
   }
 
-  registerWatchdogInstance(input: { instanceId: string; pid: number; tool: 'codex' | 'claude' | 'gemini' | 'cursor' | 'copilot'; alias?: string; mode?: 'lenient' | 'strict'; graceMs?: number; phase?: 'receiving-input' | 'thinking' | 'running' | 'awaiting-human'; actionPolicy?: 'restart' | 'fallback-tool' | 'escalate-model' | 'human-intervention' | 'log-only' }) {
+  registerWatchdogInstance(input: { instanceId: string; pid: number; processStartedAt: number; tool: 'codex' | 'claude' | 'gemini' | 'cursor' | 'copilot'; alias?: string; mode?: 'lenient' | 'strict'; graceMs?: number; phase?: 'receiving-input' | 'thinking' | 'running' | 'awaiting-human'; actionPolicy?: 'restart' | 'fallback-tool' | 'escalate-model' | 'human-intervention' | 'log-only' }) {
+    if (this.disposePromise) throw new Error('E_DISPOSED:watchdog lifecycle owner is disposed')
     const before = this.getWatchdogHistory()
     const instance = this.watchdog.registerInstance(input)
+    this.startWatchdogLifecycle()
     this.queueWatchdogEventsSince(before)
     return instance
   }
 
-  recordWatchdogHeartbeat(input: { ts: number; instanceId: string; source: 'marker-file' | 'stdout' | 'cpu-pulse' | 'window-title' | 'http-health' | 'fs-activity' | 'hung-window' | 'network' | 'etw'; weight: number; detail?: Record<string, unknown> }) {
+  private runWatchdogLifecycleSweep(): void {
+    if (this.watchdogLifecycleInFlight) return
+    const sweep = this.collectWatchdogHeartbeats()
+      .then(() => undefined)
+      .catch(error => {
+        auditLogger.log(
+          'watchdog:lifecycle',
+          { monitoredInstances: this.getWatchdogStatus().monitoredInstances.length },
+          'error',
+          error instanceof Error ? error.message : String(error)
+        )
+      })
+      .finally(() => {
+        if (this.watchdogLifecycleInFlight === sweep) this.watchdogLifecycleInFlight = null
+      })
+    this.watchdogLifecycleInFlight = sweep
+  }
+
+  private startWatchdogLifecycle(runImmediately = false): void {
+    if (this.watchdogLifecycleTimer) return
+    if (runImmediately) this.runWatchdogLifecycleSweep()
+    this.watchdogLifecycleTimer = setInterval(() => this.runWatchdogLifecycleSweep(), 30_000)
+    this.watchdogLifecycleTimer.unref?.()
+  }
+
+  private stopWatchdogLifecycle(): Promise<void> {
+    if (this.watchdogLifecycleTimer) clearInterval(this.watchdogLifecycleTimer)
+    this.watchdogLifecycleTimer = null
+    return this.watchdogLifecycleInFlight ?? Promise.resolve()
+  }
+
+  recordWatchdogHeartbeat(input: { ts: number; instanceId: string; processStartedAt: number; source: 'marker-file' | 'stdout' | 'cpu-pulse' | 'window-title' | 'http-health' | 'fs-activity' | 'hung-window' | 'network' | 'etw'; weight: number; detail?: Record<string, unknown> }) {
     const before = this.getWatchdogHistory()
     const heartbeat = this.watchdog.recordHeartbeat(input)
     this.queueWatchdogEventsSince(before)
@@ -4313,6 +5850,7 @@ export class R8RuntimeService {
     for (const failure of result.failures) {
       auditLogger.log('watchdog:collector-source', {
         instanceId: failure.instanceId,
+        processStartedAt: failure.processStartedAt,
         source: failure.source,
         errorCode: failure.errorCode,
         detail: failure.detail ?? null
@@ -4337,15 +5875,61 @@ export class R8RuntimeService {
     return status
   }
 
+  private registerResourceNotificationAction(): void {
+    this.notificationSystem.registerAction('process-resource:open', () => {
+      const win = this.getMainWindow()
+      if (!win || win.isDestroyed()) return false
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+      // A historical resource alert never authorizes selecting a possibly reused PID.
+      win.webContents.send('notification:navigate-resource', { view: 'process', neutral: true, expiresAt: Date.now() + 30_000 })
+      return false
+    })
+  }
+
   async emitNotification(input: unknown) {
     if (!this.isFeatureEnabled('R8.C.notify.system')) {
       console.warn('R8.C.notify.system disabled; notification suppressed')
       return { id: randomUUID(), suppressed: true, aggregated: false, occurrenceCount: 1, deliveries: [] }
     }
     this.notificationSystem.setMainWindow(this.getMainWindow())
-    const response = await this.notificationSystem.emit(input)
-    this.store.set('notifications', this.notificationSystem.list({ includeDismissed: true }))
-    return response
+    if (input && typeof input === 'object' && 'actions' in input && Array.isArray(input.actions)
+      && input.actions.some(action => action && typeof action === 'object' && action.actionId === 'process-resource:open')) {
+      this.registerResourceNotificationAction()
+    }
+    return this.notificationSystem.emit(input)
+  }
+
+  async testOsNotification(input: unknown, options: { senderId: number; supported: boolean; locale: 'zh-CN' | 'en-US' }) {
+    osNotificationTestRequestSchema.parse(input)
+    const win = this.getMainWindow()
+    if (!win || win.isDestroyed() || win.webContents.id !== options.senderId) throw new Error('E_FORBIDDEN:OS notification diagnostic sender')
+    const enabled = this.appStore.getSettings().notification.enabled === true
+    let delivery: import('@shared/schemas/notification').NotifyEmitResponse | null = null
+    let reason: string | null = !enabled ? 'global-disabled' : !this.isFeatureEnabled('R8.C.notify.system') ? 'feature-disabled' : null
+    let apiOutcome: import('@shared/schemas/notification').OsNotificationTestResult['apiOutcome'] = 'suppressed'
+    if (!reason) {
+      delivery = await this.emitNotification({
+        level: 'INFO', source: 'system', channels: ['os-notification'],
+        aggregationKey: 'devhub-os-notification-diagnostic',
+        title: options.locale === 'en-US' ? 'DevHub Windows notification test' : 'DevHub Windows 通知测试',
+        body: options.locale === 'en-US' ? 'Check the banner and Action Center. Click to restore DevHub.' : '请检查横幅与 Windows 通知中心，点击可恢复 DevHub。'
+      })
+      const osDelivery = delivery.deliveries.find(item => item.channel === 'os-notification')
+      reason = osDelivery?.reason ?? (osDelivery ? null : 'delivery-unavailable')
+      apiOutcome = osDelivery?.delivered ? 'show'
+        : reason === 'os-notification-unsupported' ? 'unsupported'
+        : reason === 'os-notification-timeout' ? 'timeout'
+        : ['global-disabled', 'quiet-hours', 'quiet-hours-invalid', 'channel-disabled', 'below-min-level', 'E_RATE_LIMITED'].includes(reason ?? '') ? 'suppressed' : 'failed'
+    }
+    return osNotificationTestResultSchema.parse({
+      checkedAt: Date.now(), platform: process.platform, build: app.isPackaged ? 'packaged' : 'development',
+      appId: DEVHUB_APP_ID, executable: process.execPath, supported: options.supported, enabled,
+      apiOutcome, reason, delivery,
+      identity: { configured: true, shortcut: 'unverified', permissions: 'unverified' },
+      visibility: { banner: 'unverified', actionCenter: 'unverified', click: 'unverified' }
+    })
   }
 
   listNotifications(input: Partial<NotifyListRequest> = {}): DevhubNotification[] {
@@ -4362,9 +5946,7 @@ export class R8RuntimeService {
   }
 
   dismissNotification(input: { notificationId?: string; id?: string }) {
-    const result = this.notificationSystem.dismiss(input)
-    this.store.set('notifications', this.notificationSystem.list({ includeDismissed: true }))
-    return result
+    return this.notificationSystem.dismiss(input)
   }
 
   configureNotificationChannel(input: ChannelConfig) {
@@ -4596,20 +6178,20 @@ export class R8RuntimeService {
   async createBackup(input: unknown = {}): Promise<BackupBundle> {
     const request = backupCreateRequestSchema.parse(input ?? {})
     const categories = request.categories ?? legacyScopeToCategories(request.scope)
-    return this.createClassifiedBackup({
+    return this.holdResidentOperation(() => this.createClassifiedBackup({
       categories,
       destPath: request.destPath,
       createdBy: request.createdBy
-    })
+    }))
   }
 
   async exportClassifiedBackup(input: unknown): Promise<BackupBundle> {
     const request = backupExportClassifiedRequestSchema.parse(input)
-    return this.createClassifiedBackup({
+    return this.holdResidentOperation(() => this.createClassifiedBackup({
       categories: request.categories,
       destPath: request.destPath,
       createdBy: 'user'
-    })
+    }))
   }
 
   listBackups(): BackupBundle[] {
@@ -4630,6 +6212,7 @@ export class R8RuntimeService {
   configureBackupSchedule(input: unknown) {
     const schedule = backupScheduleSchema.parse(input ?? {})
     this.assertSupportedBackupCron(schedule.cron)
+    this.assertResidentWorkAvailable()
     this.store.set('backupSchedule', schedule)
     this.syncBackupScheduleTask(schedule)
     return backupScheduleResultSchema.parse({ success: true, schedule, updatedAt: Date.now() })
@@ -4938,7 +6521,7 @@ export class R8RuntimeService {
     const chunk = String(record.chunk ?? record.line ?? '')
     const events = this.cliOutputParser.parseChunk({
       chunk,
-      tool,
+      tool: this.toCliParserTool(tool),
       stream,
       instanceId: typeof record.instanceId === 'string' ? record.instanceId : undefined,
       sessionId: typeof record.sessionId === 'string' ? record.sessionId : undefined,
@@ -4947,11 +6530,10 @@ export class R8RuntimeService {
     })
 
     if (events.length > 0) {
-      const history = [...this.listCliEvents(), ...events].slice(-500)
-      this.store.set('cliEvents', history)
+      this.persistCliEvents(events)
       this.store.set('cliSessions', this.cliOutputParser.listSessions())
       const latest = events.at(-1)
-      if (latest) this.getMainWindow()?.webContents.send('cli:event-stream', latest)
+      if (latest) this.broadcastCliEvent(latest)
       this.queueMonitorSnapshotStream()
       for (const event of events) {
         this.emitClaudeStreamEvent(event)
@@ -5014,6 +6596,21 @@ export class R8RuntimeService {
     return asArray(this.store.get('claudeStreamJsonRestarts', []), item => claudeStreamJsonRestartRecordSchema.parse(item))
   }
 
+  private registerClaudeStreamJsonRestartAction(record: ClaudeStreamJsonRestartRecord): void {
+    this.notificationSystem.registerAction(record.actionId, async () => {
+      await this.confirmClaudeStreamJsonRestart({
+        requestId: record.requestId,
+        confirmedBy: 'notification-action'
+      })
+    })
+  }
+
+  private restoreClaudeStreamJsonRestartActions(): void {
+    for (const record of this.listClaudeStreamJsonRestarts()) {
+      if (record.status === 'pending-confirmation') this.registerClaudeStreamJsonRestartAction(record)
+    }
+  }
+
   requestClaudeStreamJsonRestart(input: unknown): ClaudeStreamJsonRestartRecord {
     const request = claudeStreamJsonRestartRequestSchema.parse(input)
     const restartCommand = this.normalizeClaudeStreamJsonRestartCommand(request)
@@ -5047,9 +6644,7 @@ export class R8RuntimeService {
       error: null
     })
 
-    this.notificationSystem.registerAction(actionId, async () => {
-      await this.confirmClaudeStreamJsonRestart({ requestId, confirmedBy: 'notification-action' })
-    })
+    this.registerClaudeStreamJsonRestartAction(record)
     this.persistClaudeStreamJsonRestarts([record, ...this.listClaudeStreamJsonRestarts()].slice(0, 100))
     void this.emitNotification({
       level: 'WARN',
@@ -5086,6 +6681,7 @@ export class R8RuntimeService {
     if (!current) throw new Error('E_NOT_FOUND:claude stream-json restart request')
     if (current.status === 'running' || current.status === 'exited') return current
     if (current.status === 'failed') throw new Error('E_VALIDATION:claude stream-json restart request already failed')
+    this.assertResidentWorkAvailable()
 
     const confirmed = this.updateClaudeStreamJsonRestartRecord(current.requestId, {
       status: 'confirmed',
@@ -5100,6 +6696,36 @@ export class R8RuntimeService {
     const limit = Math.max(1, Math.min(Number(input.limit ?? 50), 200))
     const events = this.listCliEvents().filter(event => !tool || event.tool === tool).slice(-limit)
     return { events, latest: events.at(-1) ?? null, count: events.length, progress: input.instanceId ? this.cliOutputParser.getProgress(input.instanceId) : null }
+  }
+
+  private isCanonicalR8OpsSender(senderId: number): boolean {
+    for (const [windowId, popout] of this.livePopoutRecordEntries()) {
+      const window = this.popoutWindows.get(windowId)
+      if (!window || window.isDestroyed() || window.webContents.id !== senderId) continue
+      return popout.surface === 'r8-ops'
+        && popout.targetId === 'r8-panel-r8-ops'
+        && popout.target?.kind === 'singleton'
+        && popout.target.surface === 'r8-ops'
+    }
+    return false
+  }
+
+  getCliProgressForSender(
+    senderId: number,
+    input: { tool?: string; limit?: number; instanceId?: string } = {}
+  ) {
+    const scope = this.managedTerminalSenderScope(senderId)
+    if (scope?.kind === 'main' || scope?.kind === 'terminal-drawer') {
+      return this.getCliProgress(input)
+    }
+    if (this.isCanonicalR8OpsSender(senderId)) return this.getCliProgress({ limit: 1 })
+    throw new Error('E_FORBIDDEN:CLI progress sender')
+  }
+
+  listCliSessionsForSender(senderId: number) {
+    const scope = this.managedTerminalSenderScope(senderId)
+    if (scope?.kind === 'main' || scope?.kind === 'terminal-drawer') return this.listCliSessions()
+    throw new Error('E_FORBIDDEN:CLI sessions sender')
   }
 
   getGeminiPatternStat(input: { instanceId?: string } = {}) {
@@ -5150,9 +6776,9 @@ export class R8RuntimeService {
     }
 
     if (timeoutEvents.length > 0) {
-      this.store.set('cliEvents', [...this.listCliEvents(), ...timeoutEvents].slice(-500))
+      this.persistCliEvents(timeoutEvents)
       const latest = timeoutEvents.at(-1)
-      if (latest) this.getMainWindow()?.webContents.send('cli:event-stream', latest)
+      if (latest) this.broadcastCliEvent(latest)
       this.queueMonitorSnapshotStream()
     }
     return timeoutEvents
@@ -5313,14 +6939,1112 @@ export class R8RuntimeService {
     return this.shimRegistry.status()
   }
 
+  // source: 0602/03-spec §5.3 — true when a SHIM is installed for the alias's tool (keeps pty).
+  private isShimInstalledForAlias(alias: string): boolean {
+    const lower = alias.toLowerCase()
+    const status = this.shimRegistry.status()
+    for (const tool of ['codex', 'claude', 'gemini'] as const) {
+      if (lower.includes(tool) && status[tool]) return true
+    }
+    return false
+  }
+
+  // source: 0602/03-spec §4 / §5.1 — external terminal IPC surface.
+  // source: review idx29 — the channel registry declares terminal:detect/launch/open-workdir with
+  // featureFlag 'R9.F3.profiles' (and terminal:launch with confirmedByRequired:true), but those
+  // registry attributes are only enforced in the contract-only stub path, NOT around the live
+  // ipcMain.handle (withRateLimit reads neither). Enforce the declared gate here exactly like the
+  // sibling profile:* / tab:* handlers (requireProfilesFlag) so the declared feature gate / confirmedBy
+  // requirement is actually honoured at runtime instead of drifting from the contract.
+  detectTerminals() {
+    this.requireProfilesFlag()
+    return this.externalTerminalLauncher.detectTerminals()
+  }
+
+  async launchTerminal(input: unknown) {
+    this.requireProfilesFlag()
+    // source: 03-spec §5.1 / 05-spec §5.4 — terminal:launch is the renderer-facing P1 spawn surface.
+    // The renderer may NEVER supply trusted danger argv: strip trustedDangerArgs so danger flags can only
+    // enter via the server-side double-gated paths (TabBatchExecutor / ProfileService, which call the
+    // launcher directly, not through this handler). Any danger flag the renderer puts in args is rejected
+    // by the launcher allowlist backstop.
+    const sanitized = (input && typeof input === 'object')
+      ? { ...(input as Record<string, unknown>), trustedDangerArgs: [] }
+      : input
+    // source: review idx29 — enforce the declared confirmedByRequired:true gate (>=3 chars, matching the
+    // inject pipeline's confirmedBy contract) before spawning. The launcher only RECORDS confirmedBy in
+    // its audit line; it never gates on it, so without this check the declared gate was unenforced.
+    const audit = (sanitized && typeof sanitized === 'object')
+      ? (sanitized as { audit?: { confirmedBy?: unknown } }).audit
+      : undefined
+    const confirmedBy = audit?.confirmedBy
+    if (typeof confirmedBy !== 'string' || confirmedBy.length < 3) {
+      auditLogger.log('terminal:launch', { ok: false, errorKind: 'unknown' }, 'refused', 'E_PERMISSION:confirmedBy required')
+      return { ok: false, error: 'E_PERMISSION:confirmedBy required', errorKind: 'unknown' as const }
+    }
+    const result = await this.externalTerminalLauncher.launch(sanitized)
+    const parsedSpec = launchSpecSchema.safeParse(sanitized)
+    if (parsedSpec.success) this.recordTerminalLaunchResult({ source: 'terminal', spec: parsedSpec.data, result })
+    auditLogger.log('terminal:launch', { ok: result.ok, errorKind: result.errorKind ?? null }, result.ok ? 'success' : 'refused', result.error)
+    return result
+  }
+
+  async openTerminalWorkdir(input: { cwd: string }) {
+    this.requireProfilesFlag()
+    return this.externalTerminalLauncher.openWorkdir(input.cwd)
+  }
+
+  getOwnedWork(): import('@shared/schemas/window-close').OwnedWork[] {
+    const work = this.managedTerminalService.getOwnedWork()
+    for (const [kind, children] of [['csv-python', this.csvPythonChildren], ['claude-stream', this.claudeStreamJsonRestartChildren]] as const) {
+      for (const [key, child] of children) {
+        if (!child.pid || child.killed || child.exitCode !== null || child.signalCode !== null) continue
+        let identity = this.ownedChildIdentities.get(child)
+        if (!identity) {
+          identity = { id: `${kind}:${key}:${randomUUID()}`, startedAt: Date.now() }
+          this.ownedChildIdentities.set(child, identity)
+        }
+        work.push({ ...identity, title: `${kind} · PID ${child.pid}`, state: 'active', evidence: 'owned-executor' })
+      }
+    }
+    return work
+  }
+
+  holdDrainedRuntime(): (() => void) | null {
+    if (this.residentHandoffHeld || this.disposePromise || this.pendingResidentOperations > 0 || this.residentResources.size > 0 ||
+        this.recordingEngine.hasActiveRecordings || this.backupScheduleTask || this.backupScheduleRunning) return null
+    const releaseTerminal = this.managedTerminalService.holdDrainedTerminal()
+    if (!releaseTerminal) return null
+    this.residentHandoffHeld = true
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      releaseTerminal()
+      this.residentHandoffHeld = false
+    }
+  }
+
+  private assertResidentWorkAvailable(): void {
+    if (this.residentHandoffHeld) throw new Error('E_WORKBENCH_RESIDENT_HANDOFF')
+  }
+
+  private async holdResidentOperation<T>(operation: () => Promise<T>): Promise<T> {
+    this.assertResidentWorkAvailable()
+    this.pendingResidentOperations += 1
+    try { return await operation() } finally { this.pendingResidentOperations -= 1 }
+  }
+
+  private holdResidentResourceUntilClose(resource: ChildProcessWithoutNullStreams | Server): void {
+    // Product status and stop acknowledgements can precede the final output drain.
+    this.residentResources.add(resource)
+    resource.once('close', () => { this.residentResources.delete(resource) })
+  }
+
+  async managedTerminalCapabilities() {
+    this.requireProfilesFlag()
+    return this.managedTerminalService.capabilities()
+  }
+
+  listManagedTerminals() {
+    this.requireProfilesFlag()
+    const listed = this.managedTerminalService.list()
+    this.pruneManagedTerminalBindingCaches(new Set(listed.sessions.map(session => session.id)))
+    return listed
+  }
+
+  listManagedTerminalsForSender(senderId: number) {
+    this.requireProfilesFlag()
+    const scope = this.managedTerminalSenderScope(senderId)
+    if (!scope) throw new Error('E_FORBIDDEN:managed terminal sender')
+    const listed = this.managedTerminalService.list()
+    this.pruneManagedTerminalBindingCaches(new Set(listed.sessions.map(session => session.id)))
+    if (scope.kind === 'main') return listed
+    if (scope.kind === 'terminal-drawer') {
+      return {
+        ...listed,
+        sessions: listed.sessions.filter(session => (
+          session.launchMode === 'shell'
+          && session.toolType === null
+          && session.ownerTaskId === null
+        ))
+      }
+    }
+    const discovery = this.managedTerminalDiscoveryContext()
+    return {
+      ...listed,
+      sessions: listed.sessions.filter(session => (
+        this.isManagedTerminalAccessibleToBinding(session.id, scope, discovery)
+      ))
+    }
+  }
+
+  subscribeManagedTerminal(
+    senderId: number,
+    input: ManagedTerminalSessionRequest,
+    sender?: Pick<WebContents, 'on' | 'removeListener'>
+  ) {
+    this.requireProfilesFlag()
+    this.assertManagedTerminalSender(senderId, input)
+    const subscriptions = this.managedTerminalStreamSubscriptions.get(senderId) ?? new Map<string, number>()
+    subscriptions.set(input.sessionId, (subscriptions.get(input.sessionId) ?? 0) + 1)
+    this.managedTerminalStreamSubscriptions.set(senderId, subscriptions)
+    if (sender && !this.managedTerminalStreamCleanupSenders.has(senderId)) {
+      this.managedTerminalStreamCleanupSenders.add(senderId)
+      const cleanup = () => {
+        sender.removeListener('destroyed', cleanup)
+        sender.removeListener('render-process-gone', cleanup)
+        sender.removeListener('did-start-navigation', onNavigation)
+        this.forgetManagedTerminalSender(senderId)
+      }
+      const onNavigation = (...args: unknown[]) => {
+        if (args[3] === true) cleanup()
+      }
+      sender.on('destroyed', cleanup)
+      sender.on('render-process-gone', cleanup)
+      sender.on('did-start-navigation', onNavigation)
+    }
+    return { ok: true, sessionId: input.sessionId }
+  }
+
+  unsubscribeManagedTerminal(senderId: number, input: ManagedTerminalSessionRequest) {
+    this.requireProfilesFlag()
+    const subscriptions = this.managedTerminalStreamSubscriptions.get(senderId)
+    const count = subscriptions?.get(input.sessionId) ?? 0
+    if (count <= 1) subscriptions?.delete(input.sessionId)
+    else subscriptions?.set(input.sessionId, count - 1)
+    if (subscriptions?.size === 0) this.managedTerminalStreamSubscriptions.delete(senderId)
+    return { ok: true, sessionId: input.sessionId }
+  }
+
+  assertManagedTerminalSender(
+    senderId: number,
+    input: { ownerTaskId?: string | null; sessionId?: string | null } = {}
+  ): void {
+    const scope = this.managedTerminalSenderScope(senderId)
+    if (!scope) throw new Error('E_FORBIDDEN:managed terminal sender')
+    if (scope.kind === 'terminal-drawer') {
+      if (input.ownerTaskId) throw new Error('E_FORBIDDEN:managed terminal sender')
+      if (!input.sessionId) return
+      const session = this.managedTerminalService.getSession(input.sessionId)
+      if (
+        session?.launchMode === 'shell'
+        && session.toolType === null
+        && session.ownerTaskId === null
+      ) return
+      throw new Error('E_FORBIDDEN:managed terminal sender')
+    }
+    if (scope.kind === 'main') {
+      if (!input.sessionId) return
+      const session = this.managedTerminalService.getSession(input.sessionId)
+      if (!session?.ownerTaskId) return
+      const task = this.runtime?.aiTaskTracker?.getTaskById(session.ownerTaskId)
+      if (!task || this.managedTerminalService.isOwnedByTaskGeneration(
+        input.sessionId,
+        session.ownerTaskId,
+        task.startTime
+      )) return
+      throw new Error('E_FORBIDDEN:managed terminal sender')
+    }
+    if (input.ownerTaskId) {
+      const task = this.runtime?.aiTaskTracker?.getTaskById(input.ownerTaskId)
+      if (
+        input.ownerTaskId === scope.taskId
+        && task?.startTime === scope.taskStartedAt
+      ) return
+    }
+    if (input.sessionId) {
+      if (this.isManagedTerminalAccessibleToBinding(input.sessionId, scope, undefined, false)) return
+    }
+    throw new Error('E_FORBIDDEN:managed terminal sender')
+  }
+
+  async createManagedTerminal(input: unknown) {
+    this.requireProfilesFlag()
+    return this.managedTerminalService.create(input)
+  }
+
+  async createManagedTerminalForSender(senderId: number, input: unknown) {
+    this.requireProfilesFlag()
+    const request = managedTerminalCreateRequestSchema.parse(input)
+    const scope = this.managedTerminalSenderScope(senderId)
+    if (!scope) throw new Error('E_FORBIDDEN:managed terminal sender')
+    if (scope.kind === 'terminal-drawer') {
+      if (request.ownerTaskId || request.toolType) {
+        throw new Error('E_FORBIDDEN:managed terminal sender')
+      }
+      return this.managedTerminalService.create(request)
+    }
+    if (scope.kind === 'task' && request.ownerTaskId !== scope.taskId) {
+      throw new Error('E_FORBIDDEN:managed terminal sender')
+    }
+    if (!request.ownerTaskId) return this.managedTerminalService.create(request)
+
+    const task = this.runtime?.aiTaskTracker?.getTaskById(request.ownerTaskId)
+    if (!task) {
+      return managedTerminalCreateResultSchema.parse({
+        ok: false,
+        available: true,
+        error: 'E_MANAGED_TASK_NOT_FOUND'
+      })
+    }
+    if (scope.kind === 'task' && task.startTime !== scope.taskStartedAt) {
+      throw new Error('E_FORBIDDEN:managed terminal sender')
+    }
+    const matchedAlias = this.runtime?.aiTaskTracker?.getAliasManager?.().getAll?.().find(alias => (
+      alias.matchCriteria.toolType === task.toolType
+      && (alias.matchCriteria.pid === task.pid || alias.alias === task.alias)
+    ))
+    const trustedCwd = task.workingDir ?? matchedAlias?.matchCriteria.workingDir
+    if (!trustedCwd) {
+      return managedTerminalCreateResultSchema.parse({
+        ok: false,
+        available: true,
+        error: 'E_INVALID_CWD'
+      })
+    }
+    return this.managedTerminalService.create({
+      ...request,
+      cwd: trustedCwd,
+      ownerTaskId: task.id,
+      toolType: task.toolType,
+      title: task.alias ?? task.autoName ?? request.title,
+      shell: 'default'
+    }, { ownerTaskStartedAt: task.startTime })
+  }
+
+  async resumeCodexManagedTerminal(input: unknown) {
+    this.requireProfilesFlag()
+    const request = managedTerminalResumeCodexRequestSchema.parse(input)
+    const task = this.runtime?.aiTaskTracker?.getTaskById(request.ownerTaskId)
+    if (!task) return { ok: false, available: true, error: 'E_CODEX_TASK_NOT_FOUND' }
+    if (task.toolType !== 'codex') return { ok: false, available: true, error: 'E_CODEX_TASK_UNSUPPORTED' }
+
+    const matchedAlias = this.runtime?.aiTaskTracker?.getAliasManager?.().getAll?.().find(alias => (
+      alias.matchCriteria.toolType === task.toolType
+      && (alias.matchCriteria.pid === task.pid || alias.alias === task.alias)
+    ))
+    const workingDirHint = task.workingDir
+      ?? matchedAlias?.matchCriteria.workingDir
+    let codexHome: string | undefined
+    if (!task.profileId) {
+      auditLogger.log('terminal:managed-resume-codex', {
+        ownerTaskId: task.id,
+        pid: task.pid
+      }, 'refused', 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE')
+      return { ok: false, available: true, error: 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE' }
+    }
+    if (task.profileId) {
+      const launchRecord = task.identitySource === 'launch-record'
+        && Boolean(workingDirHint?.trim())
+        ? this.listAliveTerminalLaunchRecords().find(record => (
+          record.toolType === 'codex'
+          && record.source === 'profile'
+          && record.profileId === task.profileId
+          && record.codexSessionId === task.codexSessionId
+          && this.isTerminalLaunchRecordBoundToTask(record, task)
+          && this.normalizeTerminalLaunchCwd(record.cwd) === this.normalizeTerminalLaunchCwd(workingDirHint as string)
+        ))
+        : undefined
+      if (!launchRecord) {
+        auditLogger.log('terminal:managed-resume-codex', {
+          ownerTaskId: task.id,
+          pid: task.pid,
+          profileId: task.profileId
+        }, 'refused', 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE')
+        return { ok: false, available: true, error: 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE' }
+      }
+      if (!task.codexSessionId || !launchRecord.codexSessionId) {
+        auditLogger.log('terminal:managed-resume-codex', {
+          ownerTaskId: task.id,
+          pid: task.pid,
+          profileId: task.profileId
+        }, 'refused', 'E_CODEX_SESSION_BINDING_UNAVAILABLE')
+        return { ok: false, available: true, error: 'E_CODEX_SESSION_BINDING_UNAVAILABLE' }
+      }
+      try {
+        const profile = this.profileService.get(task.profileId)
+        if (
+          !profile
+          || profile.targetCli !== 'codex'
+          || !profile.configDir
+          || !launchRecord.profileConfigDir
+          || this.normalizeTerminalLaunchCwd(profile.configDir) !== this.normalizeTerminalLaunchCwd(launchRecord.profileConfigDir)
+          || !Number.isFinite(profile.updatedAt)
+          || (profile.updatedAt as number) > task.startTime
+        ) {
+          auditLogger.log('terminal:managed-resume-codex', {
+            ownerTaskId: task.id,
+            pid: task.pid,
+            profileId: task.profileId
+          }, 'refused', 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE')
+          return { ok: false, available: true, error: 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE' }
+        }
+        codexHome = launchRecord.profileConfigDir
+      } catch {
+        auditLogger.log('terminal:managed-resume-codex', {
+          ownerTaskId: task.id,
+          pid: task.pid,
+          profileId: task.profileId
+        }, 'refused', 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE')
+        return { ok: false, available: true, error: 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE' }
+      }
+      const workingDir = launchRecord.cwd
+      task.workingDir = workingDir
+      const result = await this.managedTerminalService.resumeCodex({
+        sessionId: launchRecord.codexSessionId,
+        cwd: workingDir,
+        ownerTaskId: task.id,
+        ownerTaskStartedAt: task.startTime,
+        title: task.alias ?? task.autoName ?? 'Codex',
+        cols: request.cols,
+        rows: request.rows,
+        confirmedBy: request.confirmedBy,
+        codexHome
+      })
+      auditLogger.log('terminal:managed-resume-codex', {
+        ownerTaskId: task.id,
+        pid: task.pid,
+        confidence: 'explicit-launch-uuid'
+      }, result.ok ? 'success' : 'error', result.error)
+      return result
+    }
+
+    return { ok: false, available: true, error: 'E_CODEX_PROFILE_PROVENANCE_UNAVAILABLE' }
+  }
+
+  readManagedTerminal(input: unknown) {
+    this.requireProfilesFlag()
+    return this.managedTerminalService.read(input)
+  }
+
+  writeManagedTerminal(input: unknown) {
+    this.requireProfilesFlag()
+    return this.managedTerminalService.write(input)
+  }
+
+  resizeManagedTerminal(input: unknown) {
+    this.requireProfilesFlag()
+    return this.managedTerminalService.resize(input)
+  }
+
+  closeManagedTerminal(input: unknown) {
+    this.requireProfilesFlag()
+    return this.managedTerminalService.close(input)
+  }
+
+  // source: 0602/03-spec §4 / §5.2 — ConsoleBridge read/probe IPC surface (inject stays on inject:*).
+  async consoleReadTail(input: unknown) {
+    return this.consoleBridgeClient.readTail(input)
+  }
+
+  async consoleReadTailForSender(senderId: number, input: unknown) {
+    const request = consoleReadRequestSchema.parse(input)
+    const scope = this.managedTerminalSenderScope(senderId)
+    if (!scope) throw new Error('E_FORBIDDEN:console read sender')
+    if (scope.kind !== 'main') throw new Error('E_FORBIDDEN:console read target')
+    return this.consoleBridgeClient.readTail(request)
+  }
+
+  async consoleTargetCapability(input: unknown) {
+    return this.consoleBridgeClient.targetCapability(input)
+  }
+
+  async consoleProbe() {
+    return this.consoleBridgeClient.probe()
+  }
+
+  // Spawn/manage the ConsoleBridge utility process (resident, under the feature flag).
+  startConsoleBridge(): void {
+    this.consoleBridgeClient.start()
+  }
+
+  // source: 0602/04-spec §4 / §5 — F3 Profile IPC surface. Launch-time injection only; activate sets
+  // last-used (NO global file write); danger is double-gated (per-profile opt-in AND L1 unlock AND
+  // confirmedBy). All under R9.F3.profiles.
+  private requireProfilesFlag(): void {
+    if (!this.isFeatureEnabled('R9.F3.profiles')) throw new Error('E_FEATURE_DISABLED:R9.F3.profiles')
+  }
+
+  getEnvironmentUpdateHostRoots(): import('./update/inventory').UpdateHostRoot[] {
+    return this.profileStore.listProfiles().flatMap(profile => {
+      if (!profile.configDir || !['codex', 'claude', 'gemini'].includes(profile.targetCli ?? '')) return []
+      return [{ host: profile.targetCli as 'codex' | 'claude' | 'gemini', path: profile.configDir }]
+    })
+  }
+
+  listProfiles(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileListRequestSchema.parse(input ?? {})
+    return this.profileService.list(request.targetCli)
+  }
+
+  getProfile(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileGetRequestSchema.parse(input)
+    return this.profileService.get(request.id)
+  }
+
+  createProfile(input: unknown) {
+    this.requireProfilesFlag()
+    const profile = this.profileService.create(input)
+    this.emitProfileChanged({ targetCli: profile.targetCli, profileId: profile.id, kind: 'created' })
+    return profile
+  }
+
+  updateProfile(input: unknown) {
+    this.requireProfilesFlag()
+    const profile = this.profileService.update(input)
+    this.emitProfileChanged({ targetCli: profile.targetCli, profileId: profile.id, kind: 'updated' })
+    return profile
+  }
+
+  deleteProfile(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileDeleteRequestSchema.parse(input)
+    const existing = this.profileService.get(request.id)
+    const result = this.profileService.delete(request.id)
+    if (result.deleted) this.emitProfileChanged({ targetCli: existing?.targetCli, profileId: request.id, kind: 'deleted' })
+    auditLogger.log('profile:delete', { id: request.id, deleted: result.deleted, reason: result.reason ?? null, confirmedBy: request.confirmedBy }, result.deleted ? 'success' : 'refused')
+    return profileDeleteResultSchema.parse(result)
+  }
+
+  activateProfile(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileActivateRequestSchema.parse(input)
+    const state = this.profileService.activate(request.id)
+    this.emitProfileChanged({ targetCli: state.targetCli, profileId: request.id, kind: 'activated' })
+    return state
+  }
+
+  getActiveProfile(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileGetActiveRequestSchema.parse(input)
+    return this.profileService.getActive(request.targetCli)
+  }
+
+  listProfileMcp(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileGetRequestSchema.parse(input)
+    return this.profileService.listMcp(request.id)
+  }
+
+  listProfileSkills(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileGetRequestSchema.parse(input)
+    return this.profileService.listSkills(request.id)
+  }
+
+  profileSafetySummary(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileSafetySummaryRequestSchema.parse(input)
+    const profile = this.profileService.get(request.id)
+    if (!profile) throw Object.assign(new Error(`E_NOT_FOUND:profile ${request.id}`), { code: 'E_NOT_FOUND' })
+    return this.profileService.getSafetySummary({
+      profile,
+      chosenWorkdir: request.chosenWorkdir,
+      l1State: this.profileL1UnlockStore.state(),
+      confirmedBy: request.confirmedBy,
+      terminalKind: request.terminalKind,
+      launchTarget: request.launchTarget
+    })
+  }
+
+  async launchProfile(input: unknown) {
+    this.requireProfilesFlag()
+    const request = profileLaunchRequestSchema.parse(input)
+    const profile = this.profileService.get(request.id)
+    if (!profile) throw Object.assign(new Error(`E_NOT_FOUND:profile ${request.id}`), { code: 'E_NOT_FOUND' })
+
+    const dangerRequested = profile.danger ?? {}
+    const dangerOn = dangerRequested.skipPermissions === true || dangerRequested.yolo === true || dangerRequested.fullAccess === true
+    // Danger launches require confirmedBy (channel-level confirmedByRequired) AND L1 unlock (service gate).
+    if (dangerOn && (!request.confirmedBy || request.confirmedBy.length < 3)) {
+      throw Object.assign(new Error('E_VALIDATION:confirmedBy required for danger profile launch'), { code: 'E_VALIDATION' })
+    }
+
+    const plan = this.profileService.buildLaunchPlan({
+      profile,
+      chosenWorkdir: request.chosenWorkdir,
+      l1State: this.profileL1UnlockStore.state(),
+      confirmedBy: request.confirmedBy,
+      terminalKind: request.terminalKind,
+      launchTarget: request.launchTarget
+    })
+
+    // configDir existence guard (do not silently fall back to global config — avoids semantic confusion).
+    if (plan.configDir && !existsSync(plan.configDir)) {
+      auditLogger.log('profile:launch', { profileId: plan.profileId, configDir: plan.configDir }, 'refused', 'E_CONFIG_DIR_MISSING')
+      return { ok: false, error: `E_CONFIG_DIR_MISSING:${plan.configDir}`, errorKind: 'invalid-cwd', plan }
+    }
+
+    const terminalKind = request.terminalKind ?? plan.terminalKind
+    const spec = this.profileService.toLaunchSpec(plan, terminalKind, request.confirmedBy ?? 'profile-launch', request.title ?? profile.name)
+    const launchTarget = request.launchTarget ?? profile.launchTarget ?? 'external-terminal'
+    const result = launchTarget === 'managed-workspace'
+      ? await this.managedTerminalService.createFromLaunchSpec(spec, { launchMode: 'profile' })
+        .then(created => created.ok && created.session
+          ? {
+              ok: true,
+              pid: created.session.pid,
+              managedSessionId: created.session.id
+            }
+          : {
+              ok: false,
+              error: created.error ?? 'E_MANAGED_TERMINAL_CREATE_FAILED',
+              errorKind: 'spawn-failed' as const
+            })
+      : await this.externalTerminalLauncher.launch(spec)
+    if (launchTarget === 'external-terminal') {
+      this.recordTerminalLaunchResult({ source: 'profile', spec, result, alias: request.title ?? profile.name })
+    }
+    // activate = set last-used ONLY (NO global file write).
+    this.profileService.activate(plan.profileId)
+    this.emitProfileChanged({ targetCli: plan.targetCli, profileId: plan.profileId, kind: 'activated' })
+    auditLogger.log('profile:launch', {
+      profileId: plan.profileId,
+      flags: plan.args,
+      cwd: plan.cwd,
+      configDir: plan.configDir ?? null,
+      dangerApplied: plan.dangerApplied,
+      downgraded: plan.downgraded,
+      launchTarget,
+      ok: result.ok,
+      confirmedBy: request.confirmedBy ?? null
+    }, result.ok ? 'success' : 'refused', result.error)
+    return { ...result, plan }
+  }
+
+  unlockProfileL1(input: unknown) {
+    if (!this.isFeatureEnabled('R9.F3.danger')) throw new Error('E_FEATURE_DISABLED:R9.F3.danger')
+    const request = profileL1UnlockRequestSchema.parse(input)
+    const result = this.profileL1UnlockStore.unlock(request.ttlMs)
+    auditLogger.log('profile:l1-unlock', { ttlMs: request.ttlMs ?? null, confirmedBy: request.confirmedBy }, 'success')
+    return profileL1StatusSchema.parse({ unlocked: this.profileL1UnlockStore.isUnlocked(), remainingMs: Math.max(0, Math.round(result.unlockedUntilMonotonic - performance.now())) })
+  }
+
+  profileL1Status() {
+    this.requireProfilesFlag()
+    return profileL1StatusSchema.parse({ unlocked: this.profileL1UnlockStore.isUnlocked() })
+  }
+
+  private emitProfileChanged(event: { targetCli?: string; profileId?: string; kind: 'created' | 'updated' | 'deleted' | 'activated' }): void {
+    const payload = profileChangedEventSchema.parse({
+      targetCli: event.targetCli,
+      profileId: event.profileId,
+      kind: event.kind
+    })
+    this.getMainWindow()?.webContents.send('profile:changed', payload)
+  }
+
+  // source: 0602/05-spec §4 / §5 — F4 Tab persistence IPC surface. All under R9.F4.tabPersistence.
+  // Relaunch spawns ONLY through terminal:launch; danger argv is double-gated; persistence is
+  // non-degradable (sqlite primary, electron-store fallback).
+  private requireTabFlag(): void {
+    if (!this.isFeatureEnabled('R9.F4.tabPersistence')) throw new Error('E_FEATURE_DISABLED:R9.F4.tabPersistence')
+  }
+
+  listTabs() {
+    this.requireTabFlag()
+    return this.tabSessionStore.listSessions()
+  }
+
+  getTab(input: unknown) {
+    this.requireTabFlag()
+    const request = tabGetRequestSchema.parse(input)
+    return this.tabSessionStore.getSession(request.id)
+  }
+
+  upsertTab(input: unknown) {
+    this.requireTabFlag()
+    return this.tabSessionStore.upsertSession(tabSessionSchema.parse(input))
+  }
+
+  deleteTab(input: unknown) {
+    this.requireTabFlag()
+    const request = tabDeleteRequestSchema.parse(input)
+    return { deleted: this.tabSessionStore.deleteSession(request.id) }
+  }
+
+  reorderTabs(input: unknown) {
+    this.requireTabFlag()
+    const request = tabReorderRequestSchema.parse(input)
+    return this.tabSessionStore.reorder(request.order)
+  }
+
+  upsertTabGroup(input: unknown) {
+    this.requireTabFlag()
+    return this.tabSessionStore.upsertGroup(tabGroupSchema.parse(input))
+  }
+
+  listTabGroups() {
+    this.requireTabFlag()
+    return this.tabSessionStore.listGroups()
+  }
+
+  deleteTabGroup(input: unknown) {
+    this.requireTabFlag()
+    const request = tabGroupDeleteRequestSchema.parse(input)
+    return { deleted: this.tabSessionStore.deleteGroup(request.id) }
+  }
+
+  captureCurrentTab(input: unknown) {
+    this.requireTabFlag()
+    const request = tabCaptureCurrentRequestSchema.parse(input)
+    return this.tabCaptureService.captureCurrent({
+      toolType: request.toolType,
+      cwd: request.cwd,
+      command: request.command,
+      launchArgs: request.launchArgs,
+      terminalKind: request.terminalKind,
+      launchTarget: request.launchTarget,
+      profileId: request.profileId,
+      extraArgs: request.extraArgs,
+      label: request.label
+    })
+  }
+
+  async relaunchTab(input: unknown) {
+    this.requireTabFlag()
+    const request = tabRelaunchRequestSchema.parse(input)
+    // single relaunch = a 1-item batch (same double-gate / reattach / spawn path).
+    return this.tabBatchExecutor.batchRelaunch(tabBatchRelaunchRequestSchema.parse({
+      tabIds: [request.id],
+      reattachIfRunning: request.reattachIfRunning,
+      confirmedBy: request.confirmedBy
+    }))
+  }
+
+  tabBatchEstimate(input: unknown) {
+    this.requireTabFlag()
+    const request = tabBatchRelaunchRequestSchema.parse(input)
+    return tabBatchEstimateSchema.parse(this.tabBatchExecutor.estimate(request))
+  }
+
+  async batchRelaunchTabs(input: unknown) {
+    this.requireTabFlag()
+    const request = tabBatchRelaunchRequestSchema.parse(input)
+    const result = await this.tabBatchExecutor.batchRelaunch(request)
+    auditLogger.log('tab:batch-relaunch', {
+      total: result.total,
+      launched: result.launched,
+      reattached: result.reattached,
+      failed: result.failed,
+      confirmedBy: request.confirmedBy
+    }, result.failed === 0 ? 'success' : 'refused')
+    return result
+  }
+
+  // source: 0602/05-spec §5.5 — crash recovery. After an unclean exit (spec-34 dirty) any session left
+  // in launching|running is recoverable; the renderer offers a one-click batch relaunch (which builds a
+  // pre-recovery snapshot then calls batch-relaunch, reattach-first so live sessions are not duplicated).
+  async listRecoverableTabs() {
+    this.requireTabFlag()
+    let dirty = false
+    try {
+      const probe = await this.recoveryProbe.checkDirty()
+      dirty = probe.findings.some(finding => finding.kind === 'dirty-tab-sessions')
+    } catch {
+      // recovery probe failure must never break the tab query (compatibility-first).
+      dirty = false
+    }
+    const sessions = this.tabSessionStore.listSessions().filter(session =>
+      session.status === 'launching' || session.status === 'running')
+    return tabRecoverableResponseSchema.parse({ dirty, sessions })
+  }
+
+  // source: 0602/05-spec §5.5 — crash-recovery batch relaunch. Builds a 'pre-recovery' snapshot BEFORE
+  // relaunching (backup-restore.md: recovery 前建 pre-recovery 快照, so the session table + recoverable
+  // paths are captured before any restart side effects), then runs the SAME double-gated, reattach-first
+  // batch-relaunch path (live sessions are reattached, not duplicated). A missing checkpoint blocks the
+  // relaunch because recovery must not create external launch side effects without a restorable snapshot.
+  async recoverTabs(input: unknown) {
+    this.requireTabFlag()
+    const request = tabBatchRelaunchRequestSchema.parse(input)
+    try {
+      await this.recoveryStrategy.createCheckpoint('pre-recovery')
+    } catch (error) {
+      throw Object.assign(
+        new Error('E_PRE_RECOVERY_CHECKPOINT_FAILED: tab recovery was not started'),
+        {
+          code: 'E_PRE_RECOVERY_CHECKPOINT_FAILED',
+          cause: error instanceof Error ? error : undefined
+        }
+      )
+    }
+    return this.batchRelaunchTabs(request)
+  }
+
+  // Resolve a profile launch plan for a tab that carries profileId. Returns null when the profile was
+  // deleted -> TabBatchExecutor falls back to a bare launch (§7 degradation, never crashes).
+  private resolveTabProfilePlan(tab: { profileId?: string; cwd: string }, l1Unlocked: boolean, confirmedBy: string) {
+    if (!tab.profileId) return null
+    const profile = this.profileService.get(tab.profileId)
+    if (!profile) return null
+    try {
+      return this.profileService.buildLaunchPlan({
+        profile,
+        chosenWorkdir: tab.cwd,
+        l1State: { unlocked: l1Unlocked },
+        confirmedBy,
+        terminalKind: undefined
+      })
+    } catch {
+      // profile invalid (e.g. fixed workdir missing) -> bare launch fallback.
+      return null
+    }
+  }
+
+  /**
+   * Identity-only bridge into AITaskTracker's live reconciliation. Saved rows never create a live AI
+   * session on their own; the tracker applies these hints only after it has real process evidence.
+   * No environment values, provider credentials, command output, or terminal content cross this seam.
+   */
+  getAISessionInventoryHints(): AISessionInventoryHint[] {
+    const hints: AISessionInventoryHint[] = []
+    const processRows = this.currentIdentityProcessRows()
+    const processByPid = new Map(processRows.map(processInfo => [processInfo.pid, processInfo]))
+    const childrenByParent = new Map<number, typeof processRows>()
+    for (const processInfo of processRows) {
+      const children = childrenByParent.get(processInfo.ppid) ?? []
+      children.push(processInfo)
+      childrenByParent.set(processInfo.ppid, children)
+    }
+    for (const session of this.managedTerminalService.list().sessions) {
+      if (
+        session.status !== 'running'
+        || !session.toolType
+        || !Number.isFinite(session.processStartedAt)
+        || (session.processStartedAt as number) <= 0
+      ) continue
+      const directRoot = processByPid.get(session.pid)
+      const directChildren = directRoot ? [] : (childrenByParent.get(session.pid) ?? [])
+      if (!directRoot && directChildren.length !== 1) continue
+      const processEvidence = directRoot ?? directChildren[0]
+      if (!processEvidence) continue
+      if (directRoot) {
+        if (processEvidence.startTime !== session.processStartedAt) continue
+      } else if (
+        processEvidence.startTime < (session.processStartedAt as number)
+        || processEvidence.startTime - (session.processStartedAt as number) > MANAGED_TERMINAL_START_TIME_TOLERANCE_MS
+      ) continue
+      hints.push({
+        source: 'managed-terminal',
+        toolType: session.toolType,
+        managedSessionId: session.id,
+        pid: session.pid,
+        terminalPid: directRoot ? undefined : processEvidence.pid,
+        processStartedAt: processEvidence.startTime,
+        workingDir: session.cwd,
+        stableKey: session.stableKey ?? undefined,
+        tabId: session.tabId ?? undefined,
+        profileId: session.profileId ?? undefined,
+        codexSessionId: session.toolType === 'codex'
+          ? this.managedTerminalService.getSourceSessionId(session.id) ?? undefined
+          : undefined,
+        label: session.title
+      })
+    }
+    for (const session of this.tabSessionStore.listSessions()) {
+      hints.push({
+        source: 'tab',
+        toolType: session.toolType,
+        workingDir: session.cwd,
+        stableKey: session.stableKey,
+        tabId: session.id,
+        profileId: session.profileId,
+        label: session.label
+      })
+    }
+    for (const profile of this.profileStore.listProfiles()) {
+      if (!profile.id || !profile.targetCli || profile.workdirPolicy !== 'fixed' || !profile.fixedWorkdir) continue
+      hints.push({
+        source: 'profile',
+        toolType: profile.targetCli,
+        workingDir: profile.fixedWorkdir,
+        profileId: profile.id,
+        label: profile.name
+      })
+    }
+    for (const record of this.listAliveTerminalLaunchRecords()) {
+      hints.push({
+        source: 'launch-record',
+        toolType: record.toolType,
+        pid: record.pid,
+        terminalPid: record.terminalPid ?? undefined,
+        processStartedAt: record.processStartedAt,
+        workingDir: record.cwd,
+        stableKey: record.stableKey,
+        tabId: record.tabId,
+        profileId: record.profileId,
+        codexSessionId: record.codexSessionId,
+        label: record.alias
+      })
+    }
+    return hints
+  }
+
+  private currentIdentityProcessRows(): Array<{ pid: number; ppid: number; startTime: number }> {
+    const cachedIdentityInventory = this.runtime?.processScanner?.getCachedInventorySnapshot?.()
+    return (cachedIdentityInventory ?? [])
+      .map(processInfo => ({
+        pid: Number(processInfo.pid),
+        ppid: Number(processInfo.ppid),
+        startTime: Number(processInfo.startTime)
+      }))
+      .filter(processInfo =>
+        Number.isSafeInteger(processInfo.pid)
+        && processInfo.pid > 0
+        && Number.isFinite(processInfo.startTime)
+        && processInfo.startTime > 0)
+  }
+
+  // source: 0602/05-spec §5.7 — list currently-running AI instances keyed by stableKey for reattach.
+  // stableKey = hash(toolType + cwd + commandHash), NOT pid. The active task carries pid + toolType but
+  // NOT cwd; cwd is resolved from the matching AIAliasManager alias (matchCriteria.workingDir, same source
+  // capture uses). A live instance is matched to a saved session by toolType + NORMALIZED cwd, and the
+  // session's OWN stored stableKey is returned VERBATIM — recomputing from a different command convention
+  // (the old bug) made the recomputed key never equal the persisted one, so reattach never fired and
+  // double-clicks spawned duplicate terminals. Returning the stored key keeps reattach idempotent.
+  private listRunningTabInstances(): RunningInstanceMatch[] {
+    const sessions = this.tabSessionStore.listSessions()
+    if (sessions.length === 0) return []
+    const aliases = this.runtime?.aiTaskTracker?.getAliasManager?.()?.getAll?.() ?? []
+    const normalizeCwd = (cwd: string): string => (cwd ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    const matches: RunningInstanceMatch[] = []
+    for (const managed of this.managedTerminalService.list().sessions) {
+      if (managed.status !== 'running' || !managed.stableKey) continue
+      matches.push({
+        stableKey: managed.stableKey,
+        pid: managed.pid,
+        managedSessionId: managed.id,
+        tabId: managed.tabId ?? undefined,
+        profileId: managed.profileId ?? undefined
+      })
+    }
+    for (const task of this.runtime?.aiTaskTracker?.getAllTasks?.() ?? []) {
+      // resolve this live instance's cwd from its alias (pid match first, then toolType), the same source
+      // TabsView capture uses (AIAliasManager.ts:118-129); no cwd on the task itself.
+      const alias = aliases.find(item => item.matchCriteria.pid === task.pid)
+        ?? aliases.find(item => item.matchCriteria.toolType === task.toolType)
+      const liveCwd = alias?.matchCriteria.workingDir
+      // match a saved session by toolType + normalized cwd; reuse ITS stored stableKey verbatim. If more
+      // than one saved session fits the same live alias, the hint is ambiguous (for example same cwd/command
+      // but different profile env) and must not be used to reattach the wrong profile-backed tab.
+      const candidates = sessions.filter(session =>
+        session.toolType === task.toolType
+        && typeof liveCwd === 'string'
+        && normalizeCwd(session.cwd) === normalizeCwd(liveCwd))
+      if (candidates.length !== 1) continue
+      const candidate = candidates[0]
+      if (!candidate) continue
+      matches.push({ stableKey: candidate.stableKey, pid: task.pid, tabId: candidate.id, profileId: candidate.profileId })
+    }
+    const sessionStableKeys = new Set(sessions.map(session => session.stableKey))
+    for (const record of this.listAliveTerminalLaunchRecords()) {
+      if (!record.stableKey || !sessionStableKeys.has(record.stableKey)) continue
+      if (matches.some(match => this.isSameRunningTabMatch(match, record))) continue
+      matches.push({ stableKey: record.stableKey, pid: record.pid, tabId: record.tabId, profileId: record.profileId })
+    }
+    return matches
+  }
+
+  private isSameRunningTabMatch(match: RunningInstanceMatch, record: TerminalLaunchRuntimeRecord): boolean {
+    if (match.tabId && record.tabId) return match.tabId === record.tabId
+    return match.stableKey === record.stableKey && match.profileId === record.profileId
+  }
+
+  private recordTerminalLaunchResult(input: RecordTerminalLaunchResultInput): void {
+    const attachablePid = input.result.ok ? input.result.pid : undefined
+    if (!this.isPositivePid(attachablePid)) return
+
+    const now = Date.now()
+    this.pruneTerminalLaunchRecords(now)
+    const key = this.launchRecordKey(input)
+    const existing = this.terminalLaunchRecords.get(key)
+    this.terminalLaunchRecords.set(key, {
+      id: existing?.id ?? key,
+      source: input.source,
+      alias: this.terminalLaunchRecordAlias(input),
+      pid: attachablePid,
+      terminalPid: this.isPositivePid(input.result.terminalPid) ? input.result.terminalPid : null,
+      toolType: input.spec.toolType,
+      tool: this.injectToolFromAiTool(input.spec.toolType),
+      cwd: input.spec.cwd,
+      stableKey: input.stableKey,
+      profileId: input.spec.audit.profileId,
+      profileConfigDir: input.source === 'profile'
+        ? input.spec.env.CODEX_HOME
+        : undefined,
+      tabId: input.spec.audit.tabId,
+      codexSessionId: input.source === 'profile'
+        ? explicitCodexSessionIdFromLaunchSpec(input.spec)
+        : undefined,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    })
+    this.pruneTerminalLaunchRecords(now)
+  }
+
+  private terminalLaunchRecordAlias(input: RecordTerminalLaunchResultInput): string {
+    const explicit = input.alias?.trim()
+    if (explicit) return explicit
+    const title = input.spec.title?.trim()
+    if (title) return title
+    if (input.spec.audit.tabId) return `${input.spec.toolType}-tab-${input.spec.audit.tabId}`
+    if (input.spec.audit.profileId) return `${input.spec.toolType}-profile-${input.spec.audit.profileId}`
+    return `${input.spec.toolType}-${basename(input.spec.cwd)}`
+  }
+
+  private launchRecordKey(input: RecordTerminalLaunchResultInput): string {
+    if (input.stableKey) {
+      const discriminator = input.spec.audit.tabId ?? input.spec.audit.profileId ?? input.spec.id
+      return `tab:${input.stableKey}:${discriminator}`
+    }
+    if (input.spec.audit.tabId) return `tab-id:${input.spec.audit.tabId}`
+    if (input.spec.audit.profileId) return `profile:${input.spec.audit.profileId}:${this.normalizeTerminalLaunchCwd(input.spec.cwd)}`
+    return `${input.source}:${input.spec.id}`
+  }
+
+  private normalizeTerminalLaunchCwd(cwd: string): string {
+    return cwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  }
+
+  private isTerminalLaunchRecordBoundToTask(
+    record: TerminalLaunchRuntimeRecord,
+    task: AITask
+  ): boolean {
+    if (!Number.isFinite(record.processStartedAt) || (record.processStartedAt as number) <= 0) return false
+    if (record.pid === task.pid) return record.processStartedAt === task.startTime
+
+    const processRows = this.currentIdentityProcessRows()
+    const processByPid = new Map(processRows.map(processInfo => [processInfo.pid, processInfo]))
+    const recordProcess = processByPid.get(record.pid)
+    const taskProcess = processByPid.get(task.pid)
+    if (
+      !recordProcess
+      || !taskProcess
+      || Number(recordProcess.startTime) !== record.processStartedAt
+      || Number(taskProcess.startTime) !== task.startTime
+    ) return false
+
+    const matchingTasks = this.runtime?.aiTaskTracker?.getAllTasks?.().filter(candidate => (
+      candidate.identitySource === 'launch-record'
+      && candidate.toolType === record.toolType
+      && candidate.profileId === record.profileId
+      && candidate.codexSessionId === record.codexSessionId
+      && this.normalizeTerminalLaunchCwd(candidate.workingDir ?? '') === this.normalizeTerminalLaunchCwd(record.cwd)
+    )) ?? []
+    if (matchingTasks.length !== 1 || matchingTasks[0]?.id !== task.id) return false
+
+    const visited = new Set<number>()
+    let cursor = taskProcess
+    let childStartedAt = Number(taskProcess.startTime)
+    for (let depth = 0; depth < 64; depth++) {
+      const parentPid = Number(cursor.ppid)
+      if (!Number.isSafeInteger(parentPid) || parentPid <= 0 || visited.has(parentPid)) return false
+      visited.add(parentPid)
+      const parent = processByPid.get(parentPid)
+      if (!parent) return false
+      const parentStartedAt = Number(parent.startTime)
+      if (
+        !Number.isFinite(parentStartedAt)
+        || parentStartedAt <= 0
+        || parentStartedAt > childStartedAt
+      ) return false
+      if (parentPid === record.pid) return true
+      childStartedAt = parentStartedAt
+      cursor = parent
+    }
+    return false
+  }
+
+  private listAliveTerminalLaunchRecords(now = Date.now()): TerminalLaunchRuntimeRecord[] {
+    this.pruneTerminalLaunchRecords(now)
+    const liveProcesses = new Map(this.currentIdentityProcessRows()
+      .map(processInfo => [processInfo.pid, processInfo.startTime]))
+    const records: TerminalLaunchRuntimeRecord[] = []
+    for (const [key, record] of this.terminalLaunchRecords) {
+      const liveStartedAt = liveProcesses.get(record.pid)
+      if (
+        !Number.isFinite(liveStartedAt)
+        || (liveStartedAt as number) <= 0
+        || (liveStartedAt as number) > record.updatedAt
+        || record.updatedAt - (liveStartedAt as number) > TERMINAL_LAUNCH_PROCESS_BIND_WINDOW_MS
+      ) continue
+      if (record.processStartedAt !== undefined && record.processStartedAt !== liveStartedAt) {
+        this.terminalLaunchRecords.delete(key)
+        continue
+      }
+      record.processStartedAt = liveStartedAt
+      records.push(record)
+    }
+    return records
+  }
+
+  private pruneTerminalLaunchRecords(now = Date.now()): void {
+    for (const [key, record] of this.terminalLaunchRecords.entries()) {
+      if (now - record.updatedAt > TERMINAL_LAUNCH_RECORD_TTL_MS || !this.isPidAlive(record.pid)) {
+        this.terminalLaunchRecords.delete(key)
+      }
+    }
+    if (this.terminalLaunchRecords.size <= TERMINAL_LAUNCH_RECORD_LIMIT) return
+    const keep = new Set([...this.terminalLaunchRecords.entries()]
+      .sort((left, right) => right[1].updatedAt - left[1].updatedAt)
+      .slice(0, TERMINAL_LAUNCH_RECORD_LIMIT)
+      .map(([key]) => key))
+    for (const key of this.terminalLaunchRecords.keys()) {
+      if (!keep.has(key)) this.terminalLaunchRecords.delete(key)
+    }
+  }
+
+  private isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private isPositivePid(value: unknown): value is number {
+    return typeof value === 'number' && Number.isInteger(value) && value > 0
+  }
+
+  private terminalLaunchRecordToInjectRecord(record: TerminalLaunchRuntimeRecord): InjectTargetRecord {
+    return {
+      alias: record.alias,
+      pid: record.pid,
+      tool: record.tool,
+      cwd: record.cwd,
+      taskId: record.tabId ?? record.profileId ?? record.id,
+      ready: false,
+      state: 'launching',
+      lastReadyAt: null
+    }
+  }
+
   debugCliTitleSample(input: { title: string; tool?: string; instanceId?: string }) {
     return this.parseCliChunk({ tool: input.tool ?? 'cursor', stream: 'title', chunk: input.title, instanceId: input.instanceId, strategy: 'line' })
   }
 
+  private requireCliDetectionEnabled(): void {
+    if (!this.isFeatureEnabled('R8.C.cli.detect')) throw new Error(CLI_DETECTION_DISABLED_ERROR)
+  }
+
+  private isCliDetectionDisabledError(error: unknown): error is Error {
+    return error instanceof Error && error.message === CLI_DETECTION_DISABLED_ERROR
+  }
+
   async detectTools(input: { force?: boolean } = {}): Promise<ToolDetectionState> {
+    this.requireCliDetectionEnabled()
     const startedAt = performance.now()
     const tools = Object.keys(TOOL_DETECT_COMMANDS) as R8ToolName[]
     const settled = await Promise.allSettled(tools.map(tool => this.detectTool({ tool, force: input.force })))
+    for (const result of settled) {
+      if (result.status === 'rejected' && this.isCliDetectionDisabledError(result.reason)) throw result.reason
+    }
+    this.requireCliDetectionEnabled()
     const checkedAt = Date.now()
     const results = settled.map((result, index) => result.status === 'fulfilled'
       ? result.value
@@ -5353,6 +8077,7 @@ export class R8RuntimeService {
   }
 
   async detectTool(input: { tool: string; force?: boolean }): Promise<ToolDetectResult> {
+    this.requireCliDetectionEnabled()
     const tool = this.parseToolName(input.tool)
     const spec = TOOL_DETECT_COMMANDS[tool]
     const override = this.getToolOverrides()[tool]
@@ -5367,32 +8092,39 @@ export class R8RuntimeService {
       }
     }
 
-    if (override) {
-      const checkedAt = Date.now()
-      const result = await this.execVersionProbe(override, spec.args, checkedAt, tool, 'user-override')
+    if (!override) {
+      const moduleListResult = this.detectToolFromModuleList(tool)
+      if (moduleListResult) {
+        this.deleteToolDetectCache(tool)
+        return moduleListResult
+      }
+    }
+
+    const command = override ?? spec.command
+    const detectStrategy = override ? 'user-override' : 'path-env'
+    const probeKey = JSON.stringify([tool, command, spec.args, detectStrategy])
+    const pending = this.cliVersionProbeInFlight.get(probeKey)
+    if (pending) return pending
+
+    const probe = this.cliVersionProbeTail.then(async () => {
+      this.requireCliDetectionEnabled()
+      if (this.disposePromise) throw new Error('E_ABORTED:runtime disposed before CLI version probe')
+      const result = await this.execVersionProbe(command, spec.args, Date.now(), tool, detectStrategy)
+      this.requireCliDetectionEnabled()
       const normalized = toolDetectResultSchema.parse({
         ...result,
         recommendedParser: result.found ? spec.parser : null,
         capabilities: result.found ? spec.capabilities : []
       })
-      return this.writeToolDetectCache(tool, normalized)
-    }
-
-    const moduleListResult = this.detectToolFromModuleList(tool)
-    if (moduleListResult) {
-      this.deleteToolDetectCache(tool)
-      return moduleListResult
-    }
-
-    const command = override ?? spec.command
-    const checkedAt = Date.now()
-    const result = await this.execVersionProbe(command, spec.args, checkedAt, tool, override ? 'user-override' : 'path-env')
-    const normalized = toolDetectResultSchema.parse({
-      ...result,
-      recommendedParser: result.found ? spec.parser : null,
-      capabilities: result.found ? spec.capabilities : []
+      // An override edit owns the cache even while the previous command is still settling.
+      return this.getToolOverrides()[tool] === override
+        ? this.writeToolDetectCache(tool, normalized)
+        : normalized
     })
-    return this.writeToolDetectCache(tool, normalized)
+    this.cliVersionProbeInFlight.set(probeKey, probe)
+    const release = () => { this.cliVersionProbeInFlight.delete(probeKey) }
+    this.cliVersionProbeTail = probe.then(release, release)
+    return probe
   }
 
   setToolOverride(input: { tool: string; path: string; confirmedBy?: string }) {
@@ -5552,6 +8284,7 @@ export class R8RuntimeService {
   }
 
   startReadyTasks(input: { sessionId: string; concurrent?: number; parallelGroupOverrides?: Record<string, number> }) {
+    this.assertResidentWorkAvailable()
     const before = this.listTaskStateTransitions()
     const result = this.taskQueue.startReadyTasks(input)
     this.queueTaskStateTransitionsSince(before)
@@ -5560,6 +8293,7 @@ export class R8RuntimeService {
   }
 
   completeTaskRun(input: { runId: string; exitCode: number; errorCode?: string | null; errorMessage?: string | null }) {
+    this.assertResidentWorkAvailable()
     const before = this.listTaskStateTransitions()
     const task = this.taskQueue.completeTask(input)
     this.queueTaskStateTransitionsSince(before)
@@ -5572,7 +8306,7 @@ export class R8RuntimeService {
     if (task.row.on_fail !== 'execute-skill') return
     if (task.errorCode !== 'ON_FAIL_EXECUTE_SKILL_RUNNING') return
     if (!task.row.execute_skill) return
-    void this.executeOnFailSkill(task, failure)
+    void this.holdResidentOperation(() => this.executeOnFailSkill(task, failure))
       .catch(error => {
         auditLogger.log('task:on-fail-skill', {
           runId: task.runId,
@@ -5701,10 +8435,35 @@ export class R8RuntimeService {
     const name = String(input.name ?? '').trim()
     const result = await this.listSkills()
     const skill = result.skills.find(item => item.name === name)
-    if (!skill) return { success: false, error: 'E_SKILL_NOT_FOUND', skill: null, text: null }
+    if (!skill) return skillGetResultSchema.parse({ success: false, error: 'E_SKILL_NOT_FOUND', skill: null, text: null, script: null, scriptError: null })
     const builtin = BUILTIN_SKILLS.find(item => item.name === skill.name)
     const text = skill.source === 'builtin' ? builtin?.markdown ?? null : await readFile(skill.filePath, 'utf8')
-    return { success: true, error: null, skill, text }
+    let script: string | null = null
+    let scriptError: string | null = null
+    try {
+      if (skill.runtime === 'exe') throw new Error('E_VALIDATION:binary scripts are read-only')
+      if (skill.source === 'builtin') {
+        if (!builtin) throw new Error('E_NOT_FOUND:builtin script is unavailable')
+        script = builtin.scriptContent
+      } else {
+        const directory = dirname(skill.filePath)
+        const scriptPath = this.assertSkillScriptPath(directory, skill.scriptPath)
+        const [realDirectory, realScript] = await Promise.all([realpath(directory), realpath(scriptPath)])
+        const local = relative(realDirectory, realScript)
+        if (local.startsWith('..') || isAbsolute(local) || !(await stat(realScript)).isFile()) {
+          throw new Error('E_PERMISSION:scriptPath must resolve to a regular file inside the skill directory')
+        }
+        const bytes = await readFile(realScript)
+        const content = bytes.toString('utf8')
+        if (bytes.includes(0) || !Buffer.from(content, 'utf8').equals(bytes)) {
+          throw new Error('E_VALIDATION:script must be lossless UTF-8 text')
+        }
+        script = content
+      }
+    } catch (error) {
+      scriptError = this.toSkillLoadError(skill.filePath, error).message
+    }
+    return skillGetResultSchema.parse({ success: true, error: null, skill, text, script, scriptError })
   }
 
   async writeSkill(input: { name?: string; text?: string; yaml?: string; body?: string; script?: string; scriptLanguage?: string; filePath?: string; confirmedBy?: string }) {
@@ -5956,6 +8715,10 @@ export class R8RuntimeService {
     if (!this.isFeatureEnabled('R8.C.csv.launch')) throw new Error('E_FEATURE_DISABLED:R8.C.csv.launch')
     const options = csvLaunchOptionsSchema.parse(input)
     if (!options.confirmedBy || options.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
+    return this.holdResidentOperation(() => this.launchConfirmedCsv(options))
+  }
+
+  private async launchConfirmedCsv(options: ReturnType<typeof csvLaunchOptionsSchema.parse>) {
     const group = await this.csvTaskDriver.loadGroup(options.csvPath, await this.skillNameSet())
     const runner = options.runner ?? group.metadata.runner
     if (group.validRowCount === 0) throw new Error('E_CSV_INVALID:no valid CSV rows to launch')
@@ -6040,6 +8803,31 @@ export class R8RuntimeService {
     })
   }
 
+  private assertCsvSessionSender(senderId: number): void {
+    if (this.isMainRendererSender(senderId) || this.isCanonicalR8OpsSender(senderId)) return
+    throw new Error('E_FORBIDDEN:CSV session sender')
+  }
+
+  listCsvSessionsForSender(senderId: number) {
+    this.assertCsvSessionSender(senderId)
+    return this.listCsvSessions()
+  }
+
+  pauseCsvSessionForSender(senderId: number, input: { sessionId: string; confirmedBy?: string }) {
+    this.assertCsvSessionSender(senderId)
+    return this.pauseCsvSession(input)
+  }
+
+  resumeCsvSessionForSender(senderId: number, input: { sessionId: string; confirmedBy?: string }) {
+    this.assertCsvSessionSender(senderId)
+    return this.resumeCsvSession(input)
+  }
+
+  abortCsvSessionForSender(senderId: number, input: { sessionId: string; confirmedBy?: string }) {
+    this.assertCsvSessionSender(senderId)
+    return this.abortCsvSession(input)
+  }
+
   async getCsvRunnerInfo(input: { kind: 'devhub' | 'python' | 'cli' }) {
     const appVersion = typeof app.getVersion === 'function' ? app.getVersion() : '0.0.0-test'
     if (input.kind === 'devhub') return { available: true, version: appVersion, details: { inProcess: true, featureEnabled: this.isFeatureEnabled('R8.C.csv.launch') } }
@@ -6056,11 +8844,19 @@ export class R8RuntimeService {
     }
   }
 
-  pauseCsvSession(input: { sessionId: string; confirmedBy?: string }) {
+  async pauseCsvSession(input: { sessionId: string; confirmedBy?: string }) {
     if (!input.confirmedBy || input.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
     const session = this.requireCsvSession(input.sessionId)
-    if (session.runner === 'python' && this.csvPythonChildren.has(session.sessionId)) {
-      this.sendPythonCsvControl(session.sessionId, 'pause')
+    const child = this.csvPythonChildren.get(session.sessionId)
+    if (session.runner === 'python') {
+      if (!child) throw new Error('E_STALE:python CSV child is not active')
+      if (session.status === 'paused') return { success: true, session }
+      if (session.status !== 'running') throw new Error('E_CONFLICT:python CSV session is not running')
+      await this.sendPythonCsvControl(session.sessionId, 'pause')
+      const current = this.requireCsvSession(input.sessionId)
+      if (this.csvPythonChildren.get(session.sessionId) !== child || current.status !== 'running') {
+        throw new Error('E_STALE:python CSV session changed during pause')
+      }
       const next = this.updateCsvSession(input.sessionId, { status: 'paused' })
       this.emitCsvSessionEvent(input.sessionId, 'session-end', { status: 'paused', transport: 'named-pipe' })
       return { success: true, session: next }
@@ -6071,11 +8867,19 @@ export class R8RuntimeService {
     return { success: true, session: next }
   }
 
-  resumeCsvSession(input: { sessionId: string; confirmedBy?: string }) {
+  async resumeCsvSession(input: { sessionId: string; confirmedBy?: string }) {
     if (!input.confirmedBy || input.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
     const session = this.requireCsvSession(input.sessionId)
-    if (session.runner === 'python' && this.csvPythonChildren.has(session.sessionId)) {
-      this.sendPythonCsvControl(session.sessionId, 'resume')
+    const child = this.csvPythonChildren.get(session.sessionId)
+    if (session.runner === 'python') {
+      if (!child) throw new Error('E_STALE:python CSV child is not active')
+      if (session.status === 'running') return { success: true, session }
+      if (session.status !== 'paused') throw new Error('E_CONFLICT:python CSV session is not paused')
+      await this.sendPythonCsvControl(session.sessionId, 'resume')
+      const current = this.requireCsvSession(input.sessionId)
+      if (this.csvPythonChildren.get(session.sessionId) !== child || current.status !== 'paused') {
+        throw new Error('E_STALE:python CSV session changed during resume')
+      }
       const next = this.updateCsvSession(input.sessionId, { status: 'running' })
       this.emitCsvSessionEvent(input.sessionId, 'session-start', { status: 'running', transport: 'named-pipe' })
       return { success: true, session: next }
@@ -6086,17 +8890,63 @@ export class R8RuntimeService {
     return { success: true, session: next }
   }
 
-  private sendPythonCsvControl(sessionId: string, action: 'pause' | 'resume'): void {
+  private sendPythonCsvControl(sessionId: string, action: 'pause' | 'resume'): Promise<void> {
     const socket = this.csvPythonControlSockets.get(sessionId)
     if (!socket || socket.destroyed || !socket.writable) {
       throw new Error('E_DEPENDENCY_MISSING:python control pipe is not connected; abort is supported')
     }
-    socket.write(JSON.stringify({ type: 'control', action, sessionId, ts: Date.now() }) + '\n')
+    if (this.csvPythonPendingControls.has(sessionId)) {
+      throw new Error('E_CONFLICT:python CSV control is already pending')
+    }
+    const requestId = randomUUID()
+    return new Promise((resolveControl, rejectControl) => {
+      let timer: NodeJS.Timeout | null = null
+      const settle = (error?: Error) => {
+        const pending = this.csvPythonPendingControls.get(sessionId)
+        if (!pending || pending.requestId !== requestId) return
+        this.csvPythonPendingControls.delete(sessionId)
+        if (timer) clearTimeout(timer)
+        if (error) rejectControl(error)
+        else resolveControl()
+      }
+      this.csvPythonPendingControls.set(sessionId, {
+        requestId,
+        action,
+        resolve: () => settle(),
+        reject: error => settle(error)
+      })
+      timer = setTimeout(() => settle(new Error('E_TIMEOUT:python CSV control acknowledgement')), 5_000)
+      try {
+        socket.write(JSON.stringify({ type: 'control', action, requestId, sessionId, ts: Date.now() }) + '\n', error => {
+          if (error) settle(error)
+        })
+      } catch (error) {
+        settle(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+  }
+
+  private acknowledgePythonCsvControl(sessionId: string, payload: unknown): void {
+    if (!payload || typeof payload !== 'object') return
+    const record = payload as Record<string, unknown>
+    const pending = this.csvPythonPendingControls.get(sessionId)
+    if (
+      !pending
+      || record.requestId !== pending.requestId
+      || record.action !== pending.action
+      || record.sessionId !== sessionId
+    ) return
+    pending.resolve()
+  }
+
+  private cancelPythonCsvControl(sessionId: string, error: Error): void {
+    this.csvPythonPendingControls.get(sessionId)?.reject(error)
   }
 
   abortCsvSession(input: { sessionId: string; confirmedBy?: string }) {
     if (!input.confirmedBy || input.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
     this.requireCsvSession(input.sessionId)
+    this.cancelPythonCsvControl(input.sessionId, new Error('E_ABORTED:python CSV session aborted'))
     this.taskQueue.abortSession({ sessionId: input.sessionId, confirmedBy: input.confirmedBy })
     const child = this.csvPythonChildren.get(input.sessionId)
     if (child && !child.killed) child.kill()
@@ -6114,8 +8964,18 @@ export class R8RuntimeService {
     const sessionId = randomUUID()
     const concurrent = options.concurrent ?? group.metadata.concurrentMax
     const pipeName = process.platform === 'win32' ? `\\\\.\\pipe\\devhub-csv-${sessionId}` : join(tmpdir(), `devhub-csv-${sessionId}.sock`)
-    const pipeServer = await this.startPythonCsvPipeServer(sessionId, pipeName).catch(() => null)
-    if (pipeServer) this.csvPythonPipeServers.set(sessionId, pipeServer)
+    const controlPipeName = process.platform === 'win32' ? `${pipeName}-control` : join(tmpdir(), `devhub-csv-${sessionId}-control.sock`)
+    let eventPipeServer: Server | null = null
+    let pipeServers: Server[] | null = null
+    try {
+      eventPipeServer = await this.startPythonCsvEventPipeServer(sessionId, pipeName)
+      const controlPipeServer = await this.startPythonCsvControlPipeServer(sessionId, controlPipeName)
+      pipeServers = [eventPipeServer, controlPipeServer]
+      this.csvPythonPipeServers.set(sessionId, pipeServers)
+    } catch {
+      eventPipeServer?.close()
+    }
+    const pipeArgs = pipeServers ? ['--pipe', pipeName, '--control-pipe', controlPipeName] : []
     const child = spawn(python.command, [
       ...python.prefixArgs,
       script.scriptPath,
@@ -6123,12 +8983,12 @@ export class R8RuntimeService {
       group.filePath,
       '--session-id',
       sessionId,
-      '--pipe',
-      pipeName,
+      ...pipeArgs,
       '--concurrent',
       String(concurrent),
       ...(options.dryRun ? ['--dry-run'] : [])
     ], { windowsHide: true, timeout: Math.max(group.metadata.totalTimeoutMs ?? 30_000, 15_000), killSignal: 'SIGTERM' })
+    this.holdResidentResourceUntilClose(child)
     const session = csvLaunchSessionSchema.parse({
       sessionId,
       csvPath: group.filePath,
@@ -6145,35 +9005,71 @@ export class R8RuntimeService {
     })
     this.csvPythonChildren.set(sessionId, child)
     this.persistCsvSession(session)
-    this.auditCsvLaunch(session, group, concurrent, { pythonVersion: python.version, scriptSha256: script.actualSha256, pipeName, pipeServer: Boolean(pipeServer) })
+    this.auditCsvLaunch(session, group, concurrent, {
+      pythonVersion: python.version,
+      scriptSha256: script.actualSha256,
+      pipeName: pipeServers ? pipeName : null,
+      controlPipeName: pipeServers ? controlPipeName : null,
+      pipeServer: Boolean(pipeServers)
+    })
     this.attachPythonCsvBridge(session, child)
-    this.emitCsvSessionEvent(sessionId, 'session-start', { runner: 'python', pid: child.pid ?? null, pipeName, transport: pipeServer ? 'named-pipe' : 'stdout-jsonl' })
+    this.emitCsvSessionEvent(sessionId, 'session-start', {
+      runner: 'python',
+      pid: child.pid ?? null,
+      pipeName: pipeServers ? pipeName : null,
+      controlPipeName: pipeServers ? controlPipeName : null,
+      transport: pipeServers ? 'named-pipe' : 'stdout-jsonl'
+    })
     return { success: true, session, group, tasks: [], dryRun: options.dryRun }
   }
 
-  private startPythonCsvPipeServer(sessionId: string, pipeName: string): Promise<Server> {
-    return new Promise((resolveServer, reject) => {
-      const server = createServer(socket => {
-        socket.setEncoding('utf8')
-        this.csvPythonControlSockets.set(sessionId, socket)
-        socket.on('close', () => {
-          if (this.csvPythonControlSockets.get(sessionId) === socket) this.csvPythonControlSockets.delete(sessionId)
-        })
-        socket.on('error', () => {
-          if (this.csvPythonControlSockets.get(sessionId) === socket) this.csvPythonControlSockets.delete(sessionId)
-        })
-        socket.write(JSON.stringify({ type: 'control', action: 'resume', sessionId, ts: Date.now() }) + '\n')
-        let buffer = ''
-        socket.on('data', chunk => {
-          buffer += chunk
-          const lines = buffer.split(/\r?\n/)
-          buffer = lines.pop() ?? ''
-          for (const line of lines) this.handlePythonCsvLine(sessionId, line)
-        })
-        socket.on('end', () => {
-          if (buffer.trim()) this.handlePythonCsvLine(sessionId, buffer.trim())
-        })
+  private startPythonCsvEventPipeServer(sessionId: string, pipeName: string): Promise<Server> {
+    return this.startPythonCsvPipeServer(pipeName, socket => {
+      socket.setEncoding('utf8')
+      socket.on('error', () => undefined)
+      let buffer = ''
+      socket.on('data', chunk => {
+        buffer += chunk
+        const lines = buffer.split(/\r?\n/)
+        buffer = lines.pop() ?? ''
+        for (const line of lines) this.handlePythonCsvLine(sessionId, line)
       })
+      socket.on('end', () => {
+        if (buffer.trim()) this.handlePythonCsvLine(sessionId, buffer.trim())
+      })
+    })
+  }
+
+  private startPythonCsvControlPipeServer(sessionId: string, pipeName: string): Promise<Server> {
+    return this.startPythonCsvPipeServer(pipeName, socket => {
+      socket.setEncoding('utf8')
+      const previousSocket = this.csvPythonControlSockets.get(sessionId)
+      if (previousSocket && previousSocket !== socket) previousSocket.destroy()
+      this.csvPythonControlSockets.set(sessionId, socket)
+      const clearSocket = (error: Error) => {
+        if (this.csvPythonControlSockets.get(sessionId) !== socket) return
+        this.csvPythonControlSockets.delete(sessionId)
+        this.cancelPythonCsvControl(sessionId, error)
+      }
+      socket.on('close', () => clearSocket(new Error('E_DEPENDENCY_MISSING:python control pipe closed')))
+      socket.on('error', error => clearSocket(error))
+      let buffer = ''
+      socket.on('data', chunk => {
+        buffer += chunk
+        const lines = buffer.split(/\r?\n/)
+        buffer = lines.pop() ?? ''
+        for (const line of lines) this.handlePythonCsvLine(sessionId, line)
+      })
+      socket.on('end', () => {
+        if (buffer.trim()) this.handlePythonCsvLine(sessionId, buffer.trim())
+      })
+      socket.write(JSON.stringify({ type: 'control', action: 'resume', sessionId, ts: Date.now() }) + '\n')
+    })
+  }
+
+  private startPythonCsvPipeServer(pipeName: string, onConnection: (socket: Socket) => void): Promise<Server> {
+    return new Promise((resolveServer, reject) => {
+      const server = createServer(onConnection)
       const timer = setTimeout(() => {
         server.close()
         reject(new Error('E_NOT_FOUND:named pipe listen timeout'))
@@ -6184,6 +9080,7 @@ export class R8RuntimeService {
       })
       server.listen(pipeName, () => {
         clearTimeout(timer)
+        this.holdResidentResourceUntilClose(server)
         resolveServer(server)
       })
     })
@@ -6207,12 +9104,14 @@ export class R8RuntimeService {
       for (const line of lines.filter(Boolean)) this.emitCsvSessionEvent(session.sessionId, 'session-error', { stderr: line })
     })
     child.once('error', error => {
+      this.cancelPythonCsvControl(session.sessionId, error)
       this.csvPythonChildren.delete(session.sessionId)
       this.closePythonPipeServer(session.sessionId)
       this.updateCsvSession(session.sessionId, { status: 'failed', error: error.message })
       this.emitCsvSessionEvent(session.sessionId, 'session-error', { error: error.message })
     })
     child.once('close', code => {
+      this.cancelPythonCsvControl(session.sessionId, new Error('E_STALE:python CSV child closed'))
       this.csvPythonChildren.delete(session.sessionId)
       this.closePythonPipeServer(session.sessionId)
       if (stdout.trim()) this.handlePythonCsvLine(session.sessionId, stdout.trim())
@@ -6237,6 +9136,7 @@ export class R8RuntimeService {
     const type = parsed.type === 'task-start' || parsed.type === 'task-progress' || parsed.type === 'task-end' || parsed.type === 'session-end' || parsed.type === 'session-error' || parsed.type === 'session-start' || parsed.type === 'control-ack'
       ? parsed.type
       : 'session-error'
+    if (type === 'control-ack') this.acknowledgePythonCsvControl(sessionId, parsed.payload)
     this.emitCsvSessionEvent(sessionId, type, parsed.payload ?? { line })
   }
 
@@ -6244,9 +9144,9 @@ export class R8RuntimeService {
     const socket = this.csvPythonControlSockets.get(sessionId)
     if (socket) socket.destroy()
     this.csvPythonControlSockets.delete(sessionId)
-    const server = this.csvPythonPipeServers.get(sessionId)
-    if (!server) return
-    server.close()
+    const servers = this.csvPythonPipeServers.get(sessionId)
+    if (!servers) return
+    for (const server of servers) server.close()
     this.csvPythonPipeServers.delete(sessionId)
   }
 
@@ -6265,7 +9165,7 @@ export class R8RuntimeService {
 
   private execPythonVersion(command: string, args: string[]): Promise<string | null> {
     return new Promise(resolveProbe => {
-      execFile(command, args, { timeout: 3_000, windowsHide: true, shell: process.platform === 'win32' && !existsSync(command) }, (error, stdout, stderr) => {
+      execFile(command, args, { timeout: 3_000, windowsHide: true }, (error, stdout, stderr) => {
         if (error) {
           resolveProbe(null)
           return
@@ -6349,9 +9249,8 @@ export class R8RuntimeService {
       sessionId: event.sessionId,
       payload: { source: 'csv-launch', kind: event.type, taskId: typeof data.taskId === 'string' ? data.taskId : undefined }
     })
-    const history = [...this.listCliEvents(), cliEvent].slice(-500)
-    this.store.set('cliEvents', history)
-    this.getMainWindow()?.webContents.send('cli:event-stream', cliEvent)
+    this.queueCsvCliEventPersistence(cliEvent)
+    this.broadcastCliEvent(cliEvent)
     this.queueMonitorSnapshotStream()
   }
 
@@ -6694,10 +9593,18 @@ export class R8RuntimeService {
   async executeInject(input: unknown): Promise<InjectResult> {
     const parsed = injectActionSchema.parse(input)
     if (parsed.dryRun) return this.dryRunInject(parsed)
+    return this.holdResidentOperation(() => this.executeConfirmedInject(parsed))
+  }
+
+  private async executeConfirmedInject(parsed: InjectAction): Promise<InjectResult> {
     const actionId = parsed.id ?? randomUUID()
     const action = injectActionSchema.parse({ ...parsed, id: actionId })
     const confirmedBy = typeof action.confirmedBy === 'string' ? action.confirmedBy : undefined
     const targetAlias = this.injectActionTargetAlias(action)
+    const isInteractiveConsoleWrite = action.mode === 'console-input'
+      && action.scenario === 'manual-template'
+      && action.countdownMs === 0
+      && confirmedBy === 'ai-workspace-terminal'
 
     if (confirmedBy && confirmedBy.length >= 3) {
       const target = this.resolveInjectTarget({
@@ -6706,7 +9613,7 @@ export class R8RuntimeService {
         taskId: action.taskId ?? undefined,
         confirmedBy
       })
-      if (target.ok && target.countdownMs > 0) {
+      if (target.ok && target.countdownMs > 0 && !isInteractiveConsoleWrite) {
         const countdown = await this.runInjectCountdown({
           actionId,
           scenario: action.scenario,
@@ -6758,13 +9665,70 @@ export class R8RuntimeService {
     }
     const record = target as Record<string, unknown>
     const hwnd = Number(record.resolvedHwnd ?? record.hwnd)
+    const ownerPid = Number(record.resolvedPid ?? record.pid)
     if (!Number.isInteger(hwnd) || hwnd <= 0) {
       return { success: false, error: `E_SCREENSHOT_${phase.toUpperCase()}_FAILED:resolved inject target HWND is unavailable` }
     }
-    const result = await windowManager.screenshotWindow(hwnd)
-    return result.success && result.data?.path
-      ? { success: true, path: result.data.path }
-      : { success: false, error: result.error ?? `E_SCREENSHOT_${phase.toUpperCase()}_FAILED:window screenshot capture failed` }
+    if (!Number.isInteger(ownerPid) || ownerPid <= 0) {
+      return { success: false, error: `E_SCREENSHOT_${phase.toUpperCase()}_FAILED:resolved inject target owner PID is unavailable` }
+    }
+
+    const exactObject = target as object
+    const expectedTarget = phase === 'after' ? this.injectScreenshotExactTargets.get(exactObject) : undefined
+    if (phase === 'after' && !expectedTarget) {
+      return { success: false, error: 'E_SCREENSHOT_AFTER_FAILED:exact before-capture Window identity is unavailable' }
+    }
+    const candidates = windowManager.getCachedWindows()
+      .filter(windowInfo => windowInfo.hwnd === hwnd && windowInfo.pid === ownerPid)
+    if (candidates.length !== 1) {
+      if (phase === 'after') this.injectScreenshotExactTargets.delete(exactObject)
+      return {
+        success: false,
+        error: `E_SCREENSHOT_${phase.toUpperCase()}_FAILED:${candidates.length === 0 ? 'owner-exited' : 'ambiguous'}`
+      }
+    }
+    const windowInfo = candidates[0]!
+    const requestId = randomUUID()
+    const resolution = await this.resolveWindowDetailTarget({
+      window: {
+        hwnd: windowInfo.hwnd,
+        title: windowInfo.title,
+        processName: windowInfo.processName,
+        pid: windowInfo.pid,
+        className: windowInfo.className,
+        rect: windowInfo.rect,
+        isVisible: windowInfo.isVisible,
+        isMinimized: windowInfo.isMinimized,
+        isSystemWindow: windowInfo.isSystemWindow
+      },
+      requestId,
+      ...(expectedTarget ? { expectedTarget } : {})
+    })
+    if (resolution.requestId !== requestId || resolution.status !== 'resolved') {
+      if (phase === 'after') this.injectScreenshotExactTargets.delete(exactObject)
+      return {
+        success: false,
+        error: `E_SCREENSHOT_${phase.toUpperCase()}_FAILED:${resolution.status}`
+      }
+    }
+    if (phase === 'before') this.injectScreenshotExactTargets.set(exactObject, resolution.target)
+
+    try {
+      const result = await windowManager.screenshotWindow(
+        hwnd,
+        resolution.target,
+        () => this.isWindowTargetGenerationCurrent({
+          window: windowInfo,
+          requestId: randomUUID(),
+          expectedTarget: resolution.target
+        })
+      )
+      if (result.success && result.data?.path) return { success: true, path: result.data.path }
+      if (phase === 'before') this.injectScreenshotExactTargets.delete(exactObject)
+      return { success: false, error: result.error ?? `E_SCREENSHOT_${phase.toUpperCase()}_FAILED:window screenshot capture failed` }
+    } finally {
+      if (phase === 'after') this.injectScreenshotExactTargets.delete(exactObject)
+    }
   }
 
   private async runInjectCountdown(input: {
@@ -7090,6 +10054,122 @@ export class R8RuntimeService {
     this.appendInjectHistory({ injectId: request.actionId, status: 'countdown-completed', event: 'countdown-complete', at: entry.completedAt, confirmedBy: request.confirmedBy })
     return { completed: true, ...entry }
   }
+
+  // source: 0602/01-spec §3.8 / §4 — request-continue config get/set (inject:requestContinue-config-*).
+  // User config remains default OFF; the channel is additionally overridable by the R9.F1.requestContinue flag.
+  getRequestContinueConfig(): RequestContinueConfig {
+    const parsed = requestContinueConfigSchema.safeParse(this.store.get('requestContinueConfig', {}))
+    const config = parsed.success ? parsed.data : requestContinueConfigSchema.parse({})
+    this.requestContinueScheduler.setConfig(config)
+    return config
+  }
+
+  setRequestContinueConfig(input: unknown) {
+    const request = requestContinueConfigSetRequestSchema.parse(input)
+    if (!request.confirmedBy || request.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
+    const { confirmedBy: _confirmedBy, ...patch } = request
+    const config = requestContinueConfigSchema.parse({ ...this.getRequestContinueConfig(), ...patch, updatedAt: Date.now() })
+    this.store.set('requestContinueConfig', config)
+    this.requestContinueScheduler.setConfig(config)
+    auditLogger.log('inject:requestContinue-config-set', { enabled: config.enabled, text: config.text, confirmedBy: request.confirmedBy }, 'success')
+    return { success: true, config }
+  }
+
+  // source: 0602/01-spec §3.8 / §4 / §5 — arm a task/tab for the conservative loop. Reuses the
+  // existing first-time consent surface (whitelist + InjectFirstTimeModal) via whitelistRequired; this
+  // only marks the candidate. Rejected when the flag is OFF or config disabled.
+  armRequestContinue(input: unknown, senderId?: number) {
+    const request = requestContinueArmRequestSchema.parse(input)
+    if (!request.confirmedBy || request.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
+    this.assertAiTaskGenerationSender(senderId, request.taskKey)
+    this.getRequestContinueConfig()
+    const task = this.runtime?.aiTaskTracker?.getTaskById(request.taskKey)
+    const managedSession = task ? this.requestContinueManagedSessionForTask(task) : null
+    if (!managedSession) {
+      return {
+        transition: {
+          kind: 'rejected' as const,
+          taskKey: request.taskKey,
+          reason: 'E_MANAGED_TERMINAL_REQUIRED:request-continue only supports a current DevHub-owned terminal generation'
+        },
+        entry: null
+      }
+    }
+    const transition = this.requestContinueScheduler.arm(request.taskKey, request.armState)
+    if (transition.kind === 'armed') {
+      this.requestContinueArmBindings.set(request.taskKey, {
+        managedSessionId: managedSession.id,
+        processStartedAt: managedSession.processStartedAt as number
+      })
+    }
+    this.emitRequestContinueSchedulerState(request.taskKey)
+    return { transition, entry: this.requestContinueScheduler.snapshot(request.taskKey) }
+  }
+
+  disarmRequestContinue(input: unknown, senderId?: number) {
+    const request = requestContinueDisarmRequestSchema.parse(input)
+    if (!request.confirmedBy || request.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
+    this.assertAiTaskGenerationSender(senderId, request.taskKey)
+    this.requestContinueArmBindings.delete(request.taskKey)
+    const transition = this.requestContinueScheduler.disarm(request.taskKey, request.reason)
+    this.emitRequestContinueSchedulerState(request.taskKey)
+    return { transition }
+  }
+
+  listRequestContinue() {
+    this.getRequestContinueConfig()
+    return { entries: this.requestContinueScheduler.list() }
+  }
+
+  // source: 0602/01-spec §3.8 / §4 / §5 — push the per-task scheduler state + cancellable countdown to
+  // the renderer (inject:requestContinue-scheduler-stream) so the UI shows arm state + ESC-cancel.
+  private emitRequestContinueSchedulerState(taskKey: string, countdownOverride?: { totalMs: number; remainingMs: number }): void {
+    const entry = this.requestContinueScheduler.snapshot(taskKey)
+    if (!entry) return
+    const config = this.getRequestContinueConfig()
+    const injecting = entry.schedulerState === 'injecting'
+    const totalMs = injecting ? (countdownOverride?.totalMs ?? config.injectDelayMs) : 0
+    const remainingMs = injecting ? (countdownOverride?.remainingMs ?? config.injectDelayMs) : 0
+    const payload = requestContinueSchedulerStreamPayloadSchema.parse({
+      taskKey,
+      schedulerState: entry.schedulerState,
+      armState: entry.armState,
+      nudgeCount: entry.nudgeCount,
+      maxNudges: config.maxNudgesPerTask,
+      gaveUp: entry.gaveUp,
+      vetoGate: entry.lastGate,
+      countdownTotalMs: Math.max(0, Math.min(30_000, totalMs)),
+      countdownRemainingMs: Math.max(0, Math.min(30_000, remainingMs)),
+      canCancel: true,
+      emittedAt: Date.now()
+    })
+    this.getMainWindow()?.webContents.send('inject:request-continue-scheduler-stream', payload)
+  }
+
+  // source: 0602/01-spec §3.8 ⑥ + §5 — a real, per-100ms ticking RequestContinue countdown precedes the
+  // watchdog auto-inject. Emits decrementing countdownRemainingMs so the RequestContinueCountdownHost
+  // surface counts down, and returns true if the user cancelled (disarmed) during the window so the
+  // inject is ABORTED. The countdown is bounded by injectDelayMs (default 3s).
+  private async runRequestContinueCountdown(taskKey: string): Promise<{ cancelled: boolean }> {
+    const config = this.getRequestContinueConfig()
+    const totalMs = Math.max(0, Math.min(30_000, config.injectDelayMs))
+    if (totalMs === 0) {
+      this.emitRequestContinueSchedulerState(taskKey, { totalMs: 0, remainingMs: 0 })
+      return { cancelled: this.requestContinueScheduler.snapshot(taskKey) === null }
+    }
+    const stepMs = 100
+    const startedAt = monotonicNowMs()
+    for (;;) {
+      // The countdown host cancels by disarming the task -> snapshot becomes null. Abort the inject.
+      if (this.requestContinueScheduler.snapshot(taskKey) === null) return { cancelled: true }
+      const elapsed = monotonicNowMs() - startedAt
+      const remaining = Math.max(0, totalMs - elapsed)
+      this.emitRequestContinueSchedulerState(taskKey, { totalMs, remainingMs: remaining })
+      if (remaining <= 0) break
+      await new Promise(resolve => setTimeout(resolve, Math.min(stepMs, remaining)))
+    }
+    return { cancelled: this.requestContinueScheduler.snapshot(taskKey) === null }
+  }
   private normalizeInjectWhitelistEntry(item: unknown): RuntimeInjectWhitelistEntry | null {
     const record = item as Record<string, unknown>
     const legacyAlias = typeof record.alias === 'string' ? record.alias : null
@@ -7126,9 +10206,13 @@ export class R8RuntimeService {
   private listInjectTargetRecords(): InjectTargetRecord[] {
     const records: InjectTargetRecord[] = []
 
-    for (const task of this.runtime?.aiTaskTracker?.getActiveTasks() ?? []) {
+    for (const task of this.runtime?.aiTaskTracker?.getAllTasks() ?? []) {
       const record = this.injectRecordFromActiveTask(task)
       if (record) this.upsertInjectTargetRecord(records, record)
+    }
+
+    for (const record of this.listAliveTerminalLaunchRecords()) {
+      this.upsertInjectTargetRecord(records, this.terminalLaunchRecordToInjectRecord(record))
     }
 
     for (const entry of this.listInjectWhitelist()) {
@@ -7374,17 +10458,28 @@ export class R8RuntimeService {
   }
 
   getWatchdogHistory(input: { instanceId?: string; sinceTs?: number } = {}) {
-    return this.watchdog.history(input).map(event => watchdogEventSchema.parse(event))
+    return this.watchdog
+      .history(input)
+      .filter(event =>
+        !event.instanceId
+        || (Number.isSafeInteger(event.processStartedAt) && (event.processStartedAt ?? 0) > 0)
+      )
+      .map(event => watchdogEventSchema.parse(event))
   }
 
-  private probeWatchdogPidLiveness(pid: number): PidLivenessState {
+  private probeWatchdogProcessIdentity(target: { pid: number; processStartedAt: number }): PidLivenessState {
+    const current = this.runtime?.processScanner?.getCachedInventorySnapshot?.()
+      .find(processInfo => processInfo.pid === target.pid)
+    if (current) {
+      if (!Number.isSafeInteger(current.startTimeReal) || Number(current.startTimeReal) <= 0) return 'unknown'
+      return current.startTimeReal === target.processStartedAt ? 'alive' : 'stale'
+    }
     try {
-      process.kill(pid, 0)
-      return 'alive'
+      process.kill(target.pid, 0)
+      return 'unknown'
     } catch (error) {
       const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
       if (code === 'ESRCH') return 'dead'
-      if (code === 'EPERM') return 'alive'
       return 'unknown'
     }
   }
@@ -7914,11 +11009,7 @@ export class R8RuntimeService {
       throw Object.assign(new Error('E_RATE_LIMITED: flow:event-stream allows at most 3 active subscribers.'), { code: 'E_RATE_LIMITED' })
     }
 
-    const subscriber: FlowEventSubscriber = {
-      timer: setInterval(() => undefined, request.intervalMs),
-      seenNodeIds: new Set<string>()
-    }
-    clearInterval(subscriber.timer)
+    const seenNodeIds = new Set<string>()
 
     const sendSnapshot = async (reason: FlowEventStreamPayload['reason']) => {
       if (sender.isDestroyed()) {
@@ -7927,9 +11018,9 @@ export class R8RuntimeService {
       }
       try {
         const snapshot = await this.buildAttachedFlowSnapshot(request.request)
-        const appendedNodes = snapshot.nodes.filter(node => !subscriber.seenNodeIds.has(node.id))
+        const appendedNodes = snapshot.nodes.filter(node => !seenNodeIds.has(node.id))
         for (const node of snapshot.nodes) {
-          subscriber.seenNodeIds.add(node.id)
+          seenNodeIds.add(node.id)
         }
         if (reason !== 'initial' && appendedNodes.length === 0) {
           return
@@ -7947,13 +11038,15 @@ export class R8RuntimeService {
       }
     }
 
-    void sendSnapshot('initial')
-    subscriber.timer = setInterval(() => { void sendSnapshot('append') }, request.intervalMs)
-    subscriber.timer.unref?.()
-    this.flowEventSubscribers.set(subscriberId, subscriber)
-    sender.once('destroyed', () => {
+    const timer = setInterval(() => { void sendSnapshot('append') }, request.intervalMs)
+    timer.unref?.()
+    const onDestroyed = () => {
       this.unsubscribeFlowEventStream({ subscriberId })
-    })
+    }
+    const subscriber: FlowEventSubscriber = { timer, seenNodeIds, sender, onDestroyed }
+    this.flowEventSubscribers.set(subscriberId, subscriber)
+    sender.once('destroyed', onDestroyed)
+    void sendSnapshot('initial')
     auditLogger.log('flow:event-stream:subscribe', { subscriberId, scope: request.request.scope, intervalMs: request.intervalMs }, 'success')
     return flowEventStreamResponseSchema.parse({ success: true, subscriberId })
   }
@@ -7963,6 +11056,7 @@ export class R8RuntimeService {
     const subscriber = this.flowEventSubscribers.get(request.subscriberId)
     if (subscriber) {
       clearInterval(subscriber.timer)
+      subscriber.sender.removeListener('destroyed', subscriber.onDestroyed)
       this.flowEventSubscribers.delete(request.subscriberId)
       auditLogger.log('flow:event-stream:unsubscribe', { subscriberId: request.subscriberId }, 'success')
     }
@@ -8138,9 +11232,34 @@ export class R8RuntimeService {
 
   diagnosticExplain(input: unknown): DiagnosticExplain {
     const request = diagnosticExplainSchema.pick({ instanceId: true }).parse(input)
-    return this.diagnosticExplainService.explain({
+    const base = this.diagnosticExplainService.explain({
       state: this.getInstanceState({ instanceId: request.instanceId }),
       snapshot: this.getSignalContributions({ instanceId: request.instanceId })
+    })
+    // source: 01-spec §5 — enrich with the AITaskTracker per-task R9 fields (content signal, ever-active
+    // gate, termination reason) so the diagnostic panel can show real read-screen + gate evidence.
+    const task = this.runtime?.aiTaskTracker?.getAllTasks?.().find(
+      t => t.id === request.instanceId || t.alias === request.instanceId || String(t.pid) === request.instanceId
+    )
+    if (!task) return base
+    const suppressed = task.detectionSignals?.activeIndicators?.includes('SUPPRESS_FALSE_COMPLETE') === true
+    return diagnosticExplainSchema.parse({
+      ...base,
+      contentSignal: task.contentSignal
+        ? {
+            available: task.contentSignal.available,
+            progress: task.contentSignal.progress,
+            confidence: task.contentSignal.confidence,
+            phase: task.contentSignal.phase,
+            spinnerPresent: task.contentSignal.spinnerPresent,
+            excerpt: task.contentSignal.excerpt,
+            degradedTo: task.contentSignal.degradedTo,
+            observedAt: task.contentSignal.observedAt
+          }
+        : undefined,
+      everActive: task.everActive !== undefined
+        ? { everActive: task.everActive, reason: task.everActiveReason ?? 'none', suppressedCompletion: suppressed, observedAt: Date.now() }
+        : undefined
     })
   }
 
@@ -8318,21 +11437,23 @@ export class R8RuntimeService {
       sender.send('obs:subscribe', payload)
     }
 
-    sendSnapshot()
     const timer = setInterval(sendSnapshot, 500)
     timer.unref?.()
-    this.observabilitySubscribers.set(subscriberId, timer)
-    sender.once('destroyed', () => {
+    const onDestroyed = () => {
       this.unsubscribeObservability({ subscriberId })
-    })
+    }
+    this.observabilitySubscribers.set(subscriberId, { timer, sender, onDestroyed })
+    sender.once('destroyed', onDestroyed)
+    sendSnapshot()
     return observabilitySubscribeResponseSchema.parse({ success: true, subscriberId })
   }
 
   unsubscribeObservability(input: unknown) {
     const request = observabilityUnsubscribeRequestSchema.parse(input)
-    const timer = this.observabilitySubscribers.get(request.subscriberId)
-    if (timer) {
-      clearInterval(timer)
+    const subscriber = this.observabilitySubscribers.get(request.subscriberId)
+    if (subscriber) {
+      clearInterval(subscriber.timer)
+      subscriber.sender.removeListener('destroyed', subscriber.onDestroyed)
       this.observabilitySubscribers.delete(request.subscriberId)
     }
     return observabilityUnsubscribeResponseSchema.parse({ success: true, subscriberId: request.subscriberId })
@@ -8443,14 +11564,19 @@ export class R8RuntimeService {
 
   async restoreBackup(input: unknown) {
     const request = restorePlanSchema.parse(input)
-    if (!request.confirmedBy || request.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
+    const confirmedBy = request.confirmedBy
+    if (!confirmedBy || confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
+    return this.holdResidentOperation(() => this.restoreConfirmedBackup(request, confirmedBy))
+  }
+
+  private async restoreConfirmedBackup(request: ReturnType<typeof restorePlanSchema.parse>, confirmedBy: string) {
     const backup = this.findBackupBundle(request.backupId ?? request.bundleId)
     if (!backup) throw new Error('E_BACKUP_NOT_FOUND')
 
     if (!backup.backupId || !backup.artifactPath) {
       return this.restoreLegacyBackup(backup, {
         bundleId: request.bundleId ?? backup.bundleId,
-        confirmedBy: request.confirmedBy
+        confirmedBy
       })
     }
 
@@ -8494,7 +11620,7 @@ export class R8RuntimeService {
       bundleId: manifest.bundleId,
       categories: categoriesToRestore,
       preRestoreSnapshotId: result.preRestoreSnapshotId,
-      confirmedBy: request.confirmedBy
+      confirmedBy
     }, restored.every(item => item.success) ? 'success' : 'error', restored.find(item => !item.success)?.errors[0])
     return {
       ...result,
@@ -8503,7 +11629,7 @@ export class R8RuntimeService {
       bundleId: manifest.bundleId,
       skipped: manifest.categories.map(item => item.category).filter(category => !categoriesToRestore.includes(category)),
       restoredAt: finishedAt,
-      confirmedBy: request.confirmedBy
+      confirmedBy
     }
   }
 
@@ -8560,7 +11686,8 @@ export class R8RuntimeService {
     const realRequest = recordingStartRequestSchema.safeParse(input)
     if (realRequest.success) {
       if (!realRequest.data.confirmedBy || realRequest.data.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
-      return this.recordingEngine.start(this.applyRecordingStreamFlags(realRequest.data))
+      const request = this.applyRecordingStreamFlags(realRequest.data)
+      return this.holdResidentOperation(() => this.recordingEngine.start(request))
     }
     const legacyInput = input as { label?: string; source?: RecordingSession['source']; confirmedBy?: string }
     if (!legacyInput.confirmedBy || legacyInput.confirmedBy.length < 3) throw new Error('E_PERMISSION:confirmedBy required')
@@ -8762,19 +11889,29 @@ export class R8RuntimeService {
       this.queueMonitorSnapshotStream()
       return { success: true, windowId: existing.windowId, popout: existing, windowState: state }
     }
-    const popout = await this.createPopout({ surface: 'monitor', targetId: 'r8-monitor', mode: 'browserwindow', route: '/monitor', bounds: this.monitorStateToR8Bounds(state), title: 'DevHub R8 Monitor' })
+    const popout = await this.createPopout({ surface: 'monitor', targetId: 'r8-monitor', target: { kind: 'monitor-main' }, mode: 'browserwindow', route: '/monitor', bounds: this.monitorStateToR8Bounds(state), title: 'DevHub R8 Monitor' })
     this.applyMonitorWindowState(this.popoutWindows.get(popout.windowId), state)
     auditLogger.log('monitor:open', { windowId: popout.windowId, reused: false, alwaysOnTop: state.alwaysOnTop, opacity: state.opacity }, 'success')
     this.queueMonitorSnapshotStream()
     return { success: true, windowId: popout.windowId, popout, windowState: state }
   }
 
-  closeMonitorWindow() {
-    const monitorPopouts = this.listPopouts().filter(popout => popout.surface === 'monitor' && popout.targetId === 'r8-monitor')
-    for (const popout of monitorPopouts) this.closePopout({ windowId: popout.windowId })
-    auditLogger.log('monitor:close', { closed: monitorPopouts.length, windowIds: monitorPopouts.map(popout => popout.windowId) }, 'success')
+  async closeMonitorWindow() {
+    const monitorPopouts = this.listPopouts().filter(popout => (
+      popout.surface === 'monitor'
+      && popout.targetId === 'r8-monitor'
+      && popout.bridgeState !== 'closed'
+    ))
+    const closedWindowIds: string[] = []
+    for (const popout of monitorPopouts) {
+      if (await this.closePopoutWindowAndConfirm(popout.windowId)) closedWindowIds.push(popout.windowId)
+    }
+    if (closedWindowIds.length !== monitorPopouts.length) {
+      throw new Error('E_CLOSE_VETOED:monitor window remains open')
+    }
+    auditLogger.log('monitor:close', { closed: closedWindowIds.length, windowIds: closedWindowIds }, 'success')
     this.queueMonitorSnapshotStream()
-    return { success: true, closed: monitorPopouts.length, closedAt: Date.now() }
+    return { success: true, closed: closedWindowIds.length, closedAt: Date.now() }
   }
 
   setMonitorWindowPrefs(input: { alwaysOnTop?: boolean; opacity?: number; bounds?: unknown; confirmedBy?: string }) {
@@ -8809,17 +11946,18 @@ export class R8RuntimeService {
     if (!this.isFeatureEnabled('R8.C.monitor.popout')) throw new Error('E_FEATURE_DISABLED:R8.C.monitor.popout')
     const monitor = this.findLiveBrowserPopout(popout => popout.surface === 'monitor' && popout.targetId === 'r8-monitor')
     if (!monitor) throw new Error('E_NOT_FOUND:monitor window must be opened before tool popouts')
-    const duplicate = this.listMonitorPopouts().find(popout => popout.tool === input.tool)
+    const layout = input.layout ?? 'compact'
+    const duplicate = this.listMonitorPopoutEntries().find(entry => entry.tool === input.tool)
     if (duplicate) throw new Error('E_VALIDATION:monitor popout already exists for tool')
     const popout = await this.createPopout({
       surface: 'monitor',
       targetId: input.tool,
+      target: { kind: 'monitor-tool', tool: input.tool },
       mode: 'browserwindow',
-      route: `/monitor/popout/${input.tool}`,
+      route: `/monitor/popout/${input.tool}?layout=${encodeURIComponent(layout)}`,
       bounds: { x: DEFAULT_MONITOR_WINDOW_STATE.bounds.x + 24, y: DEFAULT_MONITOR_WINDOW_STATE.bounds.y + 24, ...MONITOR_POPOUT_SIZE },
       title: `DevHub ${input.tool} monitor`
     })
-    const layout = input.layout ?? 'compact'
     this.setMonitorPopoutLayout(popout.windowId, layout)
     const monitorPopout = this.toMonitorPopout(popout, layout, this.monitorSnapshot())
     auditLogger.log('monitor:popout-open', { popoutId: popout.windowId, tool: input.tool, layout }, 'success')
@@ -8827,9 +11965,13 @@ export class R8RuntimeService {
     return { success: true, popoutId: popout.windowId, popout: monitorPopout }
   }
 
-  closeMonitorPopout(input: { popoutId: string }) {
+  async closeMonitorPopout(input: { popoutId: string }) {
+    const entry = this.listMonitorPopoutEntries().find(item => item.popout.windowId === input.popoutId)
+    if (!entry) throw new Error('E_NOT_FOUND:monitor popout')
+    if (!await this.closePopoutWindowAndConfirm(input.popoutId)) {
+      throw new Error('E_CLOSE_VETOED:monitor popout remains open')
+    }
     this.deleteMonitorPopoutLayout(input.popoutId)
-    this.closePopout({ windowId: input.popoutId })
     auditLogger.log('monitor:popout-close', { popoutId: input.popoutId }, 'success')
     this.queueMonitorSnapshotStream()
     return { success: true, popoutId: input.popoutId, closedAt: Date.now() }
@@ -9524,31 +12666,28 @@ export class R8RuntimeService {
   }
 
   listMonitorPopouts(): MonitorPopout[] {
-    const layouts = this.getMonitorPopoutLayouts()
-    const toolSet = new Set<string>(MONITOR_TOOLS)
     const snapshot = this.monitorSnapshot()
-    return this.listPopouts()
-      .filter(popout => popout.surface === 'monitor' && typeof popout.targetId === 'string' && toolSet.has(popout.targetId) && layouts[popout.windowId])
-      .map(popout => this.toMonitorPopout(popout, layouts[popout.windowId] ?? 'compact', snapshot))
+    return this.listMonitorPopoutEntries()
+      .map(entry => this.toMonitorPopout(entry.popout, entry.layout, snapshot))
   }
 
-  returnMonitorPopoutToMain(input: { popoutId: string }) {
-    const popout = this.listMonitorPopouts().find(item => item.windowId === input.popoutId)
-    if (!popout) throw new Error('E_NOT_FOUND:monitor popout')
-    this.closeMonitorPopout(input)
-    this.focusMonitorInstance({ tool: popout.tool, instanceId: `${popout.tool}-main` })
+  async returnMonitorPopoutToMain(input: { popoutId: string }) {
+    const entry = this.listMonitorPopoutEntries().find(item => item.popout.windowId === input.popoutId)
+    if (!entry) throw new Error('E_NOT_FOUND:monitor popout')
+    await this.closeMonitorPopout(input)
+    this.focusMonitorInstance({ tool: entry.tool, instanceId: `${entry.tool}-main` })
     return { success: true, popoutId: input.popoutId, returnedAt: Date.now() }
   }
 
   setMonitorPopoutLayoutPreference(input: { popoutId: string; layout: MonitorPopoutLayout }) {
-    const popout = this.listMonitorPopouts().find(item => item.windowId === input.popoutId)
-    if (!popout) throw new Error('E_NOT_FOUND:monitor popout')
+    const entry = this.listMonitorPopoutEntries().find(item => item.popout.windowId === input.popoutId)
+    if (!entry) throw new Error('E_NOT_FOUND:monitor popout')
     const layout = monitorPopoutLayoutSchema.parse(input.layout)
     this.setMonitorPopoutLayout(input.popoutId, layout)
-    const updated = this.listMonitorPopouts().find(item => item.windowId === input.popoutId)
-    auditLogger.log('monitor:popout-layout-set', { popoutId: input.popoutId, tool: popout.tool, layout }, 'success')
+    const updated = this.toMonitorPopout(entry.popout, layout, this.monitorSnapshot())
+    auditLogger.log('monitor:popout-layout-set', { popoutId: input.popoutId, tool: entry.tool, layout }, 'success')
     this.queueMonitorSnapshotStream()
-    return { success: true, popoutId: input.popoutId, layout, popout: updated ?? popout, updatedAt: Date.now() }
+    return { success: true, popoutId: input.popoutId, layout, popout: updated, updatedAt: Date.now() }
   }
 
   private appendInjectHistory(entry: InjectHistoryEntry): void {
@@ -9693,8 +12832,353 @@ export class R8RuntimeService {
     return process.env.ELECTRON_RENDERER_URL ? POPOUT_DEV_CSP : POPOUT_PROD_CSP
   }
 
-  private formatPortPopoutTarget(port: number, pid: number): string {
-    return `port:${port}:pid:${pid}`
+  private classifyExactTargetUnavailable(
+    scanner: 'ports' | 'windows' | 'processes',
+    fallback: 'owner-exited' | 'ambiguous'
+  ): 'scanner-not-ready' | 'permission-denied' | 'owner-exited' | 'timeout' | 'ambiguous' {
+    const status = this.runtime?.scannerCache?.getScanStatus?.()?.[scanner]
+    if (!status || status.lastUpdated <= 0) return 'scanner-not-ready'
+    const error = status.error?.toLowerCase() ?? ''
+    if (/permission|access.+denied|unauthorized|elevat/.test(error)) return 'permission-denied'
+    if (/timed?\s*out|timeout/.test(error)) return 'timeout'
+    if (error) return 'scanner-not-ready'
+    return fallback
+  }
+
+  private exactTargetFailureRetryable(
+    status: 'scanner-not-ready' | 'permission-denied' | 'owner-exited' | 'pid-reused' | 'timeout' | 'ambiguous'
+  ): boolean {
+    return status === 'scanner-not-ready'
+      || status === 'permission-denied'
+      || status === 'timeout'
+      || status === 'ambiguous'
+  }
+
+  private resolveCachedPortDetailTarget(input: unknown, liveProcessStartedAt?: number) {
+    const request = portTargetResolutionRequestSchema.parse(input)
+    const observedAt = Date.now()
+    const unavailable = (
+      status: 'scanner-not-ready' | 'permission-denied' | 'owner-exited' | 'pid-reused' | 'timeout' | 'ambiguous'
+    ) => portTargetResolutionResultSchema.parse({
+      requestId: request.requestId,
+      observedAt,
+      status,
+      target: null,
+      retryable: this.exactTargetFailureRetryable(status)
+    })
+
+    const portStatus = this.runtime?.scannerCache?.getScanStatus?.()?.ports
+    if (!portStatus || portStatus.lastUpdated <= 0 || portStatus.error) {
+      return unavailable(this.classifyExactTargetUnavailable('ports', 'owner-exited'))
+    }
+
+    const cachedPorts = this.runtime?.scannerCache?.getPorts?.() ?? []
+    const exactCandidates = cachedPorts.filter(candidate => (
+      candidate.protocol === request.port.protocol
+      && candidate.localAddress === request.port.localAddress
+      && candidate.port === request.port.port
+      && candidate.pid === request.port.pid
+    ))
+    if (exactCandidates.length === 0) {
+      const socketCandidates = cachedPorts.filter(candidate => (
+        candidate.protocol === request.port.protocol
+        && candidate.localAddress === request.port.localAddress
+        && candidate.port === request.port.port
+      ))
+      if (socketCandidates.some(candidate => candidate.pid !== request.port.pid)) return unavailable('pid-reused')
+      return unavailable(this.classifyExactTargetUnavailable('ports', socketCandidates.length > 1 ? 'ambiguous' : 'owner-exited'))
+    }
+    const candidate = exactCandidates[0]
+    if (!candidate) return unavailable('owner-exited')
+    const target = {
+      kind: 'port' as const,
+      protocol: candidate.protocol,
+      localAddress: candidate.localAddress,
+      port: candidate.port,
+      owner: candidate.pid > 0
+        ? { kind: 'process' as const, pid: candidate.pid, processStartedAt: 0 }
+        : { kind: 'ownerless' as const }
+    }
+    if (candidate.pid <= 0) {
+      if (request.expectedTarget?.owner.kind === 'process') return unavailable('owner-exited')
+      return portTargetResolutionResultSchema.parse({
+        requestId: request.requestId,
+        observedAt,
+        status: 'ownerless',
+        target: { ...target, owner: { kind: 'ownerless' } },
+        retryable: false
+      })
+    }
+
+    if (
+      request.expectedTarget
+      && (
+        request.expectedTarget.protocol !== candidate.protocol
+        || request.expectedTarget.localAddress !== candidate.localAddress
+        || request.expectedTarget.port !== candidate.port
+        || request.expectedTarget.owner.kind !== 'process'
+        || request.expectedTarget.owner.pid !== candidate.pid
+      )
+    ) return unavailable('ambiguous')
+
+    const hasLiveProcessStartedAt = Number.isSafeInteger(liveProcessStartedAt) && Number(liveProcessStartedAt) > 0
+    const processStatus = this.runtime?.scannerCache?.getScanStatus?.()?.processes
+    if (!hasLiveProcessStartedAt && (!processStatus || processStatus.lastUpdated <= 0 || processStatus.error)) {
+      return unavailable(this.classifyExactTargetUnavailable('processes', 'owner-exited'))
+    }
+    const owner = hasLiveProcessStartedAt
+      ? { pid: candidate.pid, startTime: Number(liveProcessStartedAt) }
+      : this.currentIdentityProcessRows().find(process => process.pid === candidate.pid)
+    if (!owner) return unavailable(this.classifyExactTargetUnavailable('processes', 'owner-exited'))
+    if (
+      request.expectedTarget?.owner.kind === 'process'
+      && request.expectedTarget.owner.processStartedAt !== owner.startTime
+    ) return unavailable('pid-reused')
+    const cachedOwnerStartedAt = this.runtime?.scannerCache?.getProcesses?.()
+      .find(process => process.pid === candidate.pid)?.startTimeReal
+    if (
+      typeof cachedOwnerStartedAt === 'number'
+      && Number.isSafeInteger(cachedOwnerStartedAt)
+      && cachedOwnerStartedAt > 0
+      && cachedOwnerStartedAt !== owner.startTime
+    ) return unavailable('pid-reused')
+
+    return portTargetResolutionResultSchema.parse({
+      requestId: request.requestId,
+      observedAt,
+      status: 'resolved',
+      target: {
+        ...target,
+        owner: { kind: 'process', pid: candidate.pid, processStartedAt: owner.startTime }
+      },
+      retryable: false
+    })
+  }
+
+  async resolvePortDetailTarget(input: unknown) {
+    const request = portTargetResolutionRequestSchema.parse(input)
+    const cachedResolution = this.resolveCachedPortDetailTarget(request)
+    if (
+      cachedResolution.status === 'resolved'
+      || cachedResolution.status === 'ownerless'
+      || cachedResolution.status === 'pid-reused'
+      || cachedResolution.status === 'ambiguous'
+    ) return cachedResolution
+
+    const observedAt = Date.now()
+    const unavailable = (
+      status: 'scanner-not-ready' | 'permission-denied' | 'owner-exited' | 'pid-reused' | 'timeout' | 'ambiguous'
+    ) => portTargetResolutionResultSchema.parse({
+      requestId: request.requestId,
+      observedAt,
+      status,
+      target: null,
+      retryable: this.exactTargetFailureRetryable(status)
+    })
+    const candidate = (this.runtime?.scannerCache?.getPorts?.() ?? []).find(port => (
+      port.protocol === request.port.protocol
+      && port.localAddress === request.port.localAddress
+      && port.port === request.port.port
+      && port.pid === request.port.pid
+    ))
+    const processScanner = this.runtime?.processScanner
+    const livePortScanner = this.runtime?.portScanner
+    if (!candidate || candidate.pid <= 0 || !processScanner || !livePortScanner) return cachedResolution
+
+    try {
+      const signal = AbortSignal.timeout(6_000)
+      const validateLiveOwners = (ownerPids: number[]) => {
+        if (ownerPids.length === 0) return unavailable('owner-exited')
+        if (ownerPids.length > 1) return unavailable('ambiguous')
+        return ownerPids[0] === request.port.pid ? null : unavailable('pid-reused')
+      }
+      const beforeOwners = await livePortScanner.getExactPortOwnerPids(request.port, signal)
+      if (signal.aborted) return unavailable('timeout')
+      const beforeFailure = validateLiveOwners(beforeOwners)
+      if (beforeFailure) return beforeFailure
+
+      const detail = await processScanner.getProcessDeepDetail(candidate.pid, {
+        force: true,
+        deadlineMs: 3_000,
+        priority: 'interactive',
+        signal
+      })
+      const processStartedAt = detail?.processStartedAt
+      if (!Number.isSafeInteger(processStartedAt) || Number(processStartedAt) <= 0) {
+        const reason = detail?.availability.unavailableReason
+        if (reason === 'timeout') return unavailable('timeout')
+        if (reason === 'permission-denied') return unavailable('permission-denied')
+        return unavailable('scanner-not-ready')
+      }
+
+      const afterOwners = await livePortScanner.getExactPortOwnerPids(request.port, signal)
+      if (signal.aborted) return unavailable('timeout')
+      const afterFailure = validateLiveOwners(afterOwners)
+      if (afterFailure) return afterFailure
+      if (
+        request.expectedTarget?.owner.kind === 'process'
+        && request.expectedTarget.owner.processStartedAt !== processStartedAt
+      ) return unavailable('pid-reused')
+
+      const resolution = this.resolveCachedPortDetailTarget(request, Number(processStartedAt))
+      if (resolution.status === 'resolved' && resolution.target) {
+        this.livePortTargetLeases.set(
+          createPortDetailTargetKey(resolution.target),
+          Date.now() + PORT_TARGET_LIVE_LEASE_MS
+        )
+      }
+      return resolution
+    } catch (error) {
+      if (error instanceof ProcessGenerationMissingError) return unavailable('owner-exited')
+      if (error instanceof ProcessGenerationMismatchError) {
+        return unavailable(error.expected === undefined && error.actual === undefined ? 'owner-exited' : 'pid-reused')
+      }
+      const reason = error instanceof Error ? error.message : String(error)
+      if (/permission|access.+denied|unauthorized|e_permission|拒绝访问|权限/i.test(reason)) return unavailable('permission-denied')
+      return unavailable(/timed?\s*out|timeout/i.test(reason) ? 'timeout' : 'scanner-not-ready')
+    }
+  }
+
+  private resolveCachedWindowDetailTarget(
+    request: ReturnType<typeof windowTargetResolutionRequestSchema.parse>
+  ) {
+    const observedAt = Date.now()
+    const unavailable = (
+      status: 'scanner-not-ready' | 'permission-denied' | 'owner-exited' | 'pid-reused' | 'timeout' | 'ambiguous'
+    ) => windowTargetResolutionResultSchema.parse({
+      requestId: request.requestId,
+      observedAt,
+      status,
+      target: null,
+      retryable: this.exactTargetFailureRetryable(status)
+    })
+    const windows = this.runtime?.windowManager?.getCachedWindows?.() ?? []
+    const candidates = windows.filter(candidate => candidate.hwnd === request.window.hwnd)
+    if (candidates.length === 0) {
+      return unavailable(this.classifyExactTargetUnavailable('windows', 'owner-exited'))
+    }
+    if (candidates.length > 1) return unavailable('ambiguous')
+    const candidate = candidates[0]!
+    if (candidate.pid !== request.window.pid) return unavailable('pid-reused')
+    if (
+      candidate.title !== request.window.title
+      || candidate.className !== request.window.className
+      || candidate.processName.toLocaleLowerCase() !== request.window.processName.toLocaleLowerCase()
+    ) return unavailable('ambiguous')
+    if (candidate.pid <= 0) {
+      return windowTargetResolutionResultSchema.parse({
+        requestId: request.requestId,
+        observedAt,
+        status: 'ownerless',
+        target: null,
+        retryable: false
+      })
+    }
+    const fingerprintHash = this.runtime?.windowManager?.getWindowFingerprintHash?.(candidate)
+    if (!fingerprintHash) return unavailable('scanner-not-ready')
+    if (
+      request.expectedTarget
+      && (
+        request.expectedTarget.hwnd !== candidate.hwnd
+        || request.expectedTarget.ownerPid !== candidate.pid
+        || request.expectedTarget.fingerprintHash !== fingerprintHash
+        || request.expectedTarget.windowLeaseId !== candidate.windowLeaseId
+      )
+    ) return unavailable('pid-reused')
+    if (!Number.isSafeInteger(candidate.windowLeaseId) || Number(candidate.windowLeaseId) <= 0) {
+      return unavailable('scanner-not-ready')
+    }
+
+    const owner = this.currentIdentityProcessRows().find(process => process.pid === candidate.pid)
+    if (!owner) return unavailable(this.classifyExactTargetUnavailable('processes', 'owner-exited'))
+    if (
+      request.expectedTarget?.ownerProcessStartedAt !== undefined
+      && request.expectedTarget.ownerProcessStartedAt !== owner.startTime
+    ) return unavailable('pid-reused')
+    const cachedOwnerStartedAt = this.runtime?.scannerCache?.getProcesses?.()
+      .find(process => process.pid === candidate.pid)?.startTimeReal
+    if (
+      typeof cachedOwnerStartedAt === 'number'
+      && Number.isSafeInteger(cachedOwnerStartedAt)
+      && cachedOwnerStartedAt > 0
+      && cachedOwnerStartedAt !== owner.startTime
+    ) return unavailable('pid-reused')
+
+    return windowTargetResolutionResultSchema.parse({
+      requestId: request.requestId,
+      observedAt,
+      status: 'resolved',
+      target: {
+        kind: 'window',
+        hwnd: candidate.hwnd,
+        ownerPid: candidate.pid,
+        ownerProcessStartedAt: owner.startTime,
+        fingerprintHash,
+        windowLeaseId: Number(candidate.windowLeaseId)
+      },
+      retryable: false
+    })
+  }
+
+  async resolveWindowDetailTarget(input: unknown) {
+    const request = windowTargetResolutionRequestSchema.parse(input)
+    const cachedResolution = this.resolveCachedWindowDetailTarget(request)
+    if (cachedResolution.status !== 'resolved') return cachedResolution
+
+    const observedAt = Date.now()
+    const unavailable = (
+      status: 'scanner-not-ready' | 'permission-denied' | 'owner-exited' | 'pid-reused' | 'timeout'
+    ) => windowTargetResolutionResultSchema.parse({
+      requestId: request.requestId,
+      observedAt,
+      status,
+      target: null,
+      retryable: this.exactTargetFailureRetryable(status)
+    })
+    const verifyExactWindowTarget = this.runtime?.windowManager?.verifyExactWindowTarget
+    if (!verifyExactWindowTarget) return unavailable('scanner-not-ready')
+
+    try {
+      const liveTarget = await verifyExactWindowTarget.call(this.runtime!.windowManager, cachedResolution.target)
+      if (!liveTarget.success) {
+        const error = liveTarget.error ?? ''
+        if (/WINDOW_NOT_FOUND|WINDOW_FOCUS_WINDOW_NOT_FOUND|Invalid hwnd/i.test(error)) {
+          return unavailable('owner-exited')
+        }
+        if (/E_STALE|IDENTITY|FINGERPRINT|PID_REUSED/i.test(error)) return unavailable('pid-reused')
+        if (/ACCESS|DENIED|PERMISSION/i.test(error)) return unavailable('permission-denied')
+        if (/TIMEOUT/i.test(error)) return unavailable('timeout')
+        return unavailable('scanner-not-ready')
+      }
+      return cachedResolution
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      if (/E_STALE|IDENTITY|FINGERPRINT|PID_REUSED/i.test(reason)) return unavailable('pid-reused')
+      return unavailable(/TIMEOUT/i.test(reason) ? 'timeout' : 'scanner-not-ready')
+    }
+  }
+
+  isWindowTargetGenerationCurrent(input: unknown): boolean {
+    const request = windowTargetResolutionRequestSchema.parse(input)
+    return this.resolveCachedWindowDetailTarget(request).status === 'resolved'
+  }
+
+  private resolveCachedPortPopoutTarget(port: number, pid?: number): PopoutTarget {
+    const candidates = (this.runtime?.scannerCache?.getPorts?.() ?? [])
+      .filter(candidate => candidate.port === port && (pid === undefined || candidate.pid === pid))
+    const distinct = new Map(candidates.map(candidate => [
+      `${candidate.protocol}\u0000${candidate.localAddress}\u0000${candidate.pid}`,
+      candidate
+    ] as const))
+    if (distinct.size === 0) throw new Error('E_UNRESOLVED:port target identity')
+    if (distinct.size > 1) throw new Error('E_AMBIGUOUS:port target identity')
+    const candidate = distinct.values().next().value
+    if (!candidate) throw new Error('E_UNRESOLVED:port target identity')
+    const resolution = this.resolveCachedPortDetailTarget({ port: candidate, requestId: randomUUID() })
+    if (resolution.status === 'resolved' || resolution.status === 'ownerless') return resolution.target
+    if (resolution.status === 'ambiguous') throw new Error('E_AMBIGUOUS:port target identity')
+    if (resolution.status === 'pid-reused') throw new Error('E_STALE:port owner process generation')
+    throw new Error(`E_UNRESOLVED:port target identity (${resolution.status})`)
   }
 
   private parsePortPopoutTarget(targetId: PopoutRecord['targetId']): ParsedPortPopoutTarget | null {
@@ -9720,7 +13204,7 @@ export class R8RuntimeService {
 
   private getActivePortPopoutRecords(): Array<{ popout: PopoutRecord; target: ParsedPortPopoutTarget }> {
     return this.listPopouts().flatMap(popout => {
-      if (popout.surface !== 'port' || popout.bridgeState === 'closed') return []
+      if (popout.surface !== 'port' || popout.mode !== 'browserwindow' || popout.bridgeState === 'closed') return []
       const target = this.parsePortPopoutTarget(popout.targetId)
       return target ? [{ popout, target }] : []
     })
@@ -9741,7 +13225,7 @@ export class R8RuntimeService {
     const target = this.parsePortPopoutTarget(popout.targetId)
     if (popout.surface !== 'port' || !target) throw new Error('E_VALIDATION:not a port popout')
 
-    const storedPosition = this.popoutPositionStore.get(target.port)
+    const storedPosition = this.runtimePortPopoutPositions.get(target.port)
     const actualPosition = overrides.actualPosition ?? overrides.position ?? (
       popout.bounds
         ? { x: popout.bounds.x, y: popout.bounds.y }
@@ -9775,67 +13259,74 @@ export class R8RuntimeService {
     })
   }
 
-  private createBrowserPopout(record: PopoutRecord): BrowserWindow {
+  private createBrowserPopout(record: PopoutRecord, deferShowUntilContentReady = false): BrowserWindow {
     try {
-      return this.createBrowserPopoutWindow(record)
+      return this.createBrowserPopoutWindow(record, deferShowUntilContentReady)
     } catch (error) {
-      console.error('[popout] createBrowserPopout failed', { windowId: record.windowId, surface: record.surface, targetId: record.targetId }, error)
+      console.error('[popout] createBrowserPopout failed', { windowId: record.windowId, surface: record.surface }, error)
       throw error
     }
   }
 
-  private createBrowserPopoutWindow(record: PopoutRecord): BrowserWindow {
+  private createBrowserPopoutWindow(record: PopoutRecord, deferShowUntilContentReady: boolean): BrowserWindow {
     const isMonitorWindow = this.isMonitorWindow(record)
     const isMonitorToolPopout = this.isMonitorToolPopout(record)
     const isPanelPopout = this.isPanelPopout(record)
-    const preload = join(__dirname, isPanelPopout ? '../preload/index.cjs' : isMonitorToolPopout ? '../preload/monitor-popout.cjs' : isMonitorWindow ? '../preload/monitor.cjs' : '../preload/port-popout.cjs')
+    const usesPanelRenderer = this.panelRendererSurface(record) !== null
+    const preload = join(__dirname, usesPanelRenderer
+      ? '../preload/index.cjs'
+      : isMonitorToolPopout
+        ? '../preload/monitor-popout.cjs'
+        : isMonitorWindow
+          ? '../preload/monitor.cjs'
+          : (() => { throw new Error(`E_VALIDATION:unsupported popout renderer:${record.surface}`) })())
     const isMonitorSurface = record.surface === 'monitor'
+    const isFullMonitorPanel = record.surface === 'monitor-full'
     const isPortSurface = record.surface === 'port'
+    const isWorkspacePanel = isPanelPopout && !COMPACT_PANEL_POPOUT_SURFACES.has(record.surface)
+    const isAiTaskDetail = record.surface === 'ai-task-detail'
     const browserWindowOptions: BrowserWindowConstructorOptions = {
-      width: record.bounds?.width ?? 520,
-      height: record.bounds?.height ?? 640,
-      minWidth: isMonitorToolPopout ? MONITOR_POPOUT_MIN_SIZE.width : undefined,
-      minHeight: isMonitorToolPopout ? MONITOR_POPOUT_MIN_SIZE.height : undefined,
+      width: record.bounds?.width ?? (isWorkspacePanel ? 1180 : 520),
+      height: record.bounds?.height ?? (isWorkspacePanel ? 760 : 640),
+      minWidth: isAiTaskDetail ? 900 : isFullMonitorPanel ? 760 : isWorkspacePanel ? 720 : isMonitorToolPopout ? MONITOR_POPOUT_MIN_SIZE.width : undefined,
+      minHeight: isAiTaskDetail ? 600 : isFullMonitorPanel ? 520 : isWorkspacePanel ? 480 : isMonitorToolPopout ? MONITOR_POPOUT_MIN_SIZE.height : undefined,
       x: record.bounds?.x,
       y: record.bounds?.y,
       title: record.title,
       show: false,
-      backgroundColor: isMonitorSurface ? '#00000000' : '#1A1A1A',
-      transparent: isMonitorSurface,
+      icon: resolveDevhubIconPath(__dirname),
+      frame: !usesPanelRenderer,
+      autoHideMenuBar: usesPanelRenderer,
+      backgroundColor: isMonitorSurface || usesPanelRenderer ? '#fff9ef' : '#1A1A1A',
+      transparent: false,
       resizable: true,
       hasShadow: true,
       ...(isMonitorSurface && process.platform === 'darwin' ? { vibrancy: 'sidebar' as const, visualEffectState: 'active' as const } : {}),
       webPreferences: {
         preload,
+        additionalArguments: isDevObservabilityEnabled() ? ['--enable-dev-obs'] : [],
         session: this.popoutSession,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
         webSecurity: true,
-        ...(isPortSurface ? {
-          images: false,
-          spellcheck: false,
-          v8CacheOptions: 'code' as const,
-          webgl: false
-        } : {})
+        ...(isPortSurface ? { spellcheck: false, v8CacheOptions: 'code' as const } : {})
       }
     }
     const window = new BrowserWindow(browserWindowOptions)
-    if (record.pinned || isPanelPopout) window.setAlwaysOnTop(true)
-    window.webContents.setWindowOpenHandler(details => {
-      void shell.openExternal(details.url)
-      return { action: 'deny' }
-    })
+    window.on('minimize', () => this.sendPopoutWindowState(record.windowId, true))
+    window.on('restore', () => this.sendPopoutWindowState(record.windowId, false))
+    if (usesPanelRenderer) window.setMenuBarVisibility(false)
+    if (record.alwaysOnTop ?? (record.pinned || isPanelPopout)) window.setAlwaysOnTop(true)
+    // Popout content never turns renderer-controlled window.open URLs into OS actions.
+    // File/editor/devhub navigation keeps using the existing typed preload bridges.
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-navigate', (event, url) => {
-      if (process.env.ELECTRON_RENDERER_URL && url.startsWith(process.env.ELECTRON_RENDERER_URL)) return
-      if (url.startsWith('file://')) return
+      if (this.isAllowedPopoutNavigation(record, url)) return
       event.preventDefault()
     })
-    // Robust show: in some environments (a dedicated session partition under the
-    // dev server, or a renderer that errors before first paint) `ready-to-show`
-    // never fires, which would leave the popout window permanently hidden — the
-    // "clicked detach, nothing happened" symptom. Show on EITHER `ready-to-show`
-    // or `did-finish-load`, guarded so we only show once.
+    // Full React panel popouts stay hidden until their first renderer heartbeat.
+    // Lightweight popouts can show after Electron finishes loading.
     let shown = false
     const showOnce = () => {
       if (shown) return
@@ -9844,34 +13335,436 @@ export class R8RuntimeService {
       window.show()
       window.focus()
     }
-    window.once('ready-to-show', () => showOnce())
-    window.webContents.once('did-finish-load', () => showOnce())
+    if (!usesPanelRenderer && !deferShowUntilContentReady) {
+      window.once('ready-to-show', () => showOnce())
+      window.webContents.once('did-finish-load', () => showOnce())
+    }
     window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
       console.error('[popout] did-fail-load', { windowId: record.windowId, surface: record.surface, errorCode, errorDescription, validatedURL })
+      this.rollbackPopoutContentReadyTransaction(
+        record.windowId,
+        new Error(`E_LOAD_FAILED:popout renderer ${errorCode} ${errorDescription}`)
+      )
     })
     window.webContents.on('render-process-gone', (_event, details) => {
       console.error('[popout] render-process-gone', { windowId: record.windowId, surface: record.surface, reason: details.reason, exitCode: details.exitCode })
+      this.rollbackPopoutContentReadyTransaction(
+        record.windowId,
+        new Error(`E_RENDERER_GONE:popout renderer ${details.reason}`)
+      )
     })
     return window
   }
 
-  private async loadPopoutWindow(window: BrowserWindow, record: PopoutRecord): Promise<void> {
-    const isPanelPopout = this.isPanelPopout(record)
-    const query: Record<string, string> = { r8Popout: record.windowId, surface: record.surface, target: String(record.targetId) }
-    if (isPanelPopout) query.r8PanelPopout = record.surface
+  private beginPopoutContentReadyTransaction(
+    record: PopoutRecord,
+    window: BrowserWindow,
+    autoCommit = true
+  ): PendingPopoutContentReadyTransaction {
+    if (!record.target || !record.presentationKey) throw new Error('E_UNRESOLVED:popout content-ready target')
+    const transactionId = randomUUID()
+    const nonce = randomUUID()
+    const handoffRevision = Math.max(1, record.createdAt)
+    const targetGeneration = createHash('sha256').update(record.presentationKey).digest('hex')
+    const handoffHash = this.createPopoutHandoffHash(
+      record,
+      handoffRevision,
+      record.presentationKey,
+      targetGeneration,
+      record.handoffState ?? null
+    )
+    const expiresAt = Date.now() + PANEL_POPOUT_RENDERER_READY_TIMEOUT_MS
+    let resolve!: () => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise
+      reject = rejectPromise
+    })
+    void promise.catch(() => undefined)
+    const timer = setTimeout(() => {
+      this.rollbackPopoutContentReadyTransaction(
+        record.windowId,
+        new Error('E_TIMEOUT:popout content-ready transaction')
+      )
+    }, PANEL_POPOUT_RENDERER_READY_TIMEOUT_MS)
+    timer.unref()
+    const transaction: PendingPopoutContentReadyTransaction = {
+      transactionId,
+      nonce,
+      windowId: record.windowId,
+      destinationWebContentsId: window.webContents.id,
+      destinationKind: 'browserwindow',
+      presentationKey: record.presentationKey,
+      target: record.target,
+      targetGeneration,
+      handoffRevision,
+      handoffHash,
+      handoffState: record.handoffState ?? null,
+      autoCommit,
+      expiresAt,
+      phase: 'preparing',
+      timer,
+      promise,
+      resolve,
+      reject
+    }
+    this.pendingPopoutContentReady.set(record.windowId, transaction)
+    return transaction
+  }
+
+  private beginMainRendererHandoffTransaction(
+    record: PopoutRecord,
+    handoffState: PopoutHandoffState
+  ): PendingPopoutContentReadyTransaction {
+    if (!record.target || !record.presentationKey) throw new Error('E_UNRESOLVED:popout local handoff target')
+    if (this.pendingPopoutContentReady.has(record.windowId)) throw new Error('E_BUSY:popout handoff transaction')
+    const mainWindow = this.getMainWindow()
+    if (!mainWindow || mainWindow.isDestroyed()) throw new Error('E_NOT_READY:main renderer unavailable')
+
+    const transactionId = randomUUID()
+    const nonce = randomUUID()
+    const handoffRevision = Math.max(1, Date.now())
+    const targetGeneration = createHash('sha256').update(record.presentationKey).digest('hex')
+    const handoffHash = this.createPopoutHandoffHash(
+      record,
+      handoffRevision,
+      record.presentationKey,
+      targetGeneration,
+      handoffState
+    )
+    const expiresAt = Date.now() + PANEL_POPOUT_RENDERER_READY_TIMEOUT_MS
+    let resolve!: () => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise
+      reject = rejectPromise
+    })
+    void promise.catch(() => undefined)
+    const timer = setTimeout(() => {
+      this.rollbackPopoutContentReadyTransaction(
+        record.windowId,
+        new Error('E_TIMEOUT:popout content-ready transaction')
+      )
+    }, PANEL_POPOUT_RENDERER_READY_TIMEOUT_MS)
+    timer.unref()
+    const transaction: PendingPopoutContentReadyTransaction = {
+      transactionId,
+      nonce,
+      windowId: record.windowId,
+      destinationWebContentsId: mainWindow.webContents.id,
+      destinationKind: 'main-renderer',
+      presentationKey: record.presentationKey,
+      target: record.target,
+      targetGeneration,
+      handoffRevision,
+      handoffHash,
+      handoffState,
+      autoCommit: false,
+      expiresAt,
+      phase: 'preparing',
+      timer,
+      promise,
+      resolve,
+      reject
+    }
+    this.pendingPopoutContentReady.set(record.windowId, transaction)
+    try {
+      mainWindow.webContents.send('popout:bridge-message', popoutBridgeMessageSchema.parse({
+        windowId: record.windowId,
+        type: 'handoff-prepare',
+        transactionId,
+        nonce,
+        handoffRevision,
+        handoffHash,
+        target: record.target,
+        handoffState,
+        bounds: record.bounds,
+        pinned: record.pinned
+      }))
+    } catch (error) {
+      this.rollbackPopoutContentReadyTransaction(record.windowId, error)
+      throw error
+    }
+    return transaction
+  }
+
+  private createPopoutHandoffHash(
+    record: PopoutRecord,
+    handoffRevision: number,
+    presentationKey: string,
+    targetGeneration: string,
+    handoffState: PopoutHandoffState | null
+  ): string {
+    return createHash('sha256').update(JSON.stringify({
+      schemaVersion: POPOUT_HANDOFF_SCHEMA_VERSION,
+      handoffRevision,
+      presentationKey,
+      targetGeneration,
+      route: record.route,
+      bounds: record.bounds,
+      pinned: record.pinned,
+      handoffState
+    })).digest('hex')
+  }
+
+  private assertPopoutHandoffSourceCurrent(transaction: PendingPopoutContentReadyTransaction): PopoutRecord {
+    const existing = this.listPopouts().find(popout => popout.windowId === transaction.windowId)
+    if (!existing || existing.mode !== 'browserwindow') {
+      throw new Error('E_NOT_FOUND:popout handoff source')
+    }
+    const currentHandoffHash = this.createPopoutHandoffHash(
+      existing,
+      transaction.handoffRevision,
+      transaction.presentationKey,
+      transaction.targetGeneration,
+      transaction.handoffState
+    )
+    if (currentHandoffHash !== transaction.handoffHash) {
+      throw new Error('E_STALE:popout source state changed during handoff')
+    }
+    const currentTarget = this.resolveAndValidatePopoutTarget({
+      surface: existing.surface,
+      targetId: existing.targetId,
+      target: existing.target
+    })
+    if (transaction.handoffState?.kind === 'drawer' && transaction.handoffState.detailSelection) {
+      this.resolveAndValidatePopoutTarget({
+        surface: transaction.handoffState.detailSelection.target.kind,
+        targetId: serializePopoutLegacyTargetId(transaction.handoffState.detailSelection.target),
+        target: transaction.handoffState.detailSelection.target
+      })
+    }
+    const presentationKey = createPopoutPresentationKey(existing.surface, currentTarget)
+    const targetGeneration = createHash('sha256').update(presentationKey).digest('hex')
+    if (presentationKey !== transaction.presentationKey || targetGeneration !== transaction.targetGeneration) {
+      throw new Error('E_STALE:popout content-ready target generation')
+    }
+    return existing
+  }
+
+  private assertMainRendererHandoffDestinationCurrent(transaction: PendingPopoutContentReadyTransaction): void {
+    if (
+      transaction.destinationKind !== 'main-renderer'
+      || transaction.phase !== 'destination-ready'
+      || !this.isMainRendererSender(transaction.destinationWebContentsId)
+    ) {
+      throw new Error('E_STALE:main renderer changed during handoff')
+    }
+    if (transaction.handoffState?.kind === 'drawer') {
+      const prepared = transaction.handoffState.state
+      const current = this.getDrawerState().find(state => state.slot === prepared.slot)
+      if (JSON.stringify(current) !== JSON.stringify(prepared)) {
+        throw new Error('E_STALE:drawer destination changed during handoff')
+      }
+    }
+  }
+
+  private rollbackPopoutContentReadyTransaction(windowId: string, reason: unknown): boolean {
+    const transaction = this.pendingPopoutContentReady.get(windowId)
+    if (!transaction) return false
+    if (transaction.destinationKind === 'main-renderer' && transaction.phase === 'source-closing') {
+      this.commitMainRendererHandoffTransaction(transaction)
+      return true
+    }
+    clearTimeout(transaction.timer)
+    this.pendingPopoutContentReady.delete(windowId)
+    transaction.phase = 'rolled-back'
+    if (transaction.destinationKind === 'main-renderer') this.sendMainRendererHandoffRollback(transaction)
+    transaction.reject(reason instanceof Error ? reason : new Error(String(reason)))
+    return true
+  }
+
+  private sendMainRendererHandoffRollback(transaction: PendingPopoutContentReadyTransaction): void {
+    const mainWindow = this.getMainWindow()
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    try {
+      mainWindow.webContents.send('popout:bridge-message', popoutBridgeMessageSchema.parse({
+        windowId: transaction.windowId,
+        type: 'handoff-rollback',
+        transactionId: transaction.transactionId,
+        nonce: transaction.nonce,
+        handoffRevision: transaction.handoffRevision,
+        handoffHash: transaction.handoffHash
+      }))
+    } catch (error) {
+      console.warn('[popout] local handoff rollback delivery failed', error)
+    }
+  }
+
+  private sendMainRendererHandoffCommit(transaction: PendingPopoutContentReadyTransaction): void {
+    const mainWindow = this.getMainWindow()
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    try {
+      mainWindow.webContents.send('popout:bridge-message', popoutBridgeMessageSchema.parse({
+        windowId: transaction.windowId,
+        type: 'handoff-commit',
+        transactionId: transaction.transactionId,
+        nonce: transaction.nonce,
+        handoffRevision: transaction.handoffRevision,
+        handoffHash: transaction.handoffHash
+      }))
+    } catch (error) {
+      console.warn('[popout] local handoff commit delivery failed', error)
+    }
+  }
+
+  private commitMainRendererHandoffTransaction(transaction: PendingPopoutContentReadyTransaction): PopoutRecord | null {
+    if (transaction.destinationKind === 'main-renderer' && transaction.phase === 'committed') {
+      return null
+    }
+    if (
+      transaction.destinationKind !== 'main-renderer'
+      || (transaction.phase !== 'destination-ready' && transaction.phase !== 'source-closing')
+      || this.pendingPopoutContentReady.get(transaction.windowId) !== transaction
+    ) {
+      throw new Error('E_STALE:popout local handoff transaction')
+    }
+    clearTimeout(transaction.timer)
+    this.pendingPopoutContentReady.delete(transaction.windowId)
+    transaction.phase = 'committed'
+    this.sendMainRendererHandoffCommit(transaction)
+    return null
+  }
+
+  private async closeMainRendererHandoffSourceAndConfirm(
+    transaction: PendingPopoutContentReadyTransaction
+  ): Promise<boolean> {
+    transaction.phase = 'source-closing'
+    try {
+      const closed = await this.closePopoutWindowAndConfirm(transaction.windowId)
+      if (!closed && transaction.phase === 'source-closing') transaction.phase = 'destination-ready'
+      return closed
+    } catch (error) {
+      if (transaction.phase === 'source-closing') transaction.phase = 'destination-ready'
+      throw error
+    }
+  }
+
+  private commitBrowserWindowContentReadyTransaction(transaction: PendingPopoutContentReadyTransaction): void {
+    if (
+      transaction.destinationKind !== 'browserwindow'
+      || transaction.phase !== 'destination-ready'
+      || this.pendingPopoutContentReady.get(transaction.windowId) !== transaction
+      || !this.isPopoutContentReadyDestinationLive(transaction)
+    ) {
+      throw new Error('E_STALE:popout content-ready transaction')
+    }
+    transaction.phase = 'committing'
+    clearTimeout(transaction.timer)
+    this.pendingPopoutContentReady.delete(transaction.windowId)
+    this.committedPopoutContentReady.set(transaction.windowId, {
+      transactionId: transaction.transactionId,
+      nonce: transaction.nonce,
+      handoffRevision: transaction.handoffRevision,
+      handoffHash: transaction.handoffHash
+    })
+    transaction.phase = 'committed'
+  }
+
+  private isPopoutContentReadyDestinationLive(transaction: PendingPopoutContentReadyTransaction): boolean {
+    const record = this.listPopouts().find(popout => popout.windowId === transaction.windowId)
+    const destination = this.popoutWindows.get(transaction.windowId)
+    return Boolean(
+      record
+      && record.mode === 'browserwindow'
+      && record.bridgeState === 'connected'
+      && destination
+      && !destination.isDestroyed()
+      && destination.webContents.id === transaction.destinationWebContentsId
+    )
+  }
+
+  private closePopoutWindowAndConfirm(windowId: string): Promise<boolean> {
+    const popoutWindow = this.popoutWindows.get(windowId)
+    if (!popoutWindow || popoutWindow.isDestroyed()) {
+      return Promise.resolve(this.listPopouts().find(popout => popout.windowId === windowId)?.bridgeState === 'closed')
+    }
+
+    return new Promise(resolvePromise => {
+      let settled = false
+      const onClose = (event: { defaultPrevented: boolean }) => {
+        queueMicrotask(() => {
+          if (!settled && event.defaultPrevented) finish(false)
+        })
+      }
+      const onClosed = () => finish(true)
+      const finish = (closed: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        popoutWindow.removeListener('close', onClose)
+        popoutWindow.removeListener('closed', onClosed)
+        resolvePromise(closed)
+      }
+      popoutWindow.on('close', onClose)
+      popoutWindow.on('closed', onClosed)
+      const timer = setTimeout(() => finish(popoutWindow.isDestroyed()), 2_000)
+      timer.unref()
+      const result = this.closePopout({ windowId })
+      if (result.closed) finish(true)
+    })
+  }
+
+  private async loadPopoutWindow(
+    window: BrowserWindow,
+    record: PopoutRecord,
+    transaction: PendingPopoutContentReadyTransaction | null = null
+  ): Promise<void> {
+    const panelRendererSurface = this.panelRendererSurface(record)
+    const query: Record<string, string> = { r8Popout: record.windowId, surface: record.surface }
+    if (this.isMonitorToolPopout(record)) {
+      query.target = String(record.targetId)
+      const routeLayout = new URL(record.route, 'https://devhub.invalid').searchParams.get('layout')
+      const layout = monitorPopoutLayoutSchema.safeParse(this.getMonitorPopoutLayouts()[record.windowId] ?? routeLayout)
+      if (layout.success) query.r8MonitorLayout = layout.data
+    }
+    if (panelRendererSurface) {
+      query.r8PanelPopout = panelRendererSurface
+      query.r8PopoutAlwaysOnTop = String(record.alwaysOnTop ?? (record.pinned || this.isPanelPopout(record)))
+    }
+    if (transaction) {
+      query.r8HandoffTransaction = transaction.transactionId
+      query.r8HandoffNonce = transaction.nonce
+      query.r8HandoffRevision = String(transaction.handoffRevision)
+      query.r8HandoffHash = transaction.handoffHash
+    }
     try {
       if (process.env.ELECTRON_RENDERER_URL) {
-        const entry = isPanelPopout ? 'index.html' : this.isMonitorToolPopout(record) ? 'monitor-popout.html' : this.isMonitorWindow(record) ? 'monitor.html' : 'port-popout.html'
+        const entry = this.popoutRendererEntry(record)
         const url = new URL(entry, `${process.env.ELECTRON_RENDERER_URL}/`)
         for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
         await window.loadURL(url.toString())
         return
       }
-      const rendererEntry = isPanelPopout ? '../renderer/index.html' : this.isMonitorToolPopout(record) ? '../renderer/monitor-popout.html' : this.isMonitorWindow(record) ? '../renderer/monitor.html' : '../renderer/port-popout.html'
+      const rendererEntry = `../renderer/${this.popoutRendererEntry(record)}`
       await window.loadFile(join(__dirname, rendererEntry), { query })
     } catch (error) {
-      console.error('[popout] loadPopoutWindow failed', { windowId: record.windowId, surface: record.surface, targetId: record.targetId, dev: Boolean(process.env.ELECTRON_RENDERER_URL) }, error)
+      console.error('[popout] loadPopoutWindow failed', { windowId: record.windowId, surface: record.surface, dev: Boolean(process.env.ELECTRON_RENDERER_URL) }, error)
       throw error
+    }
+  }
+
+  private popoutRendererEntry(record: PopoutRecord): string {
+    if (this.panelRendererSurface(record)) return 'index.html'
+    if (this.isMonitorToolPopout(record)) return 'monitor-popout.html'
+    if (this.isMonitorWindow(record)) return 'monitor.html'
+    throw new Error(`E_VALIDATION:unsupported popout renderer:${record.surface}`)
+  }
+
+  private isAllowedPopoutNavigation(record: PopoutRecord, rawUrl: string): boolean {
+    try {
+      const requested = new URL(rawUrl)
+      const entry = this.popoutRendererEntry(record)
+      if (process.env.ELECTRON_RENDERER_URL) {
+        const allowed = new URL(entry, `${process.env.ELECTRON_RENDERER_URL}/`)
+        return requested.origin === allowed.origin && requested.pathname === allowed.pathname
+      }
+      const allowed = pathToFileURL(join(__dirname, `../renderer/${entry}`))
+      return requested.protocol === 'file:'
+        && requested.host === allowed.host
+        && requested.pathname === allowed.pathname
+    } catch {
+      return false
     }
   }
 
@@ -9889,20 +13782,147 @@ export class R8RuntimeService {
     return PANEL_POPOUT_SURFACES.has(record.surface)
   }
 
-  private updatePopoutBridgeState(windowId: string, bridgeState: PopoutRecord['bridgeState']): void {
-    this.store.set('popouts', this.listPopouts().map(popout => (
-      popout.windowId === windowId ? { ...popout, bridgeState } : popout
-    )))
+  private panelRendererSurface(record: PopoutRecord): string | null {
+    if (record.surface === 'port') return 'port-detail'
+    return this.isPanelPopout(record) ? record.surface : null
+  }
+
+  private clearPanelPopoutReadyTimer(windowId: string): void {
+    const timer = this.panelPopoutReadyTimers.get(windowId)
+    if (timer) clearTimeout(timer)
+    this.panelPopoutReadyTimers.delete(windowId)
+  }
+
+  private armPanelPopoutReadyTimeout(windowId: string): void {
+    this.clearPanelPopoutReadyTimer(windowId)
+    const timer = setTimeout(() => {
+      this.panelPopoutReadyTimers.delete(windowId)
+      const record = this.listPopouts().find(popout => popout.windowId === windowId)
+      if (!record || record.bridgeState !== 'pending') return
+      console.error('[popout] renderer readiness timed out', {
+        windowId,
+        surface: record.surface
+      })
+      this.closePopout({ windowId })
+    }, PANEL_POPOUT_RENDERER_READY_TIMEOUT_MS)
+    timer.unref()
+    this.panelPopoutReadyTimers.set(windowId, timer)
+  }
+
+  private bindPopoutWindowLifecycle(windowId: string, popoutWindow: BrowserWindow): void {
+    let pendingManualMoveBounds: Rectangle | null = null
+    let pendingManualResizeBounds: Rectangle | null = null
+    const persistBounds = (bounds: Rectangle | null) => {
+      if (
+        popoutWindow.isDestroyed()
+        || popoutWindow.isMinimized()
+        || popoutWindow.isMaximized()
+      ) return
+      this.persistPopoutBoundsRecord(windowId, this.normalizePopoutBounds(bounds ?? popoutWindow.getBounds()))
+    }
+    popoutWindow.on('will-move', (_event, bounds) => {
+      pendingManualMoveBounds = bounds
+    })
+    popoutWindow.on('will-resize', (_event, bounds) => {
+      pendingManualResizeBounds = bounds
+    })
+    popoutWindow.on('moved', () => {
+      if (!pendingManualMoveBounds && process.platform !== 'linux') return
+      const bounds = pendingManualMoveBounds
+      pendingManualMoveBounds = null
+      persistBounds(bounds)
+    })
+    popoutWindow.on('resized', () => {
+      if (!pendingManualResizeBounds && process.platform !== 'linux') return
+      const bounds = pendingManualResizeBounds
+      pendingManualResizeBounds = null
+      persistBounds(bounds)
+    })
+    popoutWindow.once('closed', () => {
+      this.finalizePopoutClosed(
+        windowId,
+        popoutWindow,
+        this.closingPopoutRequests.get(windowId) ?? Date.now()
+      )
+    })
+  }
+
+  private finalizePopoutClosed(windowId: string, popoutWindow: BrowserWindow | null, closedAt: number): void {
+    const mappedWindow = this.popoutWindows.get(windowId)
+    if (mappedWindow && popoutWindow && mappedWindow !== popoutWindow) return
+
+    const transaction = this.pendingPopoutContentReady.get(windowId)
+    if (!(
+      transaction?.destinationKind === 'main-renderer'
+      && (transaction.phase === 'destination-ready' || transaction.phase === 'source-closing')
+    )) {
+      this.rollbackPopoutContentReadyTransaction(
+        windowId,
+        new Error('E_CLOSED:popout content-ready destination')
+      )
+    }
+    const popouts = this.listPopouts()
+    const existingPopout = popouts.find(popout => popout.windowId === windowId) ?? null
+    this.scheduleClosedPopoutRssReleaseCheck(existingPopout, popoutWindow)
+    this.closingPopoutRssBaselines.delete(windowId)
+    this.clearPanelPopoutReadyTimer(windowId)
+    this.closingPopoutRequests.delete(windowId)
+    this.committedPopoutContentReady.delete(windowId)
+    this.popoutWindows.delete(windowId)
+    this.livePopoutRecords.delete(windowId)
+    this.livePopoutHeartbeatAt.delete(windowId)
+    if (existingPopout && this.isMonitorToolPopout(existingPopout)) {
+      this.deleteMonitorPopoutLayout(windowId)
+    }
+    if (existingPopout && existingPopout.bridgeState !== 'closed') {
+      const closedPopout = browserPopoutSchema.parse({
+        ...existingPopout,
+        bridgeState: 'closed',
+        closedAt
+      })
+      this.setPopoutRecords(popouts.map(popout => popout.windowId === windowId ? closedPopout : popout))
+    }
+    this.syncPopoutRssMonitor()
+  }
+
+  private sanitizeStoredPopoutRecords(): void {
+    const stored = this.store.get('popouts', [])
+    if (!Array.isArray(stored)) {
+      this.store.set('popouts', [])
+      return
+    }
+    const sanitized = stored.flatMap(item => {
+      const parsed = parseSupportedBrowserPopoutRecord(item)
+      return parsed ? [sanitizeBrowserPopoutForPersistence(parsed)] : []
+    })
+    if (JSON.stringify(stored) !== JSON.stringify(sanitized)) this.store.set('popouts', sanitized)
+  }
+
+  private setPopoutRecords(records: PopoutRecord[]): void {
+    const supportedRecords = records.filter(isSupportedBrowserPopoutRecord)
+    let closedToDrop = Math.max(
+      0,
+      supportedRecords.reduce((count, record) => count + (record.bridgeState === 'closed' ? 1 : 0), 0)
+        - CLOSED_POPOUT_RECORD_LIMIT
+    )
+    const retained = supportedRecords.filter(record => {
+      if (record.bridgeState !== 'closed' || closedToDrop === 0) return true
+      closedToDrop -= 1
+      return false
+    })
+    this.runtimePopoutRecords.clear()
+    for (const record of retained) this.runtimePopoutRecords.set(record.windowId, browserPopoutSchema.parse(record))
+    this.store.set('popouts', retained.map(sanitizeBrowserPopoutForPersistence))
   }
 
   private upsertPopoutRecord(record: PopoutRecord): void {
     const popouts = this.listPopouts().filter(popout => popout.windowId !== record.windowId)
     popouts.push(browserPopoutSchema.parse(record))
-    this.store.set('popouts', popouts)
+    this.setPopoutRecords(popouts)
   }
 
   private touchPopoutInteraction(windowId: string, interactedAt = Date.now()): void {
-    this.store.set('popouts', this.listPopouts().map(popout => (
+    this.setPopoutRecords(this.listPopouts().map(popout => (
       popout.windowId === windowId
         ? browserPopoutSchema.parse({ ...popout, lastInteractedAt: Math.max(0, Math.round(interactedAt)) })
         : popout
@@ -9917,14 +13937,14 @@ export class R8RuntimeService {
     const closeHandler = () => {
       this.closeUnpinnedPopoutsForMainWindowClose()
     }
-    mainWindow.on('close', closeHandler)
+    mainWindow.on('closed', closeHandler)
     this.mainWindowCloseDetach = () => {
       if (typeof mainWindow.off === 'function') {
-        mainWindow.off('close', closeHandler)
+        mainWindow.off('closed', closeHandler)
         return
       }
       if (typeof mainWindow.removeListener === 'function') {
-        mainWindow.removeListener('close', closeHandler)
+        mainWindow.removeListener('closed', closeHandler)
       }
     }
   }
@@ -10048,9 +14068,25 @@ export class R8RuntimeService {
   private focusPopoutWindow(windowId: string): boolean {
     const window = this.popoutWindows.get(windowId)
     if (!window || window.isDestroyed()) return false
+    const record = this.listPopouts().find(popout => popout.windowId === windowId)
+    if (record && record.bridgeState !== 'connected') return false
+    const wasMinimized = window.isMinimized()
+    if (wasMinimized) window.restore()
     window.show()
     window.focus()
+    if (!wasMinimized) this.sendPopoutWindowState(windowId, false)
     return true
+  }
+
+  private sendPopoutWindowState(windowId: string, minimized: boolean): void {
+    const window = this.popoutWindows.get(windowId)
+    if (!window || window.isDestroyed()) return
+    window.webContents.send('popout:bridge-message', popoutBridgeMessageSchema.parse({
+      windowId,
+      type: 'sync',
+      key: 'window-state',
+      value: { minimized }
+    }))
   }
 
   private buildMonitorCard(
@@ -10305,6 +14341,7 @@ export class R8RuntimeService {
       timeout: record.restartCommand.timeoutMs,
       windowsHide: true
     })
+    this.holdResidentResourceUntilClose(child)
     this.claudeStreamJsonRestartChildren.set(record.requestId, child)
     child.stdin.on('error', () => undefined)
     child.stdin.end()
@@ -10514,13 +14551,30 @@ export class R8RuntimeService {
   private emitMonitorPopoutSnapshotStream(snapshot: MonitorSnapshot): void {
     if (!this.isFeatureEnabled('R8.C.monitor.popout')) return
     const cardsByTool = new Map(snapshot.cards.map(card => [card.tool, card] as const))
+    const layouts = this.getMonitorPopoutLayouts()
     const toolSet = new Set<string>(MONITOR_TOOLS)
     for (const popout of this.listPopouts().filter(item => item.surface === 'monitor' && typeof item.targetId === 'string' && toolSet.has(item.targetId))) {
       const window = this.popoutWindows.get(popout.windowId)
       if (!window || window.isDestroyed()) continue
       const card = cardsByTool.get(monitorToolSchema.parse(popout.targetId))
-      if (card) window.webContents.send('monitor:popout-snapshot-stream', card)
+      if (card) {
+        window.webContents.send('monitor:popout-snapshot-stream', monitorPopoutSnapshotStreamSchema.parse({
+          ...card,
+          windowId: popout.windowId,
+          miniLayout: layouts[popout.windowId] ?? 'compact'
+        }))
+      }
     }
+  }
+
+  private listMonitorPopoutEntries(): Array<{ popout: PopoutRecord; tool: MonitorTool; layout: MonitorPopoutLayout }> {
+    const layouts = this.getMonitorPopoutLayouts()
+    const toolSet = new Set<string>(MONITOR_TOOLS)
+    return this.listPopouts().flatMap(popout => {
+      const layout = layouts[popout.windowId]
+      if (popout.surface !== 'monitor' || typeof popout.targetId !== 'string' || !toolSet.has(popout.targetId) || !layout) return []
+      return [{ popout, tool: monitorToolSchema.parse(popout.targetId), layout }]
+    })
   }
 
   private getMonitorPopoutLayouts(): Partial<Record<string, MonitorPopoutLayout>> {
@@ -10550,7 +14604,35 @@ export class R8RuntimeService {
   }
 
   private listCliEvents(): CliOutputEvent[] {
+    return [...this.readPersistedCliEvents(), ...this.pendingCsvCliEvents].slice(-500)
+  }
+
+  private readPersistedCliEvents(): CliOutputEvent[] {
     return asArray(this.store.get('cliEvents', []), item => cliOutputEventSchema.parse(item))
+  }
+
+  private queueCsvCliEventPersistence(event: CliOutputEvent): void {
+    this.pendingCsvCliEvents.push(event)
+    if (this.pendingCsvCliEvents.length >= 100) {
+      this.persistCliEvents([])
+      return
+    }
+    if (this.csvCliEventFlushTimer) return
+    this.csvCliEventFlushTimer = setTimeout(() => {
+      this.csvCliEventFlushTimer = null
+      this.persistCliEvents([])
+    }, 250)
+    this.csvCliEventFlushTimer.unref()
+  }
+
+  private persistCliEvents(events: readonly CliOutputEvent[]): void {
+    if (this.csvCliEventFlushTimer) {
+      clearTimeout(this.csvCliEventFlushTimer)
+      this.csvCliEventFlushTimer = null
+    }
+    const pending = this.pendingCsvCliEvents.splice(0)
+    if (pending.length === 0 && events.length === 0) return
+    this.store.set('cliEvents', [...this.readPersistedCliEvents(), ...pending, ...events].slice(-500))
   }
 
   private resolveParserStrategy(inputStrategy: unknown, chunk: string): ParserStrategy {
@@ -10563,6 +14645,12 @@ export class R8RuntimeService {
 
   private parseToolName(value: unknown): R8ToolName {
     return typeof value === 'string' && value in TOOL_DETECT_COMMANDS ? value as R8ToolName : 'codex'
+  }
+
+  // source: 0602/01-spec §3.1 — antigravity (agy) now has a real registered CLI parser
+  // (AntigravityParser, stricter §3.3 rules). Map it to its own parser, not 'unknown'.
+  private toCliParserTool(tool: R8ToolName): CliToolName {
+    return tool
   }
 
   private parseShimTool(value: unknown): ShimTool {
@@ -10635,7 +14723,15 @@ export class R8RuntimeService {
       join(userDataRoot, 'devhub-r8-runtime.json'),
       auditLogger.getAuditLogPath(),
       join(userDataRoot, 'tasks'),
-      join(userDataRoot, 'feedback')
+      join(userDataRoot, 'feedback'),
+      // source: 0602/05-spec §5.5 — F4 TabSession table travels with the store-snapshot. Under the
+      // PRIMARY (sqlite) backend the session table lives in tab-sessions.sqlite3 (+ WAL/SHM), which the
+      // electron-store fallback keys (in devhub-r8-runtime.json) do NOT cover; include all three so the
+      // session table is captured in spec-34 / pre-recovery snapshots regardless of active backend
+      // (task-state non-degradable, Q-21.B.2).
+      join(userDataRoot, 'tab-sessions.sqlite3'),
+      join(userDataRoot, 'tab-sessions.sqlite3-wal'),
+      join(userDataRoot, 'tab-sessions.sqlite3-shm')
     ].filter(path => existsSync(path))
   }
 
@@ -10743,7 +14839,9 @@ export class R8RuntimeService {
     tool: R8ToolName,
     detectStrategy: ToolDetectResult['detectStrategy']
   ): Promise<Omit<ToolDetectResult, 'recommendedParser' | 'capabilities'>> {
+    this.requireCliDetectionEnabled()
     const resolved = await this.resolveCliExecutable(command, detectStrategy === 'user-override')
+    this.requireCliDetectionEnabled()
     if (!resolved.command) {
       const message = resolved.errors[0] ?? `CLI command not found: ${command}`
       return { tool, found: false, version: null, path: null, detectStrategy: 'not-found', errors: resolved.errors, error: message, checkedAt, detectedAt: checkedAt }
@@ -10751,6 +14849,7 @@ export class R8RuntimeService {
 
     try {
       const { execa } = await import('execa')
+      this.requireCliDetectionEnabled()
       let timedOut = false
       const subprocess = execa(resolved.command, args, {
         cleanup: true,
@@ -10766,6 +14865,7 @@ export class R8RuntimeService {
       }, CLI_VERSION_PROBE_TIMEOUT_MS)
       timeout.unref?.()
       const probe = await subprocess.finally(() => clearTimeout(timeout))
+      this.requireCliDetectionEnabled()
       const output = `${probe.stdout ?? ''}${probe.stderr ? `\n${probe.stderr}` : ''}`.trim()
       if (probe.failed || timedOut) {
         const message = timedOut
@@ -10785,6 +14885,8 @@ export class R8RuntimeService {
         detectedAt: checkedAt
       }
     } catch (error) {
+      if (this.isCliDetectionDisabledError(error)) throw error
+      this.requireCliDetectionEnabled()
       const message = error instanceof Error ? error.message : String(error)
       if (this.isExecaAbortSignalInteropError(message)) {
         return this.execFileVersionProbeFallback(resolved.command, args, checkedAt, tool, detectStrategy)
@@ -10805,6 +14907,7 @@ export class R8RuntimeService {
     detectStrategy: ToolDetectResult['detectStrategy']
   ): Promise<Omit<ToolDetectResult, 'recommendedParser' | 'capabilities'>> {
     return new Promise(resolveProbe => {
+      this.requireCliDetectionEnabled()
       execFile(command, args, { timeout: CLI_VERSION_PROBE_TIMEOUT_MS, windowsHide: true, shell: false }, (error, stdout, stderr) => {
         const output = `${stdout ?? ''}${stderr ? `\n${stderr}` : ''}`.trim()
         if (error) {
@@ -11118,7 +15221,7 @@ export class R8RuntimeService {
     if (!this.isRecordingSessionUuid(transition.sessionId)) return
     const task = this.findTaskForTransition(transition)
     if (!task || task.recordingId || this.taskRecordingStartPromises.has(task.runId)) return
-    const promise = this.recordingEngine.start(this.applyRecordingStreamFlags({
+    const request = this.applyRecordingStreamFlags({
       sessionId: transition.sessionId,
       taskId: task.taskId ?? task.row.id,
       cwd: task.row.cwd ?? process.cwd(),
@@ -11126,7 +15229,8 @@ export class R8RuntimeService {
       label: `Task queue recording: ${task.taskId ?? task.row.id}`,
       source: 'csv-batch',
       confirmedBy: 'task-queue'
-    }))
+    })
+    const promise = this.holdResidentOperation(() => this.recordingEngine.start(request))
       .then(manifest => {
         this.taskQueue.attachRecording({ runId: task.runId, recordingId: manifest.recordingId })
         auditLogger.log('recording:task-auto-start', {
@@ -11356,14 +15460,273 @@ export class R8RuntimeService {
   private getWatchdogActionExecutor(): WatchdogActionExecutor {
     if (!this.watchdogActionExecutor) {
       this.watchdogActionExecutor = new WatchdogActionExecutor({
+        validateProcessIdentity: target => this.probeWatchdogProcessIdentity(target),
         listTasks: () => this.listTasks(),
         completeTaskRun: input => this.completeTaskRun(input),
         markTaskAwaitingHuman: input => this.markTaskAwaitingHuman(input),
         executeInject: input => this.executeInject(input),
-        emitNotification: input => this.emitNotification(input)
+        executeManagedRequestContinue: async ({ instance, managedSessionId, processStartedAt, text }) => {
+          const actionId = randomUUID()
+          const session = this.requestContinueManagedSession(instance, { managedSessionId, processStartedAt })
+          if (!session) {
+            auditLogger.log('request-continue:managed-write', {
+              actionId,
+              managedSessionId,
+              instanceId: instance.instanceId,
+              pid: instance.pid
+            }, 'refused', 'E_MANAGED_TERMINAL_GENERATION_CHANGED')
+            return { actionId, success: false, error: 'E_MANAGED_TERMINAL_GENERATION_CHANGED' }
+          }
+          const result = this.managedTerminalService.write({
+            sessionId: session.id,
+            data: `${text}\r`
+          })
+          auditLogger.log('request-continue:managed-write', {
+            actionId,
+            managedSessionId: session.id,
+            instanceId: instance.instanceId,
+            pid: instance.pid,
+            characters: text.length
+          }, result.ok ? 'success' : 'error', result.ok ? undefined : result.error)
+          return {
+            actionId,
+            success: result.ok,
+            error: result.ok ? null : result.error ?? 'E_MANAGED_TERMINAL_WRITE_FAILED'
+          }
+        },
+        emitNotification: input => this.emitNotification(input),
+        // source: 0602/01-spec §3.8 / research/02 §5 — request-continue policy. Default OFF: returns
+        // enabled:false so the watchdog restart-resume path stays byte-identical ('continue'). This is
+        // only a cheap pre-check; the authoritative SAFETY decision is evaluateRequestContinueGate.
+        getRequestContinuePolicy: ({ instance, task, armState }) => {
+          const enabled = this.isFeatureEnabled('R9.F1.requestContinue')
+          const config = this.getRequestContinueConfig()
+          const taskKey = this.requestContinueTaskKey(instance, task)
+          const binding = this.requestContinueArmBindings.get(taskKey)
+          const snapshot = this.requestContinueScheduler.snapshot(taskKey)
+          const managedSession = binding && snapshot
+            ? this.requestContinueManagedSession(instance, binding)
+            : null
+          if ((binding || snapshot) && !managedSession) {
+            this.requestContinueArmBindings.delete(taskKey)
+            this.requestContinueScheduler.disarm(taskKey, 'managed-terminal-generation-changed')
+          }
+          return {
+            enabled: enabled
+              && config.enabled
+              && managedSession !== null
+              && snapshot?.armState === armState
+              && config.armOn.includes(armState),
+            text: config.text,
+            armOn: config.armOn,
+            cooldownReady: !this.requestContinueScheduler.isCoolingDown(taskKey),
+            nudgesRemaining: (snapshot?.gaveUp ?? false) === false && (snapshot?.nudgeCount ?? 0) < config.maxNudgesPerTask
+          }
+        },
+        // source: 0602/01-spec §3.8 ①②③④ + §7 + §9 — LIVE safety gate before any auto-inject. Reads the
+        // owned managed-PTY tail and drives the scheduler ARMED->RECOVERING->INJECTING through the SIX
+        // gates (spinner / CPU / content-busy / stall-pattern / idle re-sample / countdown). Returns
+        // pass:true ONLY when the scheduler legally reaches INJECTING; any veto (e.g. a braille spinner
+        // in the live tail, or no stall pattern) => pass:false => the watchdog SKIPs. Heartbeat-stall
+        // detection alone is NOT sufficient: an instance can be working while its heartbeat lapses.
+        evaluateRequestContinueGate: async ({ instance, task, armState }) => {
+          const enabled = this.isFeatureEnabled('R9.F1.requestContinue')
+          const config = this.getRequestContinueConfig()
+          if (!enabled || !config.enabled || !config.armOn.includes(armState)) {
+            return { pass: false, vetoGate: 'flag-off' }
+          }
+          const taskKey = this.requestContinueTaskKey(instance, task)
+          const binding = this.requestContinueArmBindings.get(taskKey)
+          const armed = this.requestContinueScheduler.snapshot(taskKey)
+          if (!binding || !armed || armed.armState !== armState) {
+            return { pass: false, vetoGate: 'not-armed' }
+          }
+          const managedSession = this.requestContinueManagedSession(instance, binding)
+          if (!managedSession) {
+            this.requestContinueArmBindings.delete(taskKey)
+            this.requestContinueScheduler.disarm(taskKey, 'managed-terminal-generation-changed')
+            return { pass: false, vetoGate: 'managed-terminal-generation-changed' }
+          }
+          const gateInputs = await this.buildRequestContinueGateInputs(instance, config, managedSession.id)
+          // SAFETY (§9): when the live read-screen is unavailable we cannot confirm the instance is NOT
+          // working (no spinner visibility) nor that it is a genuine stall target -> conservatively SKIP.
+          // Auto-injecting blind on heartbeat-stall alone is exactly the 'never interrupt a working
+          // instance' violation; degrade to no-inject rather than guess.
+          if (!gateInputs.readAvailable) {
+            this.emitRequestContinueSchedulerState(taskKey)
+            return { pass: false, vetoGate: 'read-unavailable' }
+          }
+          const transition = this.requestContinueScheduler.evaluateForInject(taskKey, gateInputs)
+          this.emitRequestContinueSchedulerState(taskKey)
+          if (transition.kind !== 'inject') {
+            const veto = transition.kind === 'veto' ? transition.gate : transition.kind
+            return { pass: false, vetoGate: veto }
+          }
+          // Gate ⑥: a user-cancellable countdown precedes EVERY injection. ESC (disarm) aborts it.
+          const countdown = await this.runRequestContinueCountdown(taskKey)
+          if (countdown.cancelled) return { pass: false, vetoGate: 'countdown-cancelled' }
+          const currentSession = this.requestContinueManagedSession(instance, {
+            managedSessionId: binding.managedSessionId,
+            processStartedAt: binding.processStartedAt
+          })
+          if (!currentSession) {
+            this.requestContinueArmBindings.delete(taskKey)
+            this.requestContinueScheduler.disarm(taskKey, 'managed-terminal-generation-changed')
+            this.emitRequestContinueSchedulerState(taskKey)
+            return { pass: false, vetoGate: 'managed-terminal-generation-changed' }
+          }
+          return {
+            pass: true,
+            vetoGate: null,
+            managedSessionId: currentSession.id,
+            processStartedAt: currentSession.processStartedAt
+          }
+        },
+        recordRequestContinueNudge: ({ instance, task, success }) => {
+          const taskKey = this.requestContinueTaskKey(instance, task)
+          // The inject was authorised by evaluateRequestContinueGate, which left the scheduler in the
+          // legal INJECTING state. reportInjectResult now runs from INJECTING and actually sets the
+          // 90s cooldown + increments the nudge counter (give-up after maxNudgesPerTask).
+          this.requestContinueScheduler.reportInjectResult(taskKey, { success })
+          this.emitRequestContinueSchedulerState(taskKey)
+        }
       })
     }
     return this.watchdogActionExecutor
+  }
+
+  private requestContinueTaskKey(instance: WatchdogInstance, task: TaskRun): string {
+    return task.taskId ?? task.row.id ?? instance.instanceId
+  }
+
+  private requestContinueManagedSession(
+    instance: WatchdogInstance,
+    expected: { managedSessionId?: string; processStartedAt?: number } = {}
+  ): ManagedTerminalSession | null {
+    const trackedTask = this.runtime?.aiTaskTracker?.getTaskById(instance.instanceId)
+    if (!trackedTask || trackedTask.pid !== instance.pid) return null
+    return this.requestContinueManagedSessionForTask(trackedTask, expected)
+  }
+
+  private requestContinueManagedSessionForTask(
+    task: AITask,
+    expected: { managedSessionId?: string; processStartedAt?: number } = {}
+  ): ManagedTerminalSession | null {
+    if (task.identitySource !== 'managed-terminal' || !task.managedSessionId) return null
+    if (expected.managedSessionId && expected.managedSessionId !== task.managedSessionId) return null
+    const session = this.managedTerminalService.getSession(task.managedSessionId)
+    if (
+      !session
+      || session.status !== 'running'
+      || !Number.isSafeInteger(session.processStartedAt)
+      || (session.processStartedAt as number) <= 0
+      || (expected.processStartedAt !== undefined && session.processStartedAt !== expected.processStartedAt)
+      || !this.isCurrentManagedTerminalTaskGeneration(session)
+    ) return null
+
+    const binding = this.managedTerminalTaskBinding(session, true)
+    return binding?.taskId === task.id && binding.taskStartedAt === task.startTime
+      ? session
+      : null
+  }
+
+  private managedTerminalSessionMatchesTask(
+    task: AITask,
+    session: ManagedTerminalSession,
+    processRows: Array<{ pid: number; ppid: number; startTime: number }>,
+    allowExitedIdentityMatch = false
+  ): boolean {
+    if (
+      task.identitySource !== 'managed-terminal'
+      || task.managedSessionId !== session.id
+      || !Number.isSafeInteger(session.processStartedAt)
+      || (session.processStartedAt as number) <= 0
+    ) return false
+    const taskProcess = processRows.find(process => process.pid === task.pid)
+    if (task.pid === session.pid) {
+      if (task.startTime !== session.processStartedAt) return false
+      if (!taskProcess) return allowExitedIdentityMatch && session.status === 'exited'
+      return taskProcess.startTime === task.startTime
+    }
+    if (!taskProcess) {
+      if (!allowExitedIdentityMatch || session.status !== 'exited') return false
+      const childStartedAt = task.startTime
+      return childStartedAt >= (session.processStartedAt as number)
+        && childStartedAt - (session.processStartedAt as number) <= MANAGED_TERMINAL_START_TIME_TOLERANCE_MS
+    }
+    if (taskProcess.startTime !== task.startTime) return false
+    const sessionProcess = processRows.find(process => process.pid === session.pid)
+    if (sessionProcess && sessionProcess.startTime !== session.processStartedAt) return false
+    const sessionChildren = processRows.filter(process => process.ppid === session.pid)
+    if (sessionChildren.length !== 1 || sessionChildren[0].pid !== task.pid) return false
+    const childStartedAt = sessionChildren[0].startTime
+    return childStartedAt >= (session.processStartedAt as number)
+      && childStartedAt - (session.processStartedAt as number) <= MANAGED_TERMINAL_START_TIME_TOLERANCE_MS
+  }
+
+  // source: 0602/01-spec §3.8 ① spinner veto / ② CPU/content busy / ③ stall-pattern / ④ idle re-sample.
+  // Build LIVE gate inputs from the target. Previously cpuPct/contentBusy/idleResamples were hardcoded
+  // (null/false/[0,0,0]) so only the spinner + stall-pattern gates were live in production — a WORKING
+  // instance that prints a stall phrase ('I will continue...', 'retrying now', a task echo '...stuck...')
+  // but happens to show no spinner in the captured tail would be injected, violating 'never interrupt a
+  // working instance'. This now makes the BUSY veto genuinely corroborated by MULTIPLE live signals:
+  //   (b) cpuPct  — a real per-instance CPU sample from the scanner snapshot;
+  //   (b) contentBusy — true when the read-tail CHANGED between resamples (the instance is producing
+  //       output) — a real content-progress signal independent of the spinner;
+  //   (d) idleResamples — the owned PTY tail + CPU are sampled idleSampleCount times over a short MONOTONIC
+  //       interval; the CPU of each sample is recorded so any busy sample short-circuits the idle gate.
+  // A genuine stall must therefore satisfy MULTIPLE corroborating gates (no spinner AND cpu idle AND no
+  // content change across resamples AND a stall pattern) before injection. When read-screen is
+  // UNAVAILABLE the caller SKIPs entirely (fail-safe; never inject blind without screen visibility).
+  private async buildRequestContinueGateInputs(
+    instance: WatchdogInstance,
+    config: RequestContinueConfig,
+    managedSessionId: string
+  ): Promise<RequestContinueGateInputs> {
+    const readOnce = async (): Promise<{ rawTail: string | null; available: boolean }> => {
+      try {
+        const maxChars = Math.min(200_000, Math.max(1_024, config.readTailLines * 512))
+        const read = this.managedTerminalService.read({ sessionId: managedSessionId, maxChars })
+        if (read.ok && typeof read.text === 'string') {
+          return {
+            rawTail: read.text.split(/\r?\n/).slice(-config.readTailLines).join('\n'),
+            available: true
+          }
+        }
+      } catch {
+        // fall through to unavailable
+      }
+      return { rawTail: null, available: false }
+    }
+
+    // gate (d): real idle re-sampling — read the owned PTY tail + sample per-instance CPU idleSampleCount
+    // times over a short MONOTONIC interval. Bail early once the FIRST read is unavailable (the caller
+    // fail-safe SKIPs). The folding of the samples into the six-gate inputs (spinner, CPU, the
+    // control-STRIPPED content-change comparison and the idle CPU array) is done by the pure shared
+    // helper buildGateInputsFromSamples so this LIVE path and its tests run the SAME code (no divergent
+    // duplicate). See the C1 note in that helper: contentBusy compares the control-stripped tail so a
+    // stalled CLI whose raw tail mutates only via cursor/footer/ANSI redraw is NOT judged busy.
+    const samples: RequestContinueSample[] = []
+    const first = await readOnce()
+    samples.push({ rawTail: first.rawTail, available: first.available, cpuPct: this.sampleInstanceCpuPct(instance.pid) })
+    if (first.available && first.rawTail !== null) {
+      for (let i = 1; i < Math.max(1, config.idleSampleCount); i += 1) {
+        if (config.idleResampleIntervalMs > 0) await delayMs(config.idleResampleIntervalMs)
+        const sample = await readOnce()
+        samples.push({ rawTail: sample.rawTail, available: sample.available, cpuPct: this.sampleInstanceCpuPct(instance.pid) })
+      }
+    }
+    return buildGateInputsFromSamples(config, samples)
+  }
+
+  // source: 0602/01-spec §3.8 ② — a live per-instance CPU sample for the request-continue CPU-busy gate.
+  // Reads the latest scanner snapshot row for the PID. Returns null when no row is available (gate (b)
+  // does not veto on absence; the spinner / content-change / stall-pattern gates still apply).
+  private sampleInstanceCpuPct(pid: number): number | null {
+    const row = this.scannerSnapshotRows('processes').find(item => Number(item.pid) === pid)
+    if (!row) return null
+    const value = Number(row.cpu ?? row.cpuPercent)
+    return Number.isFinite(value) ? value : null
   }
 
   private recordWatchdogActionResult(result: WatchdogActionExecutionResult): void {
@@ -11493,7 +15856,7 @@ export class R8RuntimeService {
   }
 
   private async emitSkillListStream(): Promise<void> {
-    const targets = this.getSkillListStreamTargets()
+    const targets = this.getRendererStreamTargets()
     if (targets.size === 0) return
     const result = await this.listSkills()
     const payload = this.buildSkillListStreamPayload(result, this.skillListStreamSource)
@@ -11503,7 +15866,7 @@ export class R8RuntimeService {
     }
   }
 
-  private getSkillListStreamTargets(): Set<BrowserWindow> {
+  private getRendererStreamTargets(): Set<BrowserWindow> {
     const targets = new Set<BrowserWindow>()
     const mainWindow = this.getMainWindow()
     if (mainWindow && !mainWindow.isDestroyed()) targets.add(mainWindow)
@@ -11511,6 +15874,306 @@ export class R8RuntimeService {
       if (!window.isDestroyed()) targets.add(window)
     }
     return targets
+  }
+
+  private attachManagedTerminalTaskTracker(): void {
+    const tracker = this.runtime?.aiTaskTracker
+    if (!tracker || typeof tracker.on !== 'function' || typeof tracker.off !== 'function') return
+    for (const task of tracker.getAllTasks?.() ?? []) {
+      this.managedTerminalTaskIdentityById.set(task.id, this.managedTerminalTaskIdentity(task))
+      if (task.managedSessionId) this.managedTerminalObservedTaskSessionIds.add(task.managedSessionId)
+    }
+    const onTaskIdentity = (task: AITask) => {
+      if (!this.noteManagedTerminalTaskIdentity(task) || !task.managedSessionId) return
+      this.managedTerminalObservedTaskSessionIds.add(task.managedSessionId)
+      const session = this.managedTerminalService.getSession(task.managedSessionId)
+      if (session) this.managedTerminalTaskBinding(session, true)
+    }
+    const onTaskCompleted = (entry: { id?: unknown }) => {
+      if (typeof entry?.id !== 'string' || !this.managedTerminalTaskIdentityById.delete(entry.id)) return
+      this.managedTerminalTaskRevision += 1
+      this.managedTerminalBindingMissAt.clear()
+    }
+    tracker.on('task-started', onTaskIdentity)
+    tracker.on('task-status-changed', onTaskIdentity)
+    tracker.on('task-completed', onTaskCompleted)
+    this.managedTerminalTaskTrackerDetach = () => {
+      tracker.off('task-started', onTaskIdentity)
+      tracker.off('task-status-changed', onTaskIdentity)
+      tracker.off('task-completed', onTaskCompleted)
+    }
+  }
+
+  private managedTerminalTaskIdentity(task: AITask): string {
+    return [
+      task.id,
+      task.pid,
+      task.startTime,
+      task.identitySource ?? '',
+      task.managedSessionId ?? ''
+    ].join('\u0000')
+  }
+
+  private noteManagedTerminalTaskIdentity(task: AITask): boolean {
+    const identity = this.managedTerminalTaskIdentity(task)
+    if (this.managedTerminalTaskIdentityById.get(task.id) === identity) return false
+    this.managedTerminalTaskIdentityById.set(task.id, identity)
+    this.managedTerminalTaskRevision += 1
+    this.managedTerminalBindingMissAt.clear()
+    return true
+  }
+
+  private managedTerminalSenderScope(senderId: number):
+    | { kind: 'main' }
+    | { kind: 'terminal-drawer' }
+    | { kind: 'task'; taskId: string; taskStartedAt: number }
+    | null {
+    const mainWindow = this.getMainWindow()
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === senderId) {
+      return { kind: 'main' }
+    }
+    for (const [windowId, popout] of this.livePopoutRecordEntries()) {
+      const window = this.popoutWindows.get(windowId)
+      if (!window || window.isDestroyed() || window.webContents.id !== senderId) continue
+      if (this.isTerminalDrawerPopoutRecord(popout)) return { kind: 'terminal-drawer' }
+      if (popout.surface !== 'ai-task-detail') continue
+      const target = parseAiTaskPopoutTarget(popout.targetId)
+      return target?.taskStartedAt
+        ? { kind: 'task', taskId: target.taskId, taskStartedAt: target.taskStartedAt }
+        : null
+    }
+    return null
+  }
+
+  private isTerminalDrawerPopoutRecord(
+    popout: Pick<PopoutRecord, 'surface' | 'targetId' | 'target'>
+  ): boolean {
+    return popout.surface === 'drawer'
+      && popout.targetId === 'contentId:terminal'
+      && popout.target?.kind === 'drawer'
+      && popout.target.contentId === 'terminal'
+  }
+
+  private getTerminalDrawerPopoutTargets(): Set<BrowserWindow> {
+    const targets = new Set<BrowserWindow>()
+    for (const [windowId, popout] of this.livePopoutRecordEntries()) {
+      if (!this.isTerminalDrawerPopoutRecord(popout)) continue
+      const window = this.popoutWindows.get(windowId)
+      if (window && !window.isDestroyed()) targets.add(window)
+    }
+    return targets
+  }
+
+  private broadcastCliEvent(event: CliOutputEvent): void {
+    const targets = this.getTerminalDrawerPopoutTargets()
+    const mainWindow = this.getMainWindow()
+    if (mainWindow && !mainWindow.isDestroyed()) targets.add(mainWindow)
+    for (const window of targets) {
+      try {
+        window.webContents.send('cli:event-stream', event)
+      } catch (error) {
+        console.warn('[r8] cli event target unavailable', error)
+      }
+    }
+  }
+
+  assertAiTaskGenerationSender(senderId: number | undefined, taskId: string): void {
+    if (senderId === undefined) return
+    const scope = this.managedTerminalSenderScope(senderId)
+    if (scope?.kind === 'main') return
+    const task = this.runtime?.aiTaskTracker?.getTaskById(taskId)
+    if (
+      scope?.kind !== 'task'
+      || scope.taskId !== taskId
+      || task?.startTime !== scope.taskStartedAt
+    ) throw new Error('E_FORBIDDEN:AI task generation sender')
+  }
+
+  private managedTerminalDiscoveryContext(): ManagedTerminalDiscoveryContext {
+    return {
+      tasks: this.runtime?.aiTaskTracker?.getAllTasks?.() ?? [],
+      processRows: this.currentIdentityProcessRows()
+    }
+  }
+
+  private forgetManagedTerminalBinding(sessionId: string): void {
+    this.managedTerminalTaskBindings.delete(sessionId)
+    this.managedTerminalBindingTaskRevisions.delete(sessionId)
+    this.managedTerminalBindingMissAt.delete(sessionId)
+  }
+
+  private forgetManagedTerminalSession(sessionId: string): void {
+    this.forgetManagedTerminalBinding(sessionId)
+    this.managedTerminalObservedTaskSessionIds.delete(sessionId)
+    for (const [senderId, subscriptions] of this.managedTerminalStreamSubscriptions) {
+      subscriptions.delete(sessionId)
+      if (subscriptions.size === 0) this.managedTerminalStreamSubscriptions.delete(senderId)
+    }
+  }
+
+  private forgetManagedTerminalSender(senderId: number): void {
+    this.managedTerminalStreamSubscriptions.delete(senderId)
+    this.managedTerminalStreamCleanupSenders.delete(senderId)
+  }
+
+  private pruneManagedTerminalBindingCaches(sessionIds: Set<string>): void {
+    const cachedSessionIds = new Set([
+      ...this.managedTerminalTaskBindings.keys(),
+      ...this.managedTerminalBindingTaskRevisions.keys(),
+      ...this.managedTerminalBindingMissAt.keys(),
+      ...this.managedTerminalObservedTaskSessionIds
+    ])
+    for (const sessionId of cachedSessionIds) {
+      if (!sessionIds.has(sessionId)) this.forgetManagedTerminalSession(sessionId)
+    }
+  }
+
+  private isManagedTerminalAccessibleToBinding(
+    sessionId: string,
+    binding: ManagedTerminalTaskBinding,
+    discovery?: ManagedTerminalDiscoveryContext,
+    forceDiscovery = true
+  ): boolean {
+    const session = this.managedTerminalService.getSession(sessionId)
+    if (!session) {
+      this.forgetManagedTerminalSession(sessionId)
+      return false
+    }
+    const resolved = this.managedTerminalTaskBinding(session, forceDiscovery, discovery)
+    return resolved?.taskId === binding.taskId
+      && resolved.taskStartedAt === binding.taskStartedAt
+      && this.isManagedTerminalBindingCurrent(session, resolved)
+  }
+
+  private managedTerminalTaskBinding(
+    session: ManagedTerminalSession,
+    forceDiscovery = false,
+    discovery?: ManagedTerminalDiscoveryContext
+  ): ManagedTerminalTaskBinding | null {
+    if (session.ownerTaskId) {
+      if (!Number.isSafeInteger(session.ownerTaskStartedAt) || (session.ownerTaskStartedAt as number) <= 0) {
+        return null
+      }
+      const binding = {
+        taskId: session.ownerTaskId,
+        taskStartedAt: session.ownerTaskStartedAt as number
+      }
+      this.managedTerminalTaskBindings.set(session.id, binding)
+      this.managedTerminalBindingTaskRevisions.delete(session.id)
+      return binding
+    }
+    const cached = this.managedTerminalTaskBindings.get(session.id)
+    if (cached && session.status !== 'running') return cached
+    if (
+      cached
+      && !forceDiscovery
+      && this.managedTerminalBindingTaskRevisions.get(session.id) === this.managedTerminalTaskRevision
+    ) return cached
+    if (session.status !== 'running' && !forceDiscovery) return null
+    const now = Date.now()
+    if (!forceDiscovery && now - (this.managedTerminalBindingMissAt.get(session.id) ?? 0) < 1_000) return null
+    const currentDiscovery = discovery ?? this.managedTerminalDiscoveryContext()
+    const candidates = currentDiscovery.tasks.filter(task => (
+      task.identitySource === 'managed-terminal'
+      && task.managedSessionId === session.id
+    ))
+    if (candidates.length !== 1) {
+      this.forgetManagedTerminalBinding(session.id)
+      this.managedTerminalBindingMissAt.set(session.id, now)
+      return null
+    }
+    const task = candidates[0]
+    if (!this.managedTerminalSessionMatchesTask(
+      task,
+      session,
+      currentDiscovery.processRows,
+      session.status === 'exited'
+    )) {
+      this.forgetManagedTerminalBinding(session.id)
+      this.managedTerminalBindingMissAt.set(session.id, now)
+      return null
+    }
+    const binding = { taskId: task.id, taskStartedAt: task.startTime }
+    this.managedTerminalTaskBindings.set(session.id, binding)
+    this.managedTerminalBindingTaskRevisions.set(session.id, this.managedTerminalTaskRevision)
+    this.managedTerminalBindingMissAt.delete(session.id)
+    return binding
+  }
+
+  private getManagedTerminalStreamTargets(sessionId: string, forceDiscovery = false): Set<BrowserWindow> {
+    const targets = new Set<BrowserWindow>()
+    const session = this.managedTerminalService.getSession(sessionId)
+    if (!session) {
+      this.forgetManagedTerminalSession(sessionId)
+      return targets
+    }
+    const mainWindow = this.getMainWindow()
+    const liveSenderIds = new Set<number>()
+    if (mainWindow && !mainWindow.isDestroyed()) liveSenderIds.add(mainWindow.webContents.id)
+    for (const window of this.popoutWindows.values()) {
+      if (!window.isDestroyed()) liveSenderIds.add(window.webContents.id)
+    }
+    for (const senderId of this.managedTerminalStreamSubscriptions.keys()) {
+      if (!liveSenderIds.has(senderId)) this.managedTerminalStreamSubscriptions.delete(senderId)
+    }
+    if (
+      mainWindow
+      && !mainWindow.isDestroyed()
+      && this.managedTerminalStreamSubscriptions.get(mainWindow.webContents.id)?.has(sessionId)
+    ) targets.add(mainWindow)
+    for (const [windowId, popout] of this.livePopoutRecordEntries()) {
+      if (!this.isTerminalDrawerPopoutRecord(popout)) continue
+      const window = this.popoutWindows.get(windowId)
+      if (
+        window
+        && !window.isDestroyed()
+        && this.managedTerminalStreamSubscriptions.get(window.webContents.id)?.has(sessionId)
+      ) targets.add(window)
+    }
+    let hasTaskPopout = false
+    for (const [, popout] of this.livePopoutRecordEntries()) {
+      if (popout.surface === 'ai-task-detail') {
+        hasTaskPopout = true
+        break
+      }
+    }
+    if (!hasTaskPopout) return targets
+    const binding = this.managedTerminalTaskBinding(
+      session,
+      forceDiscovery || session.status === 'exited'
+    )
+    if (!binding || !this.isManagedTerminalBindingCurrent(session, binding)) return targets
+    for (const [windowId, popout] of this.livePopoutRecordEntries()) {
+      if (popout.surface !== 'ai-task-detail') continue
+      const target = parseAiTaskPopoutTarget(popout.targetId)
+      if (
+        target?.taskId !== binding.taskId
+        || target.taskStartedAt !== binding.taskStartedAt
+      ) continue
+      const window = this.popoutWindows.get(windowId)
+      if (
+        window
+        && !window.isDestroyed()
+        && this.managedTerminalStreamSubscriptions.get(window.webContents.id)?.has(sessionId)
+      ) targets.add(window)
+    }
+    return targets
+  }
+
+  private isManagedTerminalBindingCurrent(
+    session: ManagedTerminalSession,
+    binding: ManagedTerminalTaskBinding
+  ): boolean {
+    if (session.status !== 'running') return true
+    return this.runtime?.aiTaskTracker?.getTaskById(binding.taskId)?.startTime === binding.taskStartedAt
+  }
+
+  private isCurrentManagedTerminalTaskGeneration(session: ManagedTerminalSession): boolean {
+    if (!session.ownerTaskId) return true
+    const task = this.runtime?.aiTaskTracker?.getTaskById(session.ownerTaskId)
+    if (!task) return true
+    return Number.isFinite(session.ownerTaskStartedAt)
+      && session.ownerTaskStartedAt === task.startTime
   }
 
   private buildSkillListStreamPayload(result: { skills: Skill[]; errors: SkillLoadError[] }, source: SkillListStreamPayload['source']): SkillListStreamPayload {
@@ -11693,7 +16356,20 @@ export class R8RuntimeService {
   }
 
   private skillExecutionEnv(skill: Skill): NodeJS.ProcessEnv {
-    const allowedKeys = ['PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'] as const
+    const allowedKeys = [
+      'PATH',
+      'Path',
+      'PATHEXT',
+      'SystemRoot',
+      'WINDIR',
+      'TEMP',
+      'TMP',
+      'HOME',
+      'USERPROFILE',
+      'APPDATA',
+      'LOCALAPPDATA',
+      'ELECTRON_RUN_AS_NODE'
+    ] as const
     const env: NodeJS.ProcessEnv = {}
     for (const key of allowedKeys) {
       const value = process.env[key]

@@ -1,25 +1,14 @@
+import './skill-monaco-environment'
 import { loader } from '@monaco-editor/react'
-import * as monaco from 'monaco-editor'
-import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker'
-import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker'
-import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker'
-import yamlWorker from 'monaco-yaml/yaml.worker?worker'
+import * as monaco from 'monaco-editor/esm/vs/editor/edcore.main.js'
+import 'monaco-editor/esm/vs/basic-languages/javascript/javascript.contribution.js'
+import 'monaco-editor/esm/vs/basic-languages/markdown/markdown.contribution.js'
+import 'monaco-editor/esm/vs/basic-languages/powershell/powershell.contribution.js'
+import 'monaco-editor/esm/vs/basic-languages/python/python.contribution.js'
+import 'monaco-editor/esm/vs/basic-languages/shell/shell.contribution.js'
+import 'monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution.js'
+import 'monaco-editor/esm/vs/language/typescript/monaco.contribution.js'
 import { configureMonacoYaml, type JSONSchema } from 'monaco-yaml'
-
-const globalScope = globalThis as typeof globalThis & {
-  MonacoEnvironment?: {
-    getWorker: (_workerId: string, label: string) => Worker
-  }
-}
-
-globalScope.MonacoEnvironment = {
-  getWorker: (_workerId: string, label: string) => {
-    if (label === 'json') return new jsonWorker()
-    if (label === 'typescript' || label === 'javascript') return new tsWorker()
-    if (label === 'yaml') return new yamlWorker()
-    return new editorWorker()
-  }
-}
 
 loader.config({ monaco })
 
@@ -91,7 +80,7 @@ export const skillYamlJsonSchema: JSONSchema = {
   }
 }
 
-let yamlConfigured = false
+let languagesConfigured = false
 
 function readCssVariable(name: string, fallback: string): string {
   if (typeof document === 'undefined') return fallback
@@ -102,7 +91,7 @@ function readCssVariable(name: string, fallback: string): string {
 function isLightPalette(): boolean {
   if (typeof document === 'undefined') return false
   const palette = document.documentElement.dataset.theme ?? ''
-  return palette.includes('light') || palette === 'swiss'
+  return palette === 'constructivism' || palette.includes('light') || palette === 'swiss'
 }
 
 export function refreshSkillEditorMonacoTheme(monacoApi: typeof monaco): void {
@@ -129,7 +118,12 @@ export function refreshSkillEditorMonacoTheme(monacoApi: typeof monaco): void {
 
 export function configureSkillMonaco(monacoApi: typeof monaco): void {
   refreshSkillEditorMonacoTheme(monacoApi)
-  if (yamlConfigured) return
+  if (languagesConfigured) return
+  const javascript = monacoApi.languages.typescript.javascriptDefaults
+  // Node skills need common runtime globals, not the browser's page DOM types.
+  javascript.setCompilerOptions({ ...javascript.getCompilerOptions(), lib: ['lib.esnext.d.ts', 'lib.webworker.d.ts'] })
+  // Keep syntax feedback without eagerly scanning the type graph for optional suggestions.
+  javascript.setDiagnosticsOptions({ ...javascript.getDiagnosticsOptions(), noSuggestionDiagnostics: true })
   configureMonacoYaml(monacoApi, {
     enableSchemaRequest: false,
     validate: true,
@@ -138,5 +132,5 @@ export function configureSkillMonaco(monacoApi: typeof monaco): void {
     format: true,
     schemas: [{ uri: 'devhub://schemas/skill-frontmatter.json', fileMatch: ['**/*.skill.yaml', '**/SKILL.md'], schema: skillYamlJsonSchema }]
   })
-  yamlConfigured = true
+  languagesConfigured = true
 }

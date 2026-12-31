@@ -1,5 +1,8 @@
-import { ipcMain } from 'electron'
+import { ipcMain, Notification } from 'electron'
+import { getCurrentLocale } from './i18nHandlers'
+import { nativeNotificationsEnabledForLaunch } from '../services/notification/nativeNotificationPolicy'
 import { z } from 'zod'
+import { ENVIRONMENT_UPDATE_CHANNELS } from '@shared/schemas/environment-update'
 import {
   R8_IPC_CHANNELS,
   attachedTopologyFavoriteChangeRequestSchema,
@@ -34,6 +37,8 @@ import {
   dashboardGetLayoutRequestSchema,
   dashboardMorphWidgetToDrawerRequestSchema,
   dashboardResetRequestSchema,
+  drawerMorphFromPopoutRequestSchema,
+  drawerMorphToPopoutRequestSchema,
   monitorPopoutLayoutSchema,
   monitorToolSchema,
   watchdogSupervisorRespawnRequestSchema,
@@ -82,9 +87,10 @@ import {
   permissionRevokeAllRequestSchema,
   permissionRevokeRequestSchema,
   popoutBridgeMessageSchema,
+  popoutCreateRequestSchema,
+  popoutWindowControlRequestSchema,
   portPopoutBatchRequestSchema,
   portPopoutCloseRequestSchema,
-  portPopoutDemoteRequestSchema,
   portPopoutOpenRequestSchema,
   portPopoutPinRequestSchema,
   portPopoutPositionGetRequestSchema,
@@ -106,6 +112,18 @@ import {
 } from '@shared/schemas/r8-runtime'
 import { R8RuntimeService } from '../services/R8RuntimeService'
 import { injectCountdownConfigSchema, injectCountdownControlRequestSchema, injectFirstTimeConfirmRequestSchema, injectResolveTargetInputSchema, injectStrictModeConfigSchema, injectWhitelistCreatedBySchema, injectWhitelistDurationSchema, injectWhitelistScopeSchema, injectScenarioSchema } from '@shared/schemas/inject'
+import {
+  consoleReadRequestSchema,
+  consoleTargetCapabilityRequestSchema,
+  launchSpecSchema,
+  managedTerminalCloseRequestSchema,
+  managedTerminalCreateRequestSchema,
+  managedTerminalReadRequestSchema,
+  managedTerminalResumeCodexRequestSchema,
+  managedTerminalResizeRequestSchema,
+  managedTerminalSessionRequestSchema,
+  managedTerminalWriteRequestSchema
+} from '@shared/schemas/external-terminal'
 import {
   RATE_LIMITS,
   registerR8RateLimitChannels,
@@ -157,16 +175,15 @@ const SPECIFIC_R8_RUNTIME_CHANNELS = [
   'port:popout-pin',
   'port:popout-batch',
   'port:popout-sync',
-  'port:popout-demote',
   'popout:create',
   'popout:close',
+  'popout:window-control',
   'popout:list',
+  'popout:get-self-context',
   'popout:bridge-message',
   'popout:pin',
   'popout:save-bounds',
   'popout:move-to-monitor',
-  'popout:promote-from-floating',
-  'popout:demote',
   'drawer:get-state',
   'drawer:set-state',
   'drawer:save-layout',
@@ -213,19 +230,17 @@ const SPECIFIC_R8_RUNTIME_CHANNELS = [
   'process:tags-list',
   'process:tags-set',
   'process:history-24h',
-  'window:batch-op',
-  'window:batch-cancel',
-  'window:batch-undo',
+  // source: 02-spec §4 — F2 system monitor channels owned by processHandlers (not contract-only).
+  'process:set-mode',
+  'process:get-system-metrics',
+  'process:get-unified',
+  'process:load-deep',
   'window:get-topmost',
   'window:groups',
-  'window:layout-apply',
   'window:layout-list',
   'window:layout-save',
   'window:monitors',
-  'window:move-to-desktop',
-  'window:move-to-monitor',
   'window:set-alias',
-  'window:set-topmost',
   'window:thumbnail-refresh',
   'window:thumbnails-batch',
   'window:vd-info',
@@ -306,7 +321,56 @@ const SPECIFIC_R8_RUNTIME_CHANNELS = [
   'inject:countdown-cancel',
   'inject:countdown-complete',
   'inject:first-time-confirm',
+  'inject:request-continue-config-get',
+  'inject:request-continue-config-set',
+  'inject:request-continue-arm',
+  'inject:request-continue-disarm',
+  'inject:request-continue-list',
+  'terminal:detect',
+  'terminal:launch',
+  'terminal:open-workdir',
+  'terminal:managed-capabilities',
+  'terminal:managed-list',
+  'terminal:managed-subscribe',
+  'terminal:managed-unsubscribe',
+  'terminal:managed-create',
+  'terminal:managed-resume-codex',
+  'terminal:managed-read',
+  'terminal:managed-write',
+  'terminal:managed-resize',
+  'terminal:managed-close',
+  'console:read-tail',
+  'console:target-capability',
+  'console:probe',
+  'profile:list',
+  'profile:get',
+  'profile:create',
+  'profile:update',
+  'profile:delete',
+  'profile:activate',
+  'profile:get-active',
+  'profile:safety-summary',
+  'profile:launch',
+  'profile:list-mcp',
+  'profile:list-skills',
+  'profile:l1-unlock',
+  'profile:l1-status',
+  'tab:list',
+  'tab:get',
+  'tab:upsert',
+  'tab:delete',
+  'tab:reorder',
+  'tab:group-list',
+  'tab:group-upsert',
+  'tab:group-delete',
+  'tab:capture-current',
+  'tab:relaunch',
+  'tab:batch-relaunch',
+  'tab:batch-estimate',
+  'tab:list-recoverable',
+  'tab:recover',
   'notify:emit',
+  'notify:test-os',
   'notify:list',
   'notify:dismiss',
   'notify:configure-aggregation',
@@ -417,8 +481,29 @@ const SPECIFIC_R8_RUNTIME_CHANNELS = [
   'ocr:recognize',
   'ocr:list-supported-languages'] as const
 
-const R8_RUNTIME_CHANNELS = R8_IPC_CHANNELS.map(definition => definition.channel)
+// U6 single-ownership of process:* lifecycle. These four F2 channels (02-spec §4) appear in the R8
+// contract list (R8_IPC_CHANNELS) so the preload contract + feature-flags whitelist recognise them, and
+// in SPECIFIC_R8_RUNTIME_CHANNELS so registerContractOnlyHandlers does NOT register a contract-only stub
+// for them. Their REAL handler is owned end-to-end by processHandlers (setupProcessHandlers registers
+// them, cleanupProcessHandlers removes them). cleanupR8RuntimeHandlers must therefore NOT removeHandler
+// them — doing so was a harmless-but-fragile double cleanup (both modules removing the same channel).
+// Ownership is now single + documented: processHandlers owns the process:* lifecycle; r8 only sees them
+// in the contract/whitelist, never in its cleanup set.
+const PROCESS_HANDLER_OWNED_CHANNELS: ReadonlySet<string> = new Set([
+  'process:set-mode',
+  'process:get-system-metrics',
+  'process:get-unified',
+  'process:load-deep'
+])
+
+// Channels whose handler lifecycle r8RuntimeHandlers owns (registers in setupR8RuntimeHandlers /
+// registerContractOnlyHandlers, removes in cleanupR8RuntimeHandlers). Excludes channels listed in the R8
+// contract purely for whitelist/contract recognition but owned by another module (see above).
+const R8_RUNTIME_CHANNELS = R8_IPC_CHANNELS
+  .map(definition => definition.channel)
+  .filter(channel => !PROCESS_HANDLER_OWNED_CHANNELS.has(channel) && !Object.values(ENVIRONMENT_UPDATE_CHANNELS).some(owned => owned === channel))
 let activeR8RuntimeService: R8RuntimeService | null = null
+const retiringR8RuntimeServices = new Set<R8RuntimeService>()
 
 const flagGetSchema = z.object({ flag: z.string().min(1) })
 const flagSetSchema = z.object({ flag: z.string().min(1), value: z.boolean(), confirmedBy: z.string().optional() })
@@ -432,11 +517,6 @@ const popoutBoundsSchema = z.object({
 })
 const popoutSaveBoundsSchema = z.object({ windowId: z.string().min(1), bounds: popoutBoundsSchema })
 const popoutMoveToMonitorSchema = z.object({ windowId: z.string().min(1), monitorIndex: z.number().int().nonnegative() })
-const popoutPromoteSchema = z.object({
-  floatingId: z.string().min(1),
-  bounds: popoutBoundsSchema.optional(),
-  alwaysOnTop: z.boolean().optional()
-})
 const portSecuritySchema = z.object({ ip: z.string().trim().min(1).optional(), port: z.number().int().min(1).max(65535) })
 const portBlocklistAddSchema = z.object({
   ip: z.string().trim().min(1).optional(),
@@ -539,6 +619,7 @@ const injectStrictModeUpdateSchema = injectStrictModeConfigSchema.partial().exte
 const injectCountdownUpdateSchema = injectCountdownConfigSchema.partial().extend({ confirmedBy: z.string().min(3).optional() })
 const injectCountdownCancelSchema = injectCountdownControlRequestSchema
 const injectCancelSchema = z.object({ injectId: z.string().min(1), confirmedBy: z.string().min(3).optional() })
+const terminalOpenWorkdirSchema = z.object({ cwd: z.string().min(1) })
 const watchdogOverrideSchema = z.object({ reason: z.string().optional(), confirmedBy: z.string().min(3).optional() })
 const weightProfileSchema = z.object({ weights: z.record(z.string(), z.number()).optional(), profile: z.string().optional(), profileId: z.enum(['default', 'cli-heavy', 'window-heavy', 'user-custom']).optional(), confirmedBy: z.string().min(3).optional() })
 const fusionConfigRequestSchema = fusionConfigSchema.partial().optional()
@@ -571,7 +652,7 @@ function confirmedByFromPayload(input: unknown): string | undefined {
 function registerContractOnlyHandlers(service: R8RuntimeService): void {
   const specific = new Set<string>(SPECIFIC_R8_RUNTIME_CHANNELS)
   for (const definition of R8_IPC_CHANNELS) {
-    if (specific.has(definition.channel)) continue
+    if (specific.has(definition.channel) || Object.values(ENVIRONMENT_UPDATE_CHANNELS).some(owned => owned === definition.channel)) continue
     ipcMain.handle(definition.channel, withRateLimit(definition.channel, rateLimitForDefinition(definition), (_event, input: unknown) => service.invokeContractOnlyChannel({
       channel: definition.channel,
       payload: input,
@@ -581,7 +662,12 @@ function registerContractOnlyHandlers(service: R8RuntimeService): void {
 }
 
 export function setupR8RuntimeHandlers(service: R8RuntimeService): void {
-  cleanupR8RuntimeHandlers()
+  void cleanupR8RuntimeHandlers().catch(error => {
+    console.warn(
+      'R8RuntimeHandlers: previous runtime cleanup failed:',
+      error instanceof Error ? error.message : String(error)
+    )
+  })
   activeR8RuntimeService = service
   registerR8RateLimitChannels(R8_IPC_CHANNELS)
   setRateLimitFeatureFlagProvider(() => {
@@ -600,6 +686,22 @@ export function setupR8RuntimeHandlers(service: R8RuntimeService): void {
     }, 'refused', 'rejectRate>0.05')
   })
 
+  const requireTrustedRenderer = (senderId: number): void => {
+    if (!service.isTrustedRendererSender(senderId)) throw new Error('E_FORBIDDEN:popout renderer sender')
+  }
+  const requireMainRenderer = (senderId: number): void => {
+    if (!service.isMainRendererSender(senderId)) throw new Error('E_FORBIDDEN:main renderer sender')
+  }
+  const requirePopoutMutationSender = (windowId: string, senderId: number): void => {
+    if (!service.isPopoutMutationSender(windowId, senderId)) throw new Error('E_FORBIDDEN:popout mutation sender')
+  }
+  const requirePopoutOwnerOrMain = (windowId: string, senderId: number): void => {
+    if (
+      !service.isMainRendererSender(senderId)
+      && !service.isPopoutBridgeSender(windowId, senderId)
+    ) throw new Error('E_FORBIDDEN:popout owner sender')
+  }
+
   ipcMain.handle('integrations:list-libraries', withRateLimit('integrations:list-libraries', RATE_LIMITS.QUERY, () => service.listIntegrationLibraries()))
   ipcMain.handle('integrations:flag-get', withRateLimit('integrations:flag-get', RATE_LIMITS.QUERY, (_event, input: unknown) => service.getFeatureFlag(flagGetSchema.parse(input).flag)))
   ipcMain.handle('integrations:flag-set', withRateLimit('integrations:flag-set', RATE_LIMITS.ACTION, (_event, input: unknown) => service.setFeatureFlag(flagSetSchema.parse(input))))
@@ -611,8 +713,10 @@ export function setupR8RuntimeHandlers(service: R8RuntimeService): void {
   ipcMain.handle('zod:validate-payload', withRateLimit('zod:validate-payload', RATE_LIMITS.QUERY, (_event, input: unknown) => service.validatePayload(zodValidatePayloadRequestSchema.parse(input))))
   ipcMain.handle('zod:migration-status', withRateLimit('zod:migration-status', RATE_LIMITS.QUERY, () => service.migrationStatus()))
 
-  ipcMain.handle('cli:get-progress', withRateLimit('cli:get-progress', RATE_LIMITS.QUERY, (_event, input: unknown) => service.getCliProgress(cliProgressSchema.parse(input ?? {}))))
-  ipcMain.handle('cli:get-sessions', withRateLimit('cli:get-sessions', RATE_LIMITS.QUERY, () => service.listCliSessions()))
+  ipcMain.handle('cli:get-progress', withRateLimit('cli:get-progress', RATE_LIMITS.QUERY, (event, input: unknown) => (
+    service.getCliProgressForSender(event.sender.id, cliProgressSchema.parse(input ?? {}))
+  )))
+  ipcMain.handle('cli:get-sessions', withRateLimit('cli:get-sessions', RATE_LIMITS.QUERY, event => service.listCliSessionsForSender(event.sender.id)))
   ipcMain.handle('cli:install-shim', withRateLimit('cli:install-shim', RATE_LIMITS.ACTION, (_event, input: unknown) => service.installCliShim(cliShimInstallSchema.parse(input))))
   ipcMain.handle('shim:install', withRateLimit('shim:install', RATE_LIMITS.ACTION, (_event, input: unknown) => service.installShim(cliShimInstallSchema.parse(input))))
   ipcMain.handle('shim:uninstall', withRateLimit('shim:uninstall', RATE_LIMITS.ACTION, (_event, input: unknown) => service.uninstallShim(cliShimInstallSchema.parse(input))))
@@ -626,43 +730,172 @@ export function setupR8RuntimeHandlers(service: R8RuntimeService): void {
   ipcMain.handle('cli:clear-tool-override', withRateLimit('cli:clear-tool-override', RATE_LIMITS.ACTION, (_event, input: unknown) => service.clearToolOverride(toolClearOverrideRequestSchema.parse(input))))
   ipcMain.handle('cli:cursor-copilot-status', withRateLimit('cli:cursor-copilot-status', RATE_LIMITS.QUERY, (_event, input: unknown) => service.cursorCopilotStatus(cursorCopilotStatusRequestSchema.parse(input ?? {}) ?? {})))
 
-  ipcMain.handle('monitor:open', withRateLimit('monitor:open', RATE_LIMITS.ACTION, () => service.openMonitorWindow()))
-  ipcMain.handle('monitor:close', withRateLimit('monitor:close', RATE_LIMITS.ACTION, () => service.closeMonitorWindow()))
+  ipcMain.handle('monitor:open', withRateLimit('monitor:open', RATE_LIMITS.ACTION, event => {
+    requireTrustedRenderer(event.sender.id)
+    return service.openMonitorWindow()
+  }))
+  ipcMain.handle('monitor:close', withRateLimit('monitor:close', RATE_LIMITS.ACTION, event => {
+    requireTrustedRenderer(event.sender.id)
+    return service.closeMonitorWindow()
+  }))
   ipcMain.handle('monitor:snapshot', withRateLimit('monitor:snapshot', RATE_LIMITS.QUERY, () => service.monitorSnapshot()))
-  ipcMain.handle('monitor:set-window-prefs', withRateLimit('monitor:set-window-prefs', RATE_LIMITS.ACTION, (_event, input: unknown) => service.setMonitorWindowPrefs(monitorWindowPrefsSchema.parse(input ?? {}))))
-  ipcMain.handle('monitor:focus-instance', withRateLimit('monitor:focus-instance', RATE_LIMITS.ACTION, (_event, input: unknown) => service.focusMonitorInstance(monitorFocusInstanceSchema.parse(input))))
-  ipcMain.handle('monitor:popout-open', withRateLimit('monitor:popout-open', RATE_LIMITS.ACTION, (_event, input: unknown) => service.openMonitorPopout(monitorPopoutOpenSchema.parse(input))))
-  ipcMain.handle('monitor:popout-close', withRateLimit('monitor:popout-close', RATE_LIMITS.ACTION, (_event, input: unknown) => service.closeMonitorPopout(monitorPopoutIdSchema.parse(input))))
+  ipcMain.handle('monitor:set-window-prefs', withRateLimit('monitor:set-window-prefs', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    return service.setMonitorWindowPrefs(monitorWindowPrefsSchema.parse(input ?? {}))
+  }))
+  ipcMain.handle('monitor:focus-instance', withRateLimit('monitor:focus-instance', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    return service.focusMonitorInstance(monitorFocusInstanceSchema.parse(input))
+  }))
+  ipcMain.handle('monitor:popout-open', withRateLimit('monitor:popout-open', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    return service.openMonitorPopout(monitorPopoutOpenSchema.parse(input))
+  }))
+  ipcMain.handle('monitor:popout-close', withRateLimit('monitor:popout-close', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = monitorPopoutIdSchema.parse(input)
+    requirePopoutMutationSender(request.popoutId, event.sender.id)
+    return service.closeMonitorPopout(request)
+  }))
   ipcMain.handle('monitor:popout-list', withRateLimit('monitor:popout-list', RATE_LIMITS.QUERY, () => service.listMonitorPopouts()))
-  ipcMain.handle('monitor:popout-return-to-main', withRateLimit('monitor:popout-return-to-main', RATE_LIMITS.ACTION, (_event, input: unknown) => service.returnMonitorPopoutToMain(monitorPopoutIdSchema.parse(input))))
-  ipcMain.handle('monitor:popout-set-layout', withRateLimit('monitor:popout-set-layout', RATE_LIMITS.ACTION, (_event, input: unknown) => service.setMonitorPopoutLayoutPreference(monitorPopoutSetLayoutSchema.parse(input))))
+  ipcMain.handle('monitor:popout-return-to-main', withRateLimit('monitor:popout-return-to-main', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = monitorPopoutIdSchema.parse(input)
+    requirePopoutMutationSender(request.popoutId, event.sender.id)
+    return service.returnMonitorPopoutToMain(request)
+  }))
+  ipcMain.handle('monitor:popout-set-layout', withRateLimit('monitor:popout-set-layout', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = monitorPopoutSetLayoutSchema.parse(input)
+    requirePopoutMutationSender(request.popoutId, event.sender.id)
+    return service.setMonitorPopoutLayoutPreference(request)
+  }))
 
-  ipcMain.handle('popout:create', withRateLimit('popout:create', RATE_LIMITS.ACTION, (_event, input: unknown) => service.createPopout(input)))
-  ipcMain.handle('popout:close', withRateLimit('popout:close', RATE_LIMITS.ACTION, (_event, input: unknown) => service.closePopout(popoutCloseSchema.parse(input))))
-  ipcMain.handle('popout:list', withRateLimit('popout:list', RATE_LIMITS.QUERY, () => service.listPopouts()))
-  ipcMain.handle('port:popout-open', withRateLimit('port:popout-open', RATE_LIMITS.ACTION, (_event, input: unknown) => service.openPortPopout(portPopoutOpenRequestSchema.parse(input))))
-  ipcMain.handle('port:popout-close', withRateLimit('port:popout-close', RATE_LIMITS.ACTION, (_event, input: unknown) => service.closePortPopout(portPopoutCloseRequestSchema.parse(input))))
-  ipcMain.handle('port:popout-list', withRateLimit('port:popout-list', RATE_LIMITS.QUERY, () => service.listPortPopouts()))
+  ipcMain.handle('popout:create', withRateLimit('popout:create', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    if (typeof input === 'object' && input !== null && Reflect.get(input, 'mode') === 'floating') {
+      throw new Error('E_FEATURE_RETIRED:local floating popouts')
+    }
+    const request = popoutCreateRequestSchema.parse(input)
+    return service.createPopout(request, event.sender.id, true)
+  }))
+  ipcMain.handle('popout:close', withRateLimit('popout:close', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = popoutCloseSchema.parse(input)
+    requirePopoutMutationSender(request.windowId, event.sender.id)
+    return service.closePopout(request)
+  }))
+  ipcMain.handle('popout:window-control', withRateLimit('popout:window-control', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = popoutWindowControlRequestSchema.parse(input)
+    requirePopoutMutationSender(request.windowId, event.sender.id)
+    return service.controlPopoutWindow(request)
+  }))
+  ipcMain.handle('popout:list', withRateLimit('popout:list', RATE_LIMITS.QUERY, event => (
+    service.listPopoutsForSender(event.sender.id)
+  )))
+  ipcMain.handle('popout:get-self-context', withRateLimit('popout:get-self-context', RATE_LIMITS.QUERY, event => (
+    service.getPopoutSelfContext(event.sender.id)
+  )))
+  ipcMain.handle('port:popout-open', withRateLimit('port:popout-open', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    if (!service.isMainRendererSender(event.sender.id)) throw new Error('E_FORBIDDEN:port popout sender')
+    if (typeof input === 'object' && input !== null && Reflect.get(input, 'mode') === 'floating') {
+      throw new Error('E_FEATURE_RETIRED:local floating popouts')
+    }
+    const request = portPopoutOpenRequestSchema.parse(input)
+    return service.openPortPopout(request)
+  }))
+  ipcMain.handle('port:popout-close', withRateLimit('port:popout-close', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = portPopoutCloseRequestSchema.parse(input)
+    requirePopoutMutationSender(request.popoutId, event.sender.id)
+    return service.closePortPopout(request)
+  }))
+  ipcMain.handle('port:popout-list', withRateLimit('port:popout-list', RATE_LIMITS.QUERY, event => (
+    service.listPortPopoutsForSender(event.sender.id)
+  )))
   ipcMain.handle('port:popout-position-get', withRateLimit('port:popout-position-get', RATE_LIMITS.BURST, (_event, input: unknown) => service.getPortPopoutPosition(portPopoutPositionGetRequestSchema.parse(input))))
-  ipcMain.handle('port:popout-position-save', withRateLimit('port:popout-position-save', RATE_LIMITS.ACTION, (_event, input: unknown) => service.savePortPopoutPosition(portPopoutPositionSaveRequestSchema.parse(input))))
-  ipcMain.handle('port:popout-pin', withRateLimit('port:popout-pin', RATE_LIMITS.ACTION, (_event, input: unknown) => service.pinPortPopout(portPopoutPinRequestSchema.parse(input))))
-  ipcMain.handle('port:popout-batch', withRateLimit('port:popout-batch', RATE_LIMITS.ACTION, (_event, input: unknown) => service.batchPortPopouts(portPopoutBatchRequestSchema.parse(input))))
-  ipcMain.handle('port:popout-sync', withRateLimit('port:popout-sync', RATE_LIMITS.SCAN, (_event, input: unknown) => service.syncPortPopout(portPopoutSyncRequestSchema.parse(input))))
-  ipcMain.handle('port:popout-demote', withRateLimit('port:popout-demote', RATE_LIMITS.ACTION, (_event, input: unknown) => service.demotePortPopout(portPopoutDemoteRequestSchema.parse(input))))
-  ipcMain.handle('popout:bridge-message', withRateLimit('popout:bridge-message', RATE_LIMITS.SCAN, (_event, input: unknown) => service.handlePopoutBridgeMessage(popoutBridgeMessageSchema.parse(input))))
-  ipcMain.handle('popout:pin', withRateLimit('popout:pin', RATE_LIMITS.ACTION, (_event, input: unknown) => service.pinPopout(popoutPinSchema.parse(input))))
-  ipcMain.handle('popout:save-bounds', withRateLimit('popout:save-bounds', RATE_LIMITS.ACTION, (_event, input: unknown) => service.savePopoutBounds(popoutSaveBoundsSchema.parse(input))))
-  ipcMain.handle('popout:move-to-monitor', withRateLimit('popout:move-to-monitor', RATE_LIMITS.ACTION, (_event, input: unknown) => service.movePopoutToMonitor(popoutMoveToMonitorSchema.parse(input))))
-  ipcMain.handle('popout:promote-from-floating', withRateLimit('popout:promote-from-floating', RATE_LIMITS.ACTION, (_event, input: unknown) => service.promotePopoutFromFloating(popoutPromoteSchema.parse(input))))
-  ipcMain.handle('popout:demote', withRateLimit('popout:demote', RATE_LIMITS.ACTION, (_event, input: unknown) => service.demotePopout(popoutCloseSchema.parse(input))))
-
+  ipcMain.handle('port:popout-position-save', withRateLimit('port:popout-position-save', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    return service.savePortPopoutPosition(portPopoutPositionSaveRequestSchema.parse(input))
+  }))
+  ipcMain.handle('port:popout-pin', withRateLimit('port:popout-pin', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = portPopoutPinRequestSchema.parse(input)
+    requirePopoutOwnerOrMain(request.popoutId, event.sender.id)
+    return service.pinPortPopout(request)
+  }))
+  ipcMain.handle('port:popout-batch', withRateLimit('port:popout-batch', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireMainRenderer(event.sender.id)
+    return service.batchPortPopouts(portPopoutBatchRequestSchema.parse(input))
+  }))
+  ipcMain.handle('port:popout-sync', withRateLimit('port:popout-sync', RATE_LIMITS.SCAN, (event, input: unknown) => {
+    const request = portPopoutSyncRequestSchema.parse(input)
+    requirePopoutOwnerOrMain(request.popoutId, event.sender.id)
+    return service.syncPortPopout(request)
+  }))
+  ipcMain.handle('popout:bridge-message', withRateLimit('popout:bridge-message', {
+    channel: 'popout:bridge-message',
+    rateClass: 'high_freq_scan',
+    burstAllowance: 5,
+    perSenderBucket: true,
+    description: 'Per-popout bridge heartbeat and lifecycle messages',
+    source: 'R8.B/spec-02'
+  }, (event, input: unknown) => {
+    const message = popoutBridgeMessageSchema.parse(input)
+    if (message.type === 'handoff-prepare' || message.type === 'handoff-rollback' || message.type === 'handoff-commit') {
+      throw new Error('E_FORBIDDEN:main-only popout bridge message')
+    }
+    if (message.type === 'heartbeat') {
+      if (!service.isPopoutBridgeSender(message.windowId, event.sender.id)) {
+        throw new Error('E_FORBIDDEN:popout bridge sender')
+      }
+    } else if (message.type === 'content-ready') {
+      if (!service.isPopoutContentReadySender(message.windowId, event.sender.id)) {
+        throw new Error('E_FORBIDDEN:popout bridge sender')
+      }
+    } else {
+      requirePopoutOwnerOrMain(message.windowId, event.sender.id)
+    }
+    return service.handlePopoutBridgeMessage(message, event.sender.id)
+  }))
+  ipcMain.handle('popout:pin', withRateLimit('popout:pin', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = popoutPinSchema.parse(input)
+    requirePopoutOwnerOrMain(request.windowId, event.sender.id)
+    return service.pinPopout(request)
+  }))
+  ipcMain.handle('popout:save-bounds', withRateLimit('popout:save-bounds', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = popoutSaveBoundsSchema.parse(input)
+    requirePopoutMutationSender(request.windowId, event.sender.id)
+    return service.savePopoutBounds(request)
+  }))
+  ipcMain.handle('popout:move-to-monitor', withRateLimit('popout:move-to-monitor', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = popoutMoveToMonitorSchema.parse(input)
+    requirePopoutMutationSender(request.windowId, event.sender.id)
+    return service.movePopoutToMonitor(request)
+  }))
   ipcMain.handle('drawer:get-state', withRateLimit('drawer:get-state', RATE_LIMITS.QUERY, () => service.getDrawerState()))
-  ipcMain.handle('drawer:set-state', withRateLimit('drawer:set-state', RATE_LIMITS.ACTION, (_event, input: unknown) => service.setDrawerState(input)))
-  ipcMain.handle('drawer:save-layout', withRateLimit('drawer:save-layout', RATE_LIMITS.ACTION, (_event, input: unknown) => service.saveDrawerLayout(input)))
-  ipcMain.handle('drawer:load-layout', withRateLimit('drawer:load-layout', RATE_LIMITS.ACTION, (_event, input: unknown) => service.loadDrawerLayout(input)))
+  ipcMain.handle('drawer:set-state', withRateLimit('drawer:set-state', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    if (typeof input === 'object' && input !== null && Reflect.get(input, 'slot') === 'floating') {
+      throw new Error('E_FEATURE_RETIRED:floating drawer slot')
+    }
+    return service.setDrawerState(input)
+  }))
+  ipcMain.handle('drawer:save-layout', withRateLimit('drawer:save-layout', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    return service.saveDrawerLayout(input)
+  }))
+  ipcMain.handle('drawer:load-layout', withRateLimit('drawer:load-layout', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    return service.loadDrawerLayout(input)
+  }))
   ipcMain.handle('drawer:list-layouts', withRateLimit('drawer:list-layouts', RATE_LIMITS.QUERY, () => service.listDrawerLayouts()))
-  ipcMain.handle('drawer:morph-to-popout', withRateLimit('drawer:morph-to-popout', RATE_LIMITS.ACTION, (_event, input: unknown) => service.morphDrawerToPopout(input)))
-  ipcMain.handle('drawer:morph-from-popout', withRateLimit('drawer:morph-from-popout', RATE_LIMITS.ACTION, (_event, input: unknown) => service.morphPopoutToDrawer(input)))
+  ipcMain.handle('drawer:morph-to-popout', withRateLimit('drawer:morph-to-popout', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    requireTrustedRenderer(event.sender.id)
+    const request = drawerMorphToPopoutRequestSchema.parse(input)
+    if (request.detailSelection) requireMainRenderer(event.sender.id)
+    return service.morphDrawerToPopout(request)
+  }))
+  ipcMain.handle('drawer:morph-from-popout', withRateLimit('drawer:morph-from-popout', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = drawerMorphFromPopoutRequestSchema.parse(input)
+    requirePopoutMutationSender(request.popoutId, event.sender.id)
+    return service.morphPopoutToDrawer(request)
+  }))
 
   ipcMain.handle('command:list', withRateLimit('command:list', RATE_LIMITS.QUERY, () => service.listCommands()))
   ipcMain.handle('command:invoke', withRateLimit('command:invoke', RATE_LIMITS.ACTION, (_event, input: unknown) => service.invokeCommand(input as { commandId: string; args?: unknown; confirmedBy?: string })))
@@ -735,10 +968,10 @@ export function setupR8RuntimeHandlers(service: R8RuntimeService): void {
     const parsed = csvLaunchSchema.parse(input)
     return 'csvPath' in parsed ? service.launchCsv(parsed) : service.launchCsvRow(parsed)
   }))
-  ipcMain.handle('csv:pause', withRateLimit('csv:pause', RATE_LIMITS.ACTION, (_event, input: unknown) => service.pauseCsvSession(csvSessionActionSchema.parse(input))))
-  ipcMain.handle('csv:resume', withRateLimit('csv:resume', RATE_LIMITS.ACTION, (_event, input: unknown) => service.resumeCsvSession(csvSessionActionSchema.parse(input))))
-  ipcMain.handle('csv:abort', withRateLimit('csv:abort', RATE_LIMITS.ACTION, (_event, input: unknown) => service.abortCsvSession(csvSessionActionSchema.parse(input))))
-  ipcMain.handle('csv:list-sessions', withRateLimit('csv:list-sessions', RATE_LIMITS.QUERY, () => service.listCsvSessions()))
+  ipcMain.handle('csv:pause', withRateLimit('csv:pause', RATE_LIMITS.ACTION, (event, input: unknown) => service.pauseCsvSessionForSender(event.sender.id, csvSessionActionSchema.parse(input))))
+  ipcMain.handle('csv:resume', withRateLimit('csv:resume', RATE_LIMITS.ACTION, (event, input: unknown) => service.resumeCsvSessionForSender(event.sender.id, csvSessionActionSchema.parse(input))))
+  ipcMain.handle('csv:abort', withRateLimit('csv:abort', RATE_LIMITS.ACTION, (event, input: unknown) => service.abortCsvSessionForSender(event.sender.id, csvSessionActionSchema.parse(input))))
+  ipcMain.handle('csv:list-sessions', withRateLimit('csv:list-sessions', RATE_LIMITS.QUERY, event => service.listCsvSessionsForSender(event.sender.id)))
   ipcMain.handle('csv:list-templates', withRateLimit('csv:list-templates', RATE_LIMITS.QUERY, (_event, input: unknown) => service.listCsvTemplates(csvTemplateListRequestSchema.parse(input ?? {}))))
   ipcMain.handle('csv:save-template', withRateLimit('csv:save-template', RATE_LIMITS.ACTION, (_event, input: unknown) => service.saveCsvTemplate(csvSaveTemplateRequestSchema.parse(input))))
   ipcMain.handle('csv:delete-template', withRateLimit('csv:delete-template', RATE_LIMITS.ACTION, (_event, input: unknown) => service.deleteCsvTemplate(csvDeleteTemplateRequestSchema.parse(input))))
@@ -783,7 +1016,94 @@ export function setupR8RuntimeHandlers(service: R8RuntimeService): void {
   ipcMain.handle('inject:countdown-cancel', withRateLimit('inject:countdown-cancel', RATE_LIMITS.ACTION, (_event, input: unknown) => service.cancelInjectCountdown(injectCountdownCancelSchema.parse(input))))
   ipcMain.handle('inject:countdown-complete', withRateLimit('inject:countdown-complete', RATE_LIMITS.ACTION, (_event, input: unknown) => service.completeInjectCountdown(injectCountdownControlRequestSchema.parse(input))))
   ipcMain.handle('inject:first-time-confirm', withRateLimit('inject:first-time-confirm', RATE_LIMITS.ACTION, (_event, input: unknown) => service.confirmInjectFirstTime(injectFirstTimeConfirmRequestSchema.parse(input))))
+  // source: 0602/01-spec §3.8 / §4 — request-continue config + arm/disarm (default OFF, conservative).
+  ipcMain.handle('inject:request-continue-config-get', withRateLimit('inject:request-continue-config-get', RATE_LIMITS.QUERY, () => service.getRequestContinueConfig()))
+  ipcMain.handle('inject:request-continue-config-set', withRateLimit('inject:request-continue-config-set', RATE_LIMITS.ACTION, (_event, input: unknown) => service.setRequestContinueConfig(input)))
+  ipcMain.handle('inject:request-continue-arm', withRateLimit('inject:request-continue-arm', RATE_LIMITS.ACTION, (event, input: unknown) => service.armRequestContinue(input, event.sender.id)))
+  ipcMain.handle('inject:request-continue-disarm', withRateLimit('inject:request-continue-disarm', RATE_LIMITS.ACTION, (event, input: unknown) => service.disarmRequestContinue(input, event.sender.id)))
+  ipcMain.handle('inject:request-continue-list', withRateLimit('inject:request-continue-list', RATE_LIMITS.QUERY, () => service.listRequestContinue()))
+  ipcMain.handle('terminal:detect', withRateLimit('terminal:detect', RATE_LIMITS.ACTION, () => service.detectTerminals()))
+  ipcMain.handle('terminal:launch', withRateLimit('terminal:launch', RATE_LIMITS.ACTION, (_event, input: unknown) => service.launchTerminal(launchSpecSchema.parse(input))))
+  ipcMain.handle('terminal:open-workdir', withRateLimit('terminal:open-workdir', RATE_LIMITS.ACTION, (_event, input: unknown) => service.openTerminalWorkdir(terminalOpenWorkdirSchema.parse(input))))
+  ipcMain.handle('terminal:managed-capabilities', withRateLimit('terminal:managed-capabilities', RATE_LIMITS.BURST, event => {
+    service.assertManagedTerminalSender(event.sender.id)
+    return service.managedTerminalCapabilities()
+  }))
+  ipcMain.handle('terminal:managed-list', withRateLimit('terminal:managed-list', RATE_LIMITS.QUERY, event => service.listManagedTerminalsForSender(event.sender.id)))
+  ipcMain.handle('terminal:managed-subscribe', withRateLimit('terminal:managed-subscribe', RATE_LIMITS.BURST, (event, input: unknown) => (
+    service.subscribeManagedTerminal(event.sender.id, managedTerminalSessionRequestSchema.parse(input), event.sender)
+  )))
+  // Cleanup is idempotent and must not be blocked by a burst quota, otherwise hidden renderers
+  // remain subscribed to terminal output after a tab switch.
+  ipcMain.handle('terminal:managed-unsubscribe', (event, input: unknown) => (
+    service.unsubscribeManagedTerminal(event.sender.id, managedTerminalSessionRequestSchema.parse(input))
+  ))
+  ipcMain.handle('terminal:managed-create', withRateLimit('terminal:managed-create', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = managedTerminalCreateRequestSchema.parse(input)
+    return service.createManagedTerminalForSender(event.sender.id, request)
+  }))
+  ipcMain.handle('terminal:managed-resume-codex', withRateLimit('terminal:managed-resume-codex', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = managedTerminalResumeCodexRequestSchema.parse(input)
+    service.assertManagedTerminalSender(event.sender.id, { ownerTaskId: request.ownerTaskId })
+    return service.resumeCodexManagedTerminal(request)
+  }))
+  ipcMain.handle('terminal:managed-read', withRateLimit('terminal:managed-read', RATE_LIMITS.QUERY, (event, input: unknown) => {
+    const request = managedTerminalReadRequestSchema.parse(input)
+    service.assertManagedTerminalSender(event.sender.id, { sessionId: request.sessionId })
+    return service.readManagedTerminal(request)
+  }))
+  ipcMain.handle('terminal:managed-write', withRateLimit('terminal:managed-write', RATE_LIMITS.BURST, (event, input: unknown) => {
+    const request = managedTerminalWriteRequestSchema.parse(input)
+    service.assertManagedTerminalSender(event.sender.id, { sessionId: request.sessionId })
+    return service.writeManagedTerminal(request)
+  }))
+  ipcMain.handle('terminal:managed-resize', withRateLimit('terminal:managed-resize', RATE_LIMITS.BURST, (event, input: unknown) => {
+    const request = managedTerminalResizeRequestSchema.parse(input)
+    service.assertManagedTerminalSender(event.sender.id, { sessionId: request.sessionId })
+    return service.resizeManagedTerminal(request)
+  }))
+  ipcMain.handle('terminal:managed-close', withRateLimit('terminal:managed-close', RATE_LIMITS.ACTION, (event, input: unknown) => {
+    const request = managedTerminalCloseRequestSchema.parse(input)
+    service.assertManagedTerminalSender(event.sender.id, { sessionId: request.sessionId })
+    return service.closeManagedTerminal(request)
+  }))
+  ipcMain.handle('console:read-tail', withRateLimit('console:read-tail', 'medium_query', (event, input: unknown) => (
+    service.consoleReadTailForSender(event.sender.id, consoleReadRequestSchema.parse(input))
+  )))
+  ipcMain.handle('console:target-capability', withRateLimit('console:target-capability', RATE_LIMITS.ACTION, (_event, input: unknown) => service.consoleTargetCapability(consoleTargetCapabilityRequestSchema.parse(input))))
+  ipcMain.handle('console:probe', withRateLimit('console:probe', RATE_LIMITS.ACTION, () => service.consoleProbe()))
+  ipcMain.handle('profile:list', withRateLimit('profile:list', RATE_LIMITS.QUERY, (_event, input: unknown) => service.listProfiles(input)))
+  ipcMain.handle('profile:get', withRateLimit('profile:get', RATE_LIMITS.QUERY, (_event, input: unknown) => service.getProfile(input)))
+  ipcMain.handle('profile:create', withRateLimit('profile:create', RATE_LIMITS.ACTION, (_event, input: unknown) => service.createProfile(input)))
+  ipcMain.handle('profile:update', withRateLimit('profile:update', RATE_LIMITS.ACTION, (_event, input: unknown) => service.updateProfile(input)))
+  ipcMain.handle('profile:delete', withRateLimit('profile:delete', RATE_LIMITS.ACTION, (_event, input: unknown) => service.deleteProfile(input)))
+  ipcMain.handle('profile:activate', withRateLimit('profile:activate', RATE_LIMITS.ACTION, (_event, input: unknown) => service.activateProfile(input)))
+  ipcMain.handle('profile:get-active', withRateLimit('profile:get-active', RATE_LIMITS.QUERY, (_event, input: unknown) => service.getActiveProfile(input)))
+  ipcMain.handle('profile:safety-summary', withRateLimit('profile:safety-summary', RATE_LIMITS.QUERY, (_event, input: unknown) => service.profileSafetySummary(input)))
+  ipcMain.handle('profile:launch', withRateLimit('profile:launch', RATE_LIMITS.ACTION, (_event, input: unknown) => service.launchProfile(input)))
+  ipcMain.handle('profile:list-mcp', withRateLimit('profile:list-mcp', RATE_LIMITS.QUERY, (_event, input: unknown) => service.listProfileMcp(input)))
+  ipcMain.handle('profile:list-skills', withRateLimit('profile:list-skills', RATE_LIMITS.QUERY, (_event, input: unknown) => service.listProfileSkills(input)))
+  ipcMain.handle('profile:l1-unlock', withRateLimit('profile:l1-unlock', RATE_LIMITS.ACTION, (_event, input: unknown) => service.unlockProfileL1(input)))
+  ipcMain.handle('profile:l1-status', withRateLimit('profile:l1-status', 'meta', () => service.profileL1Status()))
+  // source: 0602/05-spec §4 — F4 Tab persistence handlers (relaunch spawns only via terminal:launch).
+  ipcMain.handle('tab:list', withRateLimit('tab:list', RATE_LIMITS.QUERY, () => service.listTabs()))
+  ipcMain.handle('tab:get', withRateLimit('tab:get', RATE_LIMITS.QUERY, (_event, input: unknown) => service.getTab(input)))
+  ipcMain.handle('tab:upsert', withRateLimit('tab:upsert', RATE_LIMITS.ACTION, (_event, input: unknown) => service.upsertTab(input)))
+  ipcMain.handle('tab:delete', withRateLimit('tab:delete', RATE_LIMITS.ACTION, (_event, input: unknown) => service.deleteTab(input)))
+  ipcMain.handle('tab:reorder', withRateLimit('tab:reorder', RATE_LIMITS.ACTION, (_event, input: unknown) => service.reorderTabs(input)))
+  ipcMain.handle('tab:group-list', withRateLimit('tab:group-list', RATE_LIMITS.QUERY, () => service.listTabGroups()))
+  ipcMain.handle('tab:group-upsert', withRateLimit('tab:group-upsert', RATE_LIMITS.ACTION, (_event, input: unknown) => service.upsertTabGroup(input)))
+  ipcMain.handle('tab:group-delete', withRateLimit('tab:group-delete', RATE_LIMITS.ACTION, (_event, input: unknown) => service.deleteTabGroup(input)))
+  ipcMain.handle('tab:capture-current', withRateLimit('tab:capture-current', RATE_LIMITS.ACTION, (_event, input: unknown) => service.captureCurrentTab(input)))
+  ipcMain.handle('tab:relaunch', withRateLimit('tab:relaunch', RATE_LIMITS.ACTION, (_event, input: unknown) => service.relaunchTab(input)))
+  ipcMain.handle('tab:batch-relaunch', withRateLimit('tab:batch-relaunch', RATE_LIMITS.ACTION, (_event, input: unknown) => service.batchRelaunchTabs(input)))
+  ipcMain.handle('tab:batch-estimate', withRateLimit('tab:batch-estimate', RATE_LIMITS.QUERY, (_event, input: unknown) => service.tabBatchEstimate(input)))
+  ipcMain.handle('tab:list-recoverable', withRateLimit('tab:list-recoverable', RATE_LIMITS.QUERY, () => service.listRecoverableTabs()))
+  ipcMain.handle('tab:recover', withRateLimit('tab:recover', RATE_LIMITS.ACTION, (_event, input: unknown) => service.recoverTabs(input)))
   ipcMain.handle('notify:emit', withRateLimit('notify:emit', RATE_LIMITS.ACTION, (_event, input: unknown) => service.emitNotification(input)))
+  ipcMain.handle('notify:test-os', withRateLimit('notify:test-os', RATE_LIMITS.ACTION, (event, input: unknown) => service.testOsNotification(input, {
+    senderId: event.sender.id, supported: nativeNotificationsEnabledForLaunch() && Notification.isSupported(), locale: getCurrentLocale()
+  })))
   ipcMain.handle('notify:list', withRateLimit('notify:list', RATE_LIMITS.QUERY, (_event, input: unknown) => service.listNotifications(notificationListRequestSchema.parse(input ?? {}))))
   ipcMain.handle('notify:dismiss', withRateLimit('notify:dismiss', RATE_LIMITS.ACTION, (_event, input: unknown) => service.dismissNotification(notificationDismissSchema.parse(input))))
   ipcMain.handle('notify:configure-aggregation', withRateLimit('notify:configure-aggregation', RATE_LIMITS.ACTION, (_event, input: unknown) => service.configureNotificationAggregation(notificationAggregationSchema.parse(input ?? {}))))
@@ -910,10 +1230,25 @@ export function setupR8RuntimeHandlers(service: R8RuntimeService): void {
   registerContractOnlyHandlers(service)
 }
 
-export function cleanupR8RuntimeHandlers(): void {
-  activeR8RuntimeService?.dispose?.()
+export async function cleanupR8RuntimeHandlers(): Promise<void> {
+  if (activeR8RuntimeService) retiringR8RuntimeServices.add(activeR8RuntimeService)
   activeR8RuntimeService = null
   for (const channel of R8_RUNTIME_CHANNELS) {
     ipcMain.removeHandler(channel)
   }
+  let failures: unknown[] = []
+  for (let attempt = 0; attempt < 2 && retiringR8RuntimeServices.size > 0; attempt += 1) {
+    const services = [...retiringR8RuntimeServices]
+    const results = await Promise.allSettled(
+      services.map(service => Promise.resolve().then(() => service.dispose?.()))
+    )
+    failures = []
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') retiringR8RuntimeServices.delete(services[index])
+      else failures.push(result.reason)
+    })
+  }
+  if (retiringR8RuntimeServices.size === 0) return
+  if (failures.length === 1) throw failures[0]
+  throw new AggregateError(failures, 'E_R8_RUNTIME_DISPOSE_UNRESOLVED')
 }

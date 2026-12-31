@@ -80,7 +80,8 @@ export const DEFAULT_WIDGET_IDS: DashboardWidgetId[] = [
   'system-resource',
   'notifications',
   'topology-mini',
-  'treemap-mini'
+  'treemap-mini',
+  'recent-uri'
 ]
 
 export function createDashboardGridItem(
@@ -93,8 +94,8 @@ export function createDashboardGridItem(
     widgetId,
     x: overrides.x ?? (index % 4) * 3,
     y: overrides.y ?? Math.floor(index / 4) * 3,
-    w: overrides.w ?? (widgetId === 'treemap-mini' ? 6 : 3),
-    h: overrides.h ?? (widgetId === 'treemap-mini' || widgetId === 'system-resource' ? 4 : 3),
+    w: overrides.w ?? (widgetId === 'treemap-mini' || widgetId === 'recent-uri' ? 6 : 3),
+    h: overrides.h ?? (widgetId === 'treemap-mini' || widgetId === 'recent-uri' || widgetId === 'system-resource' ? 4 : 3),
     minW: overrides.minW ?? 2,
     minH: overrides.minH ?? 2,
     maxW: overrides.maxW,
@@ -128,7 +129,19 @@ export function createDashboardLayout(name = 'default', widgetIds: DashboardWidg
   return dashboardLayoutSchema.parse({
     name,
     layouts: Object.fromEntries(
-      DASHBOARD_BREAKPOINTS.map(breakpoint => [breakpoint, flowDashboardItems(items, DASHBOARD_COLS[breakpoint])])
+      DASHBOARD_BREAKPOINTS.map(breakpoint => {
+        const cols = DASHBOARD_COLS[breakpoint]
+        const responsiveItems = cols <= DASHBOARD_COLS.md
+          ? items.map(item => ({
+              ...item,
+              w: cols,
+              h: ['process-summary', 'port-summary', 'window-summary', 'ai-task-queue', 'notifications'].includes(item.widgetId)
+                ? Math.max(item.h, 5)
+                : item.h
+            }))
+          : items
+        return [breakpoint, flowDashboardItems(responsiveItems, cols)]
+      })
     ),
     cols: DASHBOARD_COLS,
     rowHeight: 50,

@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
-export const featureFlagNameSchema = z.string().regex(/^R8\.[A-C]\.[a-z0-9.-]+$/)
+// source: 00-master-prd §5 — R9.* flags added additively; existing R8.[A-C].* form preserved.
+export const featureFlagNameSchema = z.string().regex(/^(R8\.[A-C]\.[a-z0-9.-]+|R9\.(F[1-4]|console)\.[A-Za-z0-9.-]+)$/)
 export const featureFlagStatusSchema = z.enum(['enabled', 'disabled', 'deferred'])
 
 export const featureFlagDefinitionSchema = z.object({
@@ -95,9 +96,9 @@ export const R8A_FEATURE_FLAGS = [
 
 export const R8B_FEATURE_FLAGS = [
   defineFlag('R8.B.port', 'R8.B/prd', 'Aggregate gate for R8.B port detail, popout, layout, and security surfaces.'),
-  defineFlag('R8.B.port.popout-system', 'R8.B/spec-01', 'Port popout entry system with four real trigger surfaces.', { dependsOn: ['R8.A.port.card-improve'] }),
+  defineFlag('R8.B.port.popout-system', 'R8.B/spec-01', 'Typed BrowserWindow detach contract shared by supported port entry points.', { dependsOn: ['R8.A.port.card-improve'] }),
   defineFlag('R8.B.popout.browserwindow', 'R8.B/spec-02', 'BrowserWindow-backed popouts with bridge-safe multi-display migration.', { dependsOn: ['R8.B.port.popout-system'] }),
-  defineFlag('R8.B.drawer.system', 'R8.B/spec-03', 'Five-slot drawer system for top, right, bottom, floating, and status surfaces.'),
+  defineFlag('R8.B.drawer.system', 'R8.B/spec-03', 'Four-slot docked drawer system for top, right, bottom, and statusbar surfaces.'),
   defineFlag('R8.B.command.palette', 'R8.B/spec-04', 'cmdk command palette and URI command resolution.', { dependsOn: ['R8.A.libs.cmdk'] }),
   defineFlag('R8.B.dashboard.grid', 'R8.B/spec-05', 'React-grid-layout dashboard workspace with persisted presets.', { dependsOn: ['R8.A.libs.grid-layout'] }),
   defineFlag('R8.B.process.treemap-tree', 'R8.B/spec-06', 'Process treemap and virtualized tree views over the unified process VM.', { dependsOn: ['R8.A.process.unified-vm'] }),
@@ -173,10 +174,29 @@ export const R8C_FEATURE_FLAGS = [
   defineFlag('R8.C.ocr.interface', 'R8.C/spec-39', 'OCR interface intentionally hard-disabled until a future batch.', { status: 'disabled', defaultEnabled: false })
 ] as const satisfies readonly FeatureFlagDefinition[]
 
+// source: 00-master-prd §5 — R9 round feature flags (AI detection / system monitor / profile / tab).
+// Defaults expose the accepted R9 user flows while preserving runtime overrides; flag OFF returns to R8 behaviour.
+export const R9_FEATURE_FLAGS = [
+  defineFlag('R9.F1.contentDetection', '0602/01-spec §3.4', 'ConsoleBridge read-screen content signal participates in detection (auto-degrades when attach unavailable).'),
+  defineFlag('R9.F1.everActiveGate', '0602/01-spec §3.2', 'Ever-active completion gate state-machine guard (core anti-false-complete).'),
+  defineFlag('R9.F1.strictPatterns', '0602/01-spec §3.3', 'Tightened completion patterns (anchored Ready, bare prompt is not completion, stronger line evidence); flag OFF restores R8 patterns.'),
+  defineFlag('R9.F1.windowLevel', '0602/01-spec §3.5', 'AI task admission requires process identity plus matching terminal title or console content; flag OFF restores R8 process-only admission.'),
+  defineFlag('R9.F1.requestContinue', '0602/01-spec §3.8', 'Request-continue auto-injection master switch (conservative, opt-in per config and per target).', { dependsOn: ['R9.F1.contentDetection', 'R9.console.bridge'] }),
+  defineFlag('R9.F2.allProcessMode', '0602/02-spec §5.1', 'All-process scan mode available from the show-all toggle; dev-filtered remains the default mode.'),
+  defineFlag('R9.F2.trueSystemMetrics', '0602/02-spec §5.2', 'True system totals (systeminformation/PDH) replace the dev-sum summary display; old fields kept.'),
+  defineFlag('R9.F2.deepRowFields', '0602/02-spec §5.3', 'Main row shows threads, handles, priority, user, and real start time.'),
+  defineFlag('R9.F2.perProcDiskNetGpu', '0602/02-spec §5.4', 'Per-process disk, network, and GPU rates (best-effort, heavier, off by default).', { status: 'disabled', defaultEnabled: false }),
+  defineFlag('R9.F3.profiles', '0602/04-spec', 'Profile capability for launch-time injected AI-CLI configuration.'),
+  defineFlag('R9.F3.danger', '0602/04-spec §5.4', 'Profile and tab dangerous/yolo flags (double gate, requires L1 unlock).', { status: 'disabled', defaultEnabled: false, dependsOn: ['R9.F3.profiles'] }),
+  defineFlag('R9.F4.tabPersistence', '0602/05-spec', 'Tab session persistence with one-click batch relaunch.'),
+  defineFlag('R9.console.bridge', '0602/03-spec §5.2', 'ConsoleBridge utility process (degrades to title-only when unavailable).')
+] as const satisfies readonly FeatureFlagDefinition[]
+
 export const R8_FEATURE_FLAGS = [
   ...R8A_FEATURE_FLAGS,
   ...R8B_FEATURE_FLAGS,
-  ...R8C_FEATURE_FLAGS
+  ...R8C_FEATURE_FLAGS,
+  ...R9_FEATURE_FLAGS
 ] as const satisfies readonly FeatureFlagDefinition[]
 
 export const featureFlagRegistrySchema = z.array(featureFlagDefinitionSchema).superRefine((flags, context) => {

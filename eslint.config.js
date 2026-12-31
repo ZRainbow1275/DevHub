@@ -58,10 +58,20 @@ export default tseslint.config(
   {
     ignores: [
       'out/**',
+      // Generated Monaco bundle; lint the source files rather than the 12 MB asset.
+      'src/renderer/public/.devhub-monaco-worker/ts.worker.js',
       'release/**',
       'node_modules/**',
       'coverage/**',
       'dist/**',
+      'artifacts/**',
+      'tmp/**',
+      'playwright-report/**',
+      'test-results/**',
+      'electron.vite.config.d.ts',
+      'vitest.config.d.ts',
+      'playwright.config.d.ts',
+      '.gitnexus/**',
       '*.config.js',
       '*.config.ts'
     ]
@@ -70,12 +80,22 @@ export default tseslint.config(
   ...tseslint.configs.recommended,
   {
     files: ['scripts/**/*.{js,mjs,cjs}'],
+    ignores: ['scripts/native-shell-contrast/scenario.js'],
     languageOptions: {
       globals: {
         ...globals.node,
         ...globals.es2021
       }
     }
+  },
+  {
+    files: ['scripts/native-shell-contrast/electron-{host,preload}.cjs'],
+    languageOptions: { sourceType: 'commonjs' },
+    rules: { '@typescript-eslint/no-require-imports': 'off' }
+  },
+  {
+    files: ['scripts/native-shell-contrast/scenario.js'],
+    languageOptions: { globals: { ...globals.browser, ...globals.es2021 } }
   },
   {
     files: ['src/**/*.{ts,tsx}'],

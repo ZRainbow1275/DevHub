@@ -1,13 +1,35 @@
 import { performance } from 'node:perf_hooks'
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { BrandLogo } from './BrandLogo'
 import { Icon } from './Icon'
 import { resolveRendererIcon } from './IconResolver'
 import { resolveIconDefaultsForTheme } from './useIcon'
+import { RENDERER_ICON_REGISTRY } from './registry'
+
+vi.mock('lucide-react', () => {
+  throw new Error('Icons must use individual ESM modules')
+})
+vi.mock('@tabler/icons-react', () => {
+  throw new Error('Icons must use individual ESM modules')
+})
+vi.mock('@icons-pack/react-simple-icons', () => {
+  throw new Error('Icons must use individual ESM modules')
+})
 
 describe('Icon', () => {
+  const registeredTokens = Object.entries(RENDERER_ICON_REGISTRY).flatMap(([library, entries]) => (
+    Object.keys(entries).map(name => `${library}:${name}`)
+  ))
+
+  it.each(registeredTokens)('renders registered glyph %s without a fallback', token => {
+    const markup = renderToStaticMarkup(<Icon token={token} decorative />)
+    expect(resolveRendererIcon(token).available).toBe(true)
+    expect(markup).toContain(`data-icon-token="${token}"`)
+    expect(markup).toMatch(/<(svg|img)\b/)
+  })
+
   it('renders decorative icons outside the accessibility tree', () => {
     const { container } = render(<Icon token="lucide:Search" decorative size={16} className="text-accent" />)
     const icon = container.querySelector('[data-icon-token="lucide:Search"]')
@@ -58,6 +80,32 @@ describe('Icon', () => {
     expect(icon).toHaveAttribute('data-icon-motion-level', 'expressive')
     expect(icon).toHaveStyle({ width: '20px', height: '20px' })
     expect(svg).toHaveAttribute('stroke-width', '1.35')
+  })
+
+  it('shares one theme observer across all mounted icons', () => {
+    const observe = vi.spyOn(MutationObserver.prototype, 'observe')
+    const { unmount } = render(
+      <div>
+        {Array.from({ length: 20 }, (_, index) => (
+          <Icon key={index} token="lucide:Search" decorative />
+        ))}
+      </div>,
+    )
+
+    expect(observe).toHaveBeenCalledTimes(1)
+    unmount()
+    observe.mockRestore()
+  })
+
+  it('updates mounted icons when the shared theme axes change', async () => {
+    document.documentElement.dataset.density = 'compact'
+    const { container } = render(<Icon token="lucide:Search" decorative />)
+    const icon = container.querySelector('[data-icon-token="lucide:Search"]')
+    expect(icon).toHaveAttribute('data-icon-density', 'compact')
+
+    document.documentElement.dataset.density = 'comfortable'
+
+    await waitFor(() => expect(icon).toHaveAttribute('data-icon-density', 'comfortable'))
   })
 
   it('keeps mixed icon token rendering under the 1ms per icon budget', () => {

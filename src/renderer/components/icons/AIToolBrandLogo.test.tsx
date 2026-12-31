@@ -1,7 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AIToolType } from '@shared/types-extended'
 import { AIToolBrandLogo, BRAND_LOGO_TOOL_TYPES } from './AIToolBrandLogo'
+
+vi.mock('@icons-pack/react-simple-icons', () => {
+  throw new Error('Icons must use individual ESM modules')
+})
 
 const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
 const BRAND_TOOL_TYPES = BRAND_LOGO_TOOL_TYPES.filter((toolType) => toolType !== 'other') as AIToolType[]

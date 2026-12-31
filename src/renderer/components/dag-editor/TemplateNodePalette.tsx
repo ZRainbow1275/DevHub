@@ -15,6 +15,17 @@ function templatesBySource(templates: readonly NodeTemplate[], source: NodeTempl
   return templates.filter(template => template.source === source)
 }
 
+function templateDisplayName(template: NodeTemplate, t: ReturnType<typeof useT>['t']): string {
+  switch (template.id) {
+    case 'builtin-code-review': return t('dag.templatePalette.builtin.codeReview', 'Code review')
+    case 'builtin-write-tests': return t('dag.templatePalette.builtin.writeTests', 'Write tests')
+    case 'builtin-fix-bug': return t('dag.templatePalette.builtin.fixBug', 'Fix bug')
+    case 'builtin-commit': return t('dag.templatePalette.builtin.commit', 'Commit')
+    case 'builtin-pr-description': return t('dag.templatePalette.builtin.prDescription', 'PR description')
+    default: return template.name
+  }
+}
+
 export function TemplateNodePalette({
   canInsert,
   canSaveSelected,
@@ -38,24 +49,24 @@ export function TemplateNodePalette({
           <div className="text-xs font-bold uppercase text-text-muted">{t('dag.templatePalette.eyebrow', 'Template Nodes')}</div>
           <div className="text-xs text-text-muted">{counts}</div>
         </div>
-        <button type="button" className="btn-secondary" disabled={!canSaveSelected} onClick={onSaveSelected}>保存选中为模板</button>
+        <button type="button" className="btn-secondary" disabled={!canSaveSelected} onClick={onSaveSelected}>{t('dag.templatePalette.saveSelected', 'Save selected as template')}</button>
       </div>
 
       <div className="grid gap-2 lg:grid-cols-[1fr_auto]">
         <select aria-label={t('dag.templatePalette.node', 'Node template')} className="border border-surface-700 bg-surface-950 px-3 py-2 text-xs text-text-primary radius-sm" value={selectedTemplateId} onChange={event => onSelectTemplate(event.currentTarget.value)}>
-          <option value="">选择模板</option>
+          <option value="">{t('dag.templatePalette.select', 'Select a template')}</option>
           {builtinTemplates.length > 0 && (
-            <optgroup label="内置模板">
-              {builtinTemplates.map(template => <option key={template.id} value={template.id}>{template.name}</option>)}
+            <optgroup label={t('dag.templatePalette.builtinGroup', 'Built-in templates')}>
+              {builtinTemplates.map(template => <option key={template.id} value={template.id}>{templateDisplayName(template, t)}</option>)}
             </optgroup>
           )}
           {userTemplates.length > 0 && (
-            <optgroup label="用户模板">
+            <optgroup label={t('dag.templatePalette.userGroup', 'User templates')}>
               {userTemplates.map(template => <option key={template.id} value={template.id}>{template.name}</option>)}
             </optgroup>
           )}
         </select>
-        <button type="button" className="btn-secondary" disabled={!canInsert} onClick={onInsert}>插入模板</button>
+        <button type="button" className="btn-secondary" disabled={!canInsert} onClick={onInsert}>{t('dag.templatePalette.insert', 'Insert template')}</button>
       </div>
 
       <div className="flex flex-wrap gap-2" aria-label={t('dag.templatePalette.builtinQuickPicks', 'Builtin template quick picks')}>
@@ -66,7 +77,7 @@ export function TemplateNodePalette({
             className={selectedTemplateId === template.id ? 'btn-primary' : 'btn-secondary'}
             onClick={() => onSelectTemplate(template.id)}
           >
-            {template.name}
+            {templateDisplayName(template, t)}
           </button>
         ))}
       </div>

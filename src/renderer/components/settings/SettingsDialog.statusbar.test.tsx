@@ -1,11 +1,13 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '@shared/types'
 import type { CustomCommand, StatusbarConfig } from '@shared/schemas/r8-runtime'
 import { createEmptyStatusAggregate, STATUSBAR_CONFIG_CHANGE_EVENT } from '../statusbar/statusbar-model'
 import { AnnouncementProvider } from '../a11y/AnnouncementProvider'
 import { LocaleProvider } from '../i18n/LocaleProvider'
+import { A11yRuntimeProvider } from '../../hooks/useA11yRuntime'
 import { DEFAULT_A11Y_OS_PREFS, DEFAULT_A11Y_PREFS } from '../../utils/a11y-checks'
+import i18n from '../../i18n'
 import { SettingsDialog } from './SettingsDialog'
 
 function buildStatusbarConfig(): StatusbarConfig {
@@ -16,7 +18,7 @@ function buildStatusbarConfig(): StatusbarConfig {
   }
 }
 
-function installDevhubMock(config: StatusbarConfig) {
+function installDevhubMock(config: StatusbarConfig, locale: 'zh-CN' | 'en-US' = 'zh-CN') {
   const setConfig = vi.fn(async (nextConfig: StatusbarConfig) => nextConfig)
   const reset = vi.fn(async () => config)
   const getConfig = vi.fn(async () => config)
@@ -26,7 +28,7 @@ function installDevhubMock(config: StatusbarConfig) {
   const getFlag = vi.fn(async () => true)
   const setFlag = vi.fn(async (flag: string, value: boolean, confirmedBy?: string) => ({ flag, value, confirmedBy: confirmedBy ?? null }))
   const checkedAt = Date.now()
-  const toolResults = (['codex', 'claude', 'gemini', 'cursor', 'copilot'] as const).map(tool => ({
+  const toolResults = (['codex', 'claude', 'gemini', 'cursor', 'copilot', 'antigravity'] as const).map(tool => ({
     tool,
     found: false,
     version: null,
@@ -45,7 +47,7 @@ function installDevhubMock(config: StatusbarConfig) {
       settings: { get: getSettings, update: updateSettings },
       system: { getDrives },
       i18n: {
-        getLocale: vi.fn(async () => ({ locale: 'zh-CN' })),
+        getLocale: vi.fn(async () => ({ locale })),
         setLocale: vi.fn(async (locale: 'zh-CN' | 'en-US') => ({ success: true, locale })),
         listLocales: vi.fn(async () => ({ manifest: [] }))
       },
@@ -81,6 +83,10 @@ function installDevhubMock(config: StatusbarConfig) {
 }
 
 describe('R8.B SettingsDialog statusbar controls', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN')
+  })
+
   it('persists tile visibility through the statusbar config bridge and dispatches a local update event', async () => {
     const config = buildStatusbarConfig()
     const bridge = installDevhubMock(config)
@@ -173,7 +179,7 @@ describe('R8.B SettingsDialog statusbar controls', () => {
     render(
       <LocaleProvider>
         <AnnouncementProvider>
-          <SettingsDialog isOpen onClose={vi.fn()} />
+          <A11yRuntimeProvider><SettingsDialog isOpen onClose={vi.fn()} /></A11yRuntimeProvider>
         </AnnouncementProvider>
       </LocaleProvider>
     )
@@ -205,7 +211,7 @@ describe('R8.B SettingsDialog statusbar controls', () => {
     render(
       <LocaleProvider>
         <AnnouncementProvider>
-          <SettingsDialog isOpen onClose={vi.fn()} />
+          <A11yRuntimeProvider><SettingsDialog isOpen onClose={vi.fn()} /></A11yRuntimeProvider>
         </AnnouncementProvider>
       </LocaleProvider>
     )
@@ -218,13 +224,18 @@ describe('R8.B SettingsDialog statusbar controls', () => {
     await waitFor(() => expect(bridge.setFlag).toHaveBeenCalledWith('R8.B.dashboard.grid', false, 'settings-dialog'))
   })
 
-  it('renders the in-app About fair-use notice from Advanced settings', async () => {
+  it('renders the branded About surface, fixed external links, and copyable contacts', async () => {
     installDevhubMock(buildStatusbarConfig())
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText }
+    })
 
     render(
       <LocaleProvider>
         <AnnouncementProvider>
-          <SettingsDialog isOpen onClose={vi.fn()} />
+          <A11yRuntimeProvider><SettingsDialog isOpen onClose={vi.fn()} /></A11yRuntimeProvider>
         </AnnouncementProvider>
       </LocaleProvider>
     )
@@ -232,10 +243,70 @@ describe('R8.B SettingsDialog statusbar controls', () => {
     fireEvent.click(await screen.findByRole('button', { name: /高级/ }))
     const notice = await screen.findByTestId('settings-about-fair-use')
 
-    expect(notice).toHaveTextContent('厂商名称与 logo')
+    expect(notice).toHaveTextContent('名称/标识仅识别工具/服务/集成')
     expect(notice).toHaveTextContent('OpenAI')
-    expect(notice).toHaveTextContent('不表示赞助、背书、授权代理或商业从属关系')
+    expect(notice).toHaveTextContent('不代表赞助/背书/授权代理/商业从属')
     expect(notice).toHaveTextContent('AGPL-3.0')
-    expect(notice).toHaveTextContent('trademark and fair-use notice')
+    expect(notice).toHaveTextContent('商标和合理使用声明')
+    expect(within(notice).getByTestId('devhub-brand-mark')).toBeInTheDocument()
+    expect(within(notice).getAllByTestId('settings-about-focus')).toHaveLength(3)
+
+    const github = within(notice).getByRole('link', { name: /GitHub/ })
+    const x = within(notice).getByRole('link', { name: /@zrainbo/ })
+    expect(github).toHaveAttribute('href', 'https://github.com/ZRainbow1275/DevHub')
+    expect(x).toHaveAttribute('href', 'https://x.com/zrainbo')
+
+    fireEvent.click(within(notice).getByRole('button', { name: /niceday1257/ }))
+    fireEvent.click(within(notice).getByRole('button', { name: /高天方寒/ }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2))
+    expect(writeText).toHaveBeenNthCalledWith(1, 'niceday1257')
+    expect(writeText).toHaveBeenNthCalledWith(2, '高天方寒')
+    expect(within(notice).getByRole('status')).toHaveTextContent('已复制')
+  })
+
+  it('renders Scan, Notifications, Windows, and Advanced settings in English without Chinese product copy', async () => {
+    await i18n.changeLanguage('en-US')
+    installDevhubMock(buildStatusbarConfig(), 'en-US')
+
+    render(
+      <LocaleProvider>
+        <AnnouncementProvider>
+          <A11yRuntimeProvider><SettingsDialog isOpen onClose={vi.fn()} /></A11yRuntimeProvider>
+        </AnnouncementProvider>
+      </LocaleProvider>
+    )
+
+    await screen.findByRole('heading', { name: 'Application Settings' })
+
+    const expectNoChineseProductCopy = () => {
+      const visibleCopy = (document.body.textContent ?? '').replaceAll('简体中文', '')
+      expect(visibleCopy).not.toMatch(/[一-龥]/)
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: /^Scan/ }))
+    expect(await screen.findByText('Scan drives')).toBeInTheDocument()
+    expect(screen.getByText('Allowed project paths')).toBeInTheDocument()
+    expect(screen.getByText('1 sec')).toBeInTheDocument()
+    expect(screen.getByText('30 sec')).toBeInTheDocument()
+    expect(screen.queryByText('1000 sec')).toBeNull()
+    expect(screen.queryByText('30000 sec')).toBeNull()
+    expectNoChineseProductCopy()
+
+    fireEvent.click(screen.getByRole('button', { name: /^Notifications/ }))
+    expect(screen.getByText('Notification settings')).toBeInTheDocument()
+    expect(screen.getByText('Do not disturb')).toBeInTheDocument()
+    expectNoChineseProductCopy()
+
+    fireEvent.click(screen.getByRole('button', { name: /^Windows/ }))
+    expect(screen.getByText('Window management')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Port independent window' })).toBeInTheDocument()
+    expectNoChineseProductCopy()
+
+    fireEvent.click(screen.getByRole('button', { name: /^Advanced/ }))
+    expect(await screen.findByText('Startup and tray')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Command palette custom commands' })).toBeInTheDocument()
+    expect(screen.getByText('About and trademark notice')).toBeInTheDocument()
+    expect(screen.getByText('Port security')).toBeInTheDocument()
+    expectNoChineseProductCopy()
   })
 })

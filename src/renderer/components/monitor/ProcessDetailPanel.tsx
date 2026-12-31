@@ -1,5 +1,5 @@
-import { memo, useState, useEffect, useCallback } from 'react'
-import { ProcessRelationship, ProcessInfo, PortInfo, NetworkConnectionInfo, LoadedModuleInfo } from '@shared/types-extended'
+import { memo, useState, useEffect, useCallback, useRef } from 'react'
+import { ProcessRelationship, ProcessInfo, PortInfo, ProcessConnectionsResult, ProcessEnvironmentResult, ProcessModulesResult } from '@shared/types-extended'
 import { Sparkline } from './Sparkline'
 import { formatPID, formatBytes } from '../../utils/formatNumber'
 import {
@@ -15,7 +15,6 @@ import {
   NetworkIcon,
   CodeIcon,
   PackageIcon,
-  RefreshIcon,
   SearchIcon
 } from '../icons'
 import { useToast } from '../ui/Toast'
@@ -25,6 +24,23 @@ import { AttachedGraphView } from './attached/AttachedGraphView'
 import { AttachedFlowView } from './attached/AttachedFlowView'
 import { PROCESS_VM_FIELD_LIST } from './process-vm-contract'
 import { openProcessInGlobalTopology } from '../../utils/globalTopologyNavigation'
+import { useT } from '../../hooks/useT'
+import i18n from '../../i18n'
+import { ProcessProbeNotice } from './process/ProcessProbeNotice'
+import { ProcessEnvironmentVariableRow } from './process/ProcessEnvironmentVariableRow'
+import type { PopoutTarget, ProcessRelationshipResult, ProcessShortHistoryResult, ProcessTerminationResult } from '@shared/schemas/r8-runtime'
+
+type ProcessTarget = Extract<PopoutTarget, { kind: 'process' }>
+
+function exactProcessTarget(pid: number, processStartedAt?: number): ProcessTarget | null {
+  return Number.isSafeInteger(processStartedAt) && Number(processStartedAt) > 0
+    ? { kind: 'process', pid, processStartedAt: Number(processStartedAt) }
+    : null
+}
+
+function terminationErrorText(error: unknown): string {
+  return `E_FAILED: ${error instanceof Error ? error.message : String(error)}`
+}
 
 // ============ Utility Functions ============
 
@@ -42,41 +58,57 @@ function getMemoryResourceColor(percent: number): { text: string; bg: string } {
   return { text: 'text-info', bg: 'bg-info' }
 }
 
-function formatStartTime(timestamp: number): string {
+function formatStartTime(timestamp: number, locale: string): string {
   if (!timestamp) return '-'
   const date = new Date(timestamp)
   const now = new Date()
   const diffMs = now.getTime() - date.getTime()
   const diffMin = Math.floor(diffMs / 60000)
-  if (diffMin < 1) return '刚启动'
-  if (diffMin < 60) return `${diffMin} 分钟前`
+  if (diffMin < 1) return String(i18n.t('monitor.process.time.justStarted', { lng: locale }))
+  if (diffMin < 60) return String(i18n.t('monitor.process.detail.time.minutesAgo', { lng: locale, count: diffMin }))
   const diffHr = Math.floor(diffMin / 60)
-  if (diffHr < 24) return `${diffHr} 小时前`
+  if (diffHr < 24) return String(i18n.t('monitor.process.detail.time.hoursAgo', { lng: locale, count: diffHr }))
   const diffDay = Math.floor(diffHr / 24)
-  return `${diffDay} 天前`
+  return String(i18n.t('monitor.process.detail.time.daysAgo', { lng: locale, count: diffDay }))
 }
 
-const TYPE_LABELS: Record<string, string> = {
-  'dev-server': '开发服务',
-  'ai-tool': 'AI 工具',
-  'build': '构建',
-  'database': '数据库',
-  'other': '其他'
+const TYPE_LABEL_KEYS = {
+  'dev-server': 'monitor.process.types.dev-server',
+  'ai-tool': 'monitor.process.types.ai-tool',
+  'build': 'monitor.process.types.build',
+  'database': 'monitor.process.types.database',
+  'other': 'monitor.process.types.other'
+} as const
+
+const STATUS_LABEL_KEYS = {
+  running: 'monitor.process.status.running',
+  idle: 'monitor.process.status.idle',
+  waiting: 'monitor.process.status.waiting',
+  unknown: 'monitor.process.status.unknown',
+} as const
+
+const PRIORITY_LABEL_KEYS: Record<number, string> = {
+  4: 'monitor.process.detail.priority.idle',
+  6: 'monitor.process.detail.priority.belowNormal',
+  8: 'monitor.process.detail.priority.normal',
+  10: 'monitor.process.detail.priority.aboveNormal',
+  13: 'monitor.process.detail.priority.high',
+  24: 'monitor.process.detail.priority.realtime'
 }
 
-const STATUS_LABELS: Record<string, string> = {
-  running: '运行中',
-  idle: '空闲',
-  waiting: '等待中'
+function translateType(type: string, locale: string): string {
+  const key = TYPE_LABEL_KEYS[type as keyof typeof TYPE_LABEL_KEYS]
+  return key ? String(i18n.t(key, { lng: locale })) : type
 }
 
-const PRIORITY_LABELS: Record<number, string> = {
-  4: '空闲',
-  6: '低于正常',
-  8: '正常',
-  10: '高于正常',
-  13: '高',
-  24: '实时'
+function translateStatus(status: string, locale: string): string {
+  const key = STATUS_LABEL_KEYS[status as keyof typeof STATUS_LABEL_KEYS]
+  return key ? String(i18n.t(key, { lng: locale })) : status
+}
+
+function translatePriority(priority: number, locale: string): string {
+  const key = PRIORITY_LABEL_KEYS[priority]
+  return key ? String(i18n.t(key, { lng: locale })) : String(priority)
 }
 
 // ============ Detail Field ============
@@ -141,9 +173,10 @@ interface ProcessDetailPanelProps {
   /** Optional basic process info from the process list (avoids full re-fetch) */
   basicProcessInfo?: ProcessInfo
   onClose: () => void
-  onKillProcess: (pid: number) => Promise<boolean>
-  fetchRelationship: (pid: number) => Promise<ProcessRelationship | null>
-  fetchHistory: (pid: number) => Promise<{ cpuHistory: number[]; memoryHistory: number[] }>
+  onKillProcess: (target: ProcessTarget) => Promise<ProcessTerminationResult>
+  onKillTree: (target: ProcessTarget) => Promise<ProcessTerminationResult>
+  fetchRelationship: (target: ProcessTarget) => Promise<ProcessRelationshipResult>
+  fetchHistory: (target: ProcessTarget) => Promise<ProcessShortHistoryResult>
   onNavigateToNeuralGraph?: (pid: number) => void
 }
 
@@ -154,6 +187,11 @@ interface TabState<T> {
   loaded: boolean
 }
 
+interface ShortHistoryStatus {
+  state: 'idle' | 'pending' | 'available' | 'degraded' | 'error'
+  reason?: string
+}
+
 /** Active tab for multi-tab design */
 type DetailTab = 'info' | 'resources' | 'network' | 'env' | 'modules' | 'relations' | 'relation-view'
 
@@ -162,38 +200,109 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
   basicProcessInfo,
   onClose,
   onKillProcess,
+  onKillTree,
   fetchRelationship,
   fetchHistory,
   onNavigateToNeuralGraph
 }: ProcessDetailPanelProps) {
   const { showToast } = useToast()
+  const { t, locale } = useT()
   const [relationship, setRelationship] = useState<ProcessRelationship | null>(null)
   const [history, setHistory] = useState<{ cpuHistory: number[]; memoryHistory: number[] } | null>(null)
+  const [historyStatus, setHistoryStatus] = useState<ShortHistoryStatus>({ state: 'idle' })
+  const historyRevisionRef = useRef(-1)
+  const historyRequestRef = useRef(0)
   const [isLoading, setIsLoading] = useState(true)
   const [fetchError, setFetchError] = useState(false)
-  const [showKillConfirm, setShowKillConfirm] = useState(false)
-  const [showKillTreeConfirm, setShowKillTreeConfirm] = useState(false)
+  const [killConfirmTarget, setKillConfirmTarget] = useState<ProcessTarget | null>(null)
+  const [killTreeConfirmTarget, setKillTreeConfirmTarget] = useState<ProcessTarget | null>(null)
   const [activeTab, setActiveTab] = useState<DetailTab>('info')
   // Legacy: keep expandedSection for backward-compatible rendering
   const expandedSection = activeTab
 
   // Per-tab lazy-loaded data states
-  const [networkState, setNetworkState] = useState<TabState<NetworkConnectionInfo[]>>({ data: null, loading: false, error: null, loaded: false })
-  const [envState, setEnvState] = useState<TabState<{ variables: Record<string, string>; requiresElevation: boolean }>>({ data: null, loading: false, error: null, loaded: false })
-  const [modulesState, setModulesState] = useState<TabState<{ modules: LoadedModuleInfo[]; requiresElevation: boolean }>>({ data: null, loading: false, error: null, loaded: false })
+  const [networkState, setNetworkState] = useState<TabState<ProcessConnectionsResult>>({ data: null, loading: false, error: null, loaded: false })
+  const [envState, setEnvState] = useState<TabState<ProcessEnvironmentResult>>({ data: null, loading: false, error: null, loaded: false })
+  const [modulesState, setModulesState] = useState<TabState<ProcessModulesResult>>({ data: null, loading: false, error: null, loaded: false })
   const [envSearch, setEnvSearch] = useState('')
+  const processStartedAt = basicProcessInfo?.startTimeReal
+  const probeMatchesTarget = useCallback((result: { pid: number; processStartedAt?: number }): boolean => (
+    result.pid === pid
+    && processStartedAt !== undefined
+    && result.processStartedAt === processStartedAt
+  ), [pid, processStartedAt])
+  const commitHistory = useCallback((result: ProcessShortHistoryResult): void => {
+    if (result.target.pid !== pid || result.target.processStartedAt !== processStartedAt) {
+      setHistoryStatus({ state: 'error', reason: 'E_STALE: short history target generation mismatch' })
+      return
+    }
+    if (!result.available) {
+      setHistoryStatus({ state: 'degraded', reason: result.unavailableReason })
+      return
+    }
+    setHistoryStatus({ state: 'available' })
+    if (result.revision <= historyRevisionRef.current) return
+    historyRevisionRef.current = result.revision
+    setHistory({ cpuHistory: result.cpuHistory, memoryHistory: result.memoryHistory })
+  }, [pid, processStartedAt])
+  const refreshHistory = useCallback(async (): Promise<void> => {
+    const historyTarget = exactProcessTarget(pid, processStartedAt)
+    const requestId = ++historyRequestRef.current
+    if (!historyTarget) {
+      setHistoryStatus({ state: 'error', reason: 'E_STALE: exact process generation is unavailable' })
+      return
+    }
+    setHistoryStatus({ state: 'pending' })
+    try {
+      const result = await fetchHistory(historyTarget)
+      if (requestId === historyRequestRef.current) commitHistory(result)
+    } catch (error) {
+      if (requestId === historyRequestRef.current) {
+        setHistoryStatus({ state: 'error', reason: error instanceof Error ? error.message : String(error) })
+      }
+    }
+  }, [commitHistory, fetchHistory, pid, processStartedAt])
+
+  useEffect(() => {
+    setNetworkState({ data: null, loading: false, error: null, loaded: false })
+    setEnvState({ data: null, loading: false, error: null, loaded: false })
+    setModulesState({ data: null, loading: false, error: null, loaded: false })
+    setEnvSearch('')
+    setRelationship(null)
+    setFetchError(false)
+    setHistory(null)
+    setHistoryStatus({ state: 'idle' })
+    historyRevisionRef.current = -1
+    historyRequestRef.current += 1
+  }, [pid, processStartedAt])
 
   useEffect(() => {
     let cancelled = false
+    const relationshipTarget = exactProcessTarget(pid, processStartedAt)
     setIsLoading(true)
     setFetchError(false)
+    if (!relationshipTarget) {
+      setRelationship(null)
+      setFetchError(true)
+      setIsLoading(false)
+      return () => { cancelled = true }
+    }
     Promise.all([
-      fetchRelationship(pid),
-      fetchHistory(pid)
-    ]).then(([rel, hist]) => {
+      fetchRelationship(relationshipTarget),
+      refreshHistory()
+    ]).then(([result]) => {
       if (cancelled) return
-      setRelationship(rel)
-      setHistory(hist)
+      if (
+        result.target.pid !== relationshipTarget.pid
+        || result.target.processStartedAt !== relationshipTarget.processStartedAt
+      ) {
+        setRelationship(null)
+        setFetchError(true)
+      } else if (result.available) {
+        setRelationship(result.relationship)
+      } else {
+        setFetchError(true)
+      }
       setIsLoading(false)
     }).catch(() => {
       if (cancelled) return
@@ -201,64 +310,126 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
       setIsLoading(false)
     })
     return () => { cancelled = true }
-  }, [pid, fetchRelationship, fetchHistory])
+  }, [pid, processStartedAt, fetchRelationship, refreshHistory])
 
   // Refresh history periodically
   useEffect(() => {
-    const interval = setInterval(async () => {
-      try {
-        const hist = await fetchHistory(pid)
-        setHistory(hist)
-      } catch {
-        // Process may have been terminated — ignore
-      }
-    }, 5000)
+    if (!exactProcessTarget(pid, processStartedAt)) return
+    const interval = setInterval(() => { void refreshHistory() }, 5000)
     return () => clearInterval(interval)
-  }, [pid, fetchHistory])
+  }, [pid, processStartedAt, refreshHistory])
 
   // Lazy load network tab data on first visit
   useEffect(() => {
-    if (activeTab !== 'network' || networkState.loaded || networkState.loading) return
+    if (activeTab !== 'network' || networkState.loaded) return
+    let cancelled = false
+    const target = exactProcessTarget(pid, processStartedAt)
+    if (!target) {
+      setNetworkState({ data: null, loading: false, error: 'E_STALE: exact process generation is unavailable', loaded: true })
+      return
+    }
     setNetworkState(s => ({ ...s, loading: true, error: null }))
-    window.devhub.systemProcess.getConnections(pid)
-      .then(data => setNetworkState({ data, loading: false, error: null, loaded: true }))
-      .catch((err: unknown) => setNetworkState({ data: null, loading: false, error: err instanceof Error ? err.message : '获取失败', loaded: true }))
-  }, [activeTab, pid, networkState.loaded, networkState.loading])
+    const requestId = globalThis.crypto.randomUUID()
+    window.devhub.systemProcess.getConnections({ pid: target.pid, processStartedAt: target.processStartedAt, requestId, force: false })
+      .then(result => {
+        if (cancelled) return
+        if (!probeMatchesTarget(result)) {
+          setNetworkState({ data: null, loading: false, error: 'E_STALE: process connection generation mismatch', loaded: true })
+          return
+        }
+        setNetworkState({
+          data: result,
+          loading: false,
+          error: null,
+          loaded: true
+        })
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        setNetworkState({ data: null, loading: false, error: err instanceof Error ? err.message : t('monitor.process.detail.fetchFailed'), loaded: true })
+      })
+    return () => {
+      cancelled = true
+      void window.devhub.systemProcess.cancelProbe(requestId)
+    }
+  }, [activeTab, pid, processStartedAt, networkState.loaded, probeMatchesTarget, t])
 
   // Lazy load environment tab data on first visit
   useEffect(() => {
-    if (activeTab !== 'env' || envState.loaded || envState.loading) return
+    if (activeTab !== 'env' || envState.loaded) return
+    let cancelled = false
+    const target = exactProcessTarget(pid, processStartedAt)
+    if (!target) {
+      setEnvState({ data: null, loading: false, error: 'E_STALE: exact process generation is unavailable', loaded: true })
+      return
+    }
     setEnvState(s => ({ ...s, loading: true, error: null }))
-    window.devhub.systemProcess.getEnvironment(pid)
-      .then(data => setEnvState({ data, loading: false, error: null, loaded: true }))
-      .catch((err: unknown) => setEnvState({ data: null, loading: false, error: err instanceof Error ? err.message : '获取失败', loaded: true }))
-  }, [activeTab, pid, envState.loaded, envState.loading])
+    const requestId = globalThis.crypto.randomUUID()
+    window.devhub.systemProcess.getEnvironment({ pid: target.pid, processStartedAt: target.processStartedAt, requestId, force: false })
+      .then(data => {
+        if (cancelled) return
+        if (!probeMatchesTarget(data)) {
+          setEnvState({ data: null, loading: false, error: 'E_STALE: process environment generation mismatch', loaded: true })
+          return
+        }
+        setEnvState({ data, loading: false, error: null, loaded: true })
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        setEnvState({ data: null, loading: false, error: err instanceof Error ? err.message : t('monitor.process.detail.fetchFailed'), loaded: true })
+      })
+    return () => {
+      cancelled = true
+      void window.devhub.systemProcess.cancelProbe(requestId)
+    }
+  }, [activeTab, pid, processStartedAt, envState.loaded, probeMatchesTarget, t])
 
   // Lazy load modules tab data on first visit
   useEffect(() => {
-    if (activeTab !== 'modules' || modulesState.loaded || modulesState.loading) return
+    if (activeTab !== 'modules' || modulesState.loaded) return
+    let cancelled = false
+    const target = exactProcessTarget(pid, processStartedAt)
+    if (!target) {
+      setModulesState({ data: null, loading: false, error: 'E_STALE: exact process generation is unavailable', loaded: true })
+      return
+    }
     setModulesState(s => ({ ...s, loading: true, error: null }))
-    window.devhub.systemProcess.getModules(pid)
-      .then(data => setModulesState({ data, loading: false, error: null, loaded: true }))
-      .catch((err: unknown) => setModulesState({ data: null, loading: false, error: err instanceof Error ? err.message : '获取失败', loaded: true }))
-  }, [activeTab, pid, modulesState.loaded, modulesState.loading])
+    const requestId = globalThis.crypto.randomUUID()
+    window.devhub.systemProcess.getModules({ pid: target.pid, processStartedAt: target.processStartedAt, requestId, force: false })
+      .then(data => {
+        if (cancelled) return
+        if (!probeMatchesTarget(data)) {
+          setModulesState({ data: null, loading: false, error: 'E_STALE: process modules generation mismatch', loaded: true })
+          return
+        }
+        setModulesState({ data, loading: false, error: null, loaded: true })
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        setModulesState({ data: null, loading: false, error: err instanceof Error ? err.message : t('monitor.process.detail.fetchFailed'), loaded: true })
+      })
+    return () => {
+      cancelled = true
+      void window.devhub.systemProcess.cancelProbe(requestId)
+    }
+  }, [activeTab, pid, processStartedAt, modulesState.loaded, probeMatchesTarget, t])
 
   const handleCopyCommand = useCallback(async () => {
     const cmd = relationship?.self?.commandLine || basicProcessInfo?.command
     if (cmd) {
       await navigator.clipboard.writeText(cmd)
-      showToast('success', '命令已复制到剪贴板')
+      showToast('success', t('monitor.process.actions.commandCopied'))
     }
-  }, [relationship, basicProcessInfo, showToast])
+  }, [relationship, basicProcessInfo, showToast, t])
 
   const handleOpenDir = useCallback(() => {
     const dir = relationship?.self?.workingDir || basicProcessInfo?.workingDir
     if (dir) {
       window.devhub.shell.openPath(dir)
     } else {
-      showToast('warning', '该进程没有工作目录信息')
+      showToast('warning', t('monitor.process.actions.directoryUnavailable'))
     }
-  }, [relationship, basicProcessInfo, showToast])
+  }, [relationship, basicProcessInfo, showToast, t])
 
   const openInGlobalTopology = useCallback(() => {
     openProcessInGlobalTopology(pid)
@@ -269,30 +440,56 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
   }, [])
 
   const handleKill = useCallback(async () => {
-    setShowKillConfirm(false)
-    const success = await onKillProcess(pid)
-    if (success) {
-      showToast('success', '进程已终止')
-      onClose()
-    } else {
-      showToast('error', '终止进程失败')
+    const confirmedTarget = killConfirmTarget
+    setKillConfirmTarget(null)
+    const liveTarget = exactProcessTarget(pid, processStartedAt)
+    if (
+      !confirmedTarget
+      || !liveTarget
+      || confirmedTarget.pid !== liveTarget.pid
+      || confirmedTarget.processStartedAt !== liveTarget.processStartedAt
+    ) {
+      showToast('error', t('monitor.process.detail.probe.state.unavailable'))
+      return
     }
-  }, [pid, onKillProcess, showToast, onClose])
+    try {
+      const result = await onKillProcess(confirmedTarget)
+      if (result.success) {
+        showToast('success', t('monitor.process.detail.terminated'))
+        onClose()
+      } else {
+        showToast('error', `${result.code}: ${result.reason}`)
+      }
+    } catch (error) {
+      showToast('error', terminationErrorText(error))
+    }
+  }, [killConfirmTarget, pid, processStartedAt, onKillProcess, showToast, onClose, t])
 
   const handleKillTree = useCallback(async () => {
-    setShowKillTreeConfirm(false)
-    // Kill descendants first, then self
-    if (relationship) {
-      for (const desc of [...(relationship.descendants ?? [])].reverse()) {
-        await onKillProcess(desc.pid)
+    const confirmedTarget = killTreeConfirmTarget
+    setKillTreeConfirmTarget(null)
+    const liveTarget = exactProcessTarget(pid, processStartedAt)
+    if (
+      !confirmedTarget
+      || !liveTarget
+      || confirmedTarget.pid !== liveTarget.pid
+      || confirmedTarget.processStartedAt !== liveTarget.processStartedAt
+    ) {
+      showToast('error', t('monitor.process.detail.probe.state.unavailable'))
+      return
+    }
+    try {
+      const result = await onKillTree(confirmedTarget)
+      if (result.success) {
+        showToast('success', t('monitor.process.detail.treeTerminated'))
+        onClose()
+      } else {
+        showToast('error', `${result.code}: ${result.reason}`)
       }
+    } catch (error) {
+      showToast('error', terminationErrorText(error))
     }
-    const success = await onKillProcess(pid)
-    if (success) {
-      showToast('success', '进程树已终止')
-      onClose()
-    }
-  }, [pid, relationship, onKillProcess, showToast, onClose])
+  }, [killTreeConfirmTarget, pid, processStartedAt, onKillTree, showToast, onClose, t])
 
   if (isLoading) {
     return (
@@ -300,11 +497,12 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
         data-vm-surface="detail-panel"
         data-vm-pid={pid}
         data-vm-fields={PROCESS_VM_FIELD_LIST}
+        aria-busy="true"
         className="relative bg-surface-800 border-2 border-surface-600 border-l-3 border-l-accent overflow-hidden animate-fade-in radius-md"
       >
         <div className="flex items-center justify-center py-12">
           <LoadingSpinner size="sm" className="mr-2" />
-          <span className="text-text-muted text-sm">加载进程详情...</span>
+          <span className="text-text-muted text-sm">{t('monitor.process.detail.loading')}</span>
         </div>
       </div>
     )
@@ -316,7 +514,9 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
       <div className="relative bg-surface-800 border-2 border-surface-600 border-l-3 border-l-error overflow-hidden animate-fade-in radius-md">
         <div className="flex items-center justify-center py-8 gap-2">
           <AlertIcon size={16} className="text-error" />
-          <span className="text-text-muted text-sm">无法获取进程信息 (PID: {pid})</span>
+          <span className="text-text-muted text-sm">
+            {String(i18n.t('monitor.process.detail.unavailable', { lng: locale, pid }))}
+          </span>
           <button onClick={onClose} className="btn-icon-sm text-text-muted hover:text-text-primary ml-4">
             <CloseIcon size={14} />
           </button>
@@ -367,6 +567,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
         data-vm-surface="detail-panel"
         data-vm-pid={self.pid}
         data-vm-fields={PROCESS_VM_FIELD_LIST}
+        aria-busy={networkState.loading || envState.loading || modulesState.loading}
         className="relative bg-surface-800 border-2 border-surface-600 border-l-3 border-l-accent overflow-hidden animate-fade-in radius-md"
       >
         {/* Diagonal decoration */}
@@ -392,24 +593,24 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
               data-testid="process-attached-topology-button"
               data-graph-entry="process-detail-attached-topology"
               data-graph-kind="attached"
-              title="看图：查看进程关系视图"
+              title={t('monitor.process.detail.viewRelationsTitle')}
               onClick={openAttachedTopology}
               className="btn-secondary flex items-center gap-1.5 text-xs px-3 py-1.5"
             >
               <TreeIcon size={12} />
-              看图
+              {t('monitor.process.detail.viewRelations')}
             </button>
             <button
               type="button"
               data-testid="process-global-topology-button"
               data-graph-entry="process-detail-global-topology"
               data-graph-kind="global"
-              title="打开全局拓扑"
+              title={t('monitor.process.detail.openGlobalTopology')}
               onClick={openInGlobalTopology}
               className="btn-secondary flex items-center gap-1.5 text-xs px-3 py-1.5"
             >
               <NetworkIcon size={12} />
-              全局拓扑
+              {t('monitor.process.detail.globalTopology')}
             </button>
           </div>
           <button onClick={onClose} className="btn-icon-sm text-text-muted hover:text-text-primary">
@@ -421,33 +622,33 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
         {isPartialData && (
           <div className="flex items-center gap-2 px-4 py-2 bg-warning/10 border-b border-warning/20 relative z-10">
             <AlertIcon size={12} className="text-warning flex-shrink-0" />
-            <span className="text-[10px] text-warning">部分信息不可用 - 仅显示基本信息</span>
+            <span className="text-[10px] text-warning">{t('monitor.process.detail.partialData')}</span>
           </div>
         )}
         {fetchError && !isPartialData && (
           <div className="flex items-center gap-2 px-4 py-2 bg-warning/10 border-b border-warning/20 relative z-10">
             <AlertIcon size={12} className="text-warning flex-shrink-0" />
-            <span className="text-[10px] text-warning">部分详细信息获取超时</span>
+            <span className="text-[10px] text-warning">{t('monitor.process.detail.fetchTimeout')}</span>
           </div>
         )}
 
         {/* Tab navigation */}
         <div className="flex items-center gap-0 px-4 pt-2 border-b border-surface-700 relative z-10 overflow-x-auto">
           {([
-            { key: 'info' as DetailTab, label: '基础' },
-            { key: 'resources' as DetailTab, label: '资源' },
-            { key: 'network' as DetailTab, label: '网络' },
-            { key: 'env' as DetailTab, label: '环境' },
-            { key: 'modules' as DetailTab, label: '模块' },
-            { key: 'relations' as DetailTab, label: '关联' },
-            { key: 'relation-view' as DetailTab, label: '关系视图' },
+            { key: 'info' as DetailTab, label: t('monitor.process.detail.tabs.info') },
+            { key: 'resources' as DetailTab, label: t('monitor.process.detail.tabs.resources') },
+            { key: 'network' as DetailTab, label: t('monitor.process.detail.tabs.network') },
+            { key: 'env' as DetailTab, label: t('monitor.process.detail.tabs.env') },
+            { key: 'modules' as DetailTab, label: t('monitor.process.detail.tabs.modules') },
+            { key: 'relations' as DetailTab, label: t('monitor.process.detail.tabs.relations') },
+            { key: 'relation-view' as DetailTab, label: t('monitor.process.detail.tabs.relationView') },
           ]).map(tab => (
             <button
               key={tab.key}
               data-graph-entry={tab.key === 'relation-view' ? 'process-detail-tab' : undefined}
               data-graph-kind={tab.key === 'relation-view' ? 'attached' : undefined}
               onClick={() => setActiveTab(tab.key)}
-              className={`px-3 py-1.5 text-[10px] uppercase tracking-wider font-bold border-b-2 transition-colors whitespace-nowrap ${
+              className={`px-3 py-1.5 text-[10px] uppercase tracking-wider font-bold border-b-2 content-tab-transition whitespace-nowrap ${
                 activeTab === tab.key
                   ? 'text-accent border-accent'
                   : 'text-text-muted border-transparent hover:text-text-secondary'
@@ -460,27 +661,27 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
 
         <div className="p-4 space-y-3 relative z-10 max-h-[500px] overflow-y-auto">
           {/* Basic Info Grid */}
-          <SectionHeader title="基本信息" icon={<EyeIcon size={14} />} isOpen={expandedSection === 'info'} onToggle={() => setActiveTab('info')} />
+          <SectionHeader title={t('monitor.process.detail.sections.basic')} icon={<EyeIcon size={14} />} isOpen={expandedSection === 'info'} onToggle={() => setActiveTab('info')} />
           {expandedSection === 'info' && (
-            <div className="space-y-2 animate-fade-in">
+            <div className="space-y-2 content-switch-enter">
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 <span data-vm-field="pid" data-vm-status="ok" data-vm-source="ProcessDetail"><DetailField label="PID" value={formatPID(self.pid)} mono /></span>
                 <DetailField label="PPID" value={self.ppid > 0 ? formatPID(self.ppid) : '-'} mono />
-                <span data-vm-field="status" data-vm-status="ok" data-vm-source="ProcessDetail"><DetailField label="状态" value={STATUS_LABELS[self.status] || self.status} /></span>
-                <span data-vm-field="type" data-vm-status="ok" data-vm-source="ProcessDetail"><DetailField label="类型" value={TYPE_LABELS[self.type] || self.type} /></span>
-                <span data-vm-field="startTime" data-vm-status="ok" data-vm-source="ProcessDetail"><DetailField label="启动时间" value={formatStartTime(self.startTime)} /></span>
-                {self.userName && <DetailField label="用户" value={self.userName} />}
+                <span data-vm-field="status" data-vm-status="ok" data-vm-source="ProcessDetail"><DetailField label={t('monitor.process.columns.status')} value={translateStatus(self.status, locale)} /></span>
+                <span data-vm-field="type" data-vm-status="ok" data-vm-source="ProcessDetail"><DetailField label={t('monitor.process.columns.type')} value={translateType(self.type, locale)} /></span>
+                <span data-vm-field="startTime" data-vm-status="ok" data-vm-source="ProcessDetail"><DetailField label={t('monitor.process.detail.startTime')} value={formatStartTime(self.startTime, locale)} /></span>
+                {self.userName && <DetailField label={t('monitor.process.columns.user')} value={self.userName} />}
                 {self.priority !== undefined && (
-                  <DetailField label="优先级" value={PRIORITY_LABELS[self.priority] || `${self.priority}`} />
+                  <DetailField label={t('monitor.process.columns.priority')} value={translatePriority(self.priority, locale)} />
                 )}
-                <DetailField label="线程数" value={`${self.threadCount}`} mono />
-                <DetailField label="句柄数" value={`${self.handleCount}`} mono />
+                <DetailField label={t('monitor.process.detail.threadCount')} value={`${self.threadCount}`} mono />
+                <DetailField label={t('monitor.process.detail.handleCount')} value={`${self.handleCount}`} mono />
               </div>
 
               {/* Command Line */}
               {self.commandLine && (
                 <div data-vm-field="command" data-vm-status="ok" data-vm-source="ProcessDetail" className="bg-surface-900 px-3 py-2 border-l-2 border-surface-600 radius-sm">
-                  <span className="text-[10px] text-text-muted uppercase tracking-wider block mb-1">完整命令</span>
+                  <span className="text-[10px] text-text-muted uppercase tracking-wider block mb-1">{t('monitor.process.detail.fullCommand')}</span>
                   <p className="text-xs text-text-secondary font-mono break-all">$ {self.commandLine}</p>
                 </div>
               )}
@@ -488,7 +689,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
               {/* Working Directory */}
               {self.workingDir && (
                 <div className="bg-surface-900 px-3 py-2 border-l-2 border-surface-600 radius-sm">
-                  <span className="text-[10px] text-text-muted uppercase tracking-wider block mb-1">工作目录</span>
+                  <span className="text-[10px] text-text-muted uppercase tracking-wider block mb-1">{t('monitor.process.detail.workingDirectory')}</span>
                   <p className="text-xs text-text-secondary font-mono break-all">{self.workingDir}</p>
                 </div>
               )}
@@ -496,13 +697,42 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
           )}
 
           {/* Resource Monitoring */}
-          <SectionHeader title="资源监控" icon={<ProcessIcon size={14} />} isOpen={expandedSection === 'resources'} onToggle={() => setActiveTab('resources')} />
+          <SectionHeader title={t('monitor.process.detail.sections.resources')} icon={<ProcessIcon size={14} />} isOpen={expandedSection === 'resources'} onToggle={() => setActiveTab('resources')} />
           {expandedSection === 'resources' && (
-            <div className="space-y-2 animate-fade-in">
+            <div className="space-y-2 content-switch-enter">
+              {historyStatus.state !== 'idle' && historyStatus.state !== 'available' && (
+                <div
+                  data-testid="process-short-history-status"
+                  data-state={historyStatus.state}
+                  data-reason={historyStatus.reason}
+                  role="status"
+                  className="flex items-center gap-2 border-l-2 border-warning bg-warning/10 px-3 py-2 text-[10px] text-warning"
+                >
+                  <span>
+                    {historyStatus.state === 'pending'
+                      ? t('monitor.process.detail.loading')
+                      : t('statusbar.history.unavailable')}
+                  </span>
+                  {historyStatus.reason && (
+                    <span className="min-w-0 truncate font-mono" title={historyStatus.reason}>
+                      {historyStatus.reason}
+                    </span>
+                  )}
+                  {historyStatus.state !== 'pending' && (
+                    <button
+                      type="button"
+                      className="btn-secondary ml-auto px-2 py-1 text-[10px]"
+                      onClick={() => { void refreshHistory() }}
+                    >
+                      {t('initialization.retry')}
+                    </button>
+                  )}
+                </div>
+              )}
               {/* CPU */}
               <div data-vm-field="cpu" data-vm-status="ok" data-vm-source="ProcessDetail" className="bg-surface-900 px-3 py-2 border-l-2 border-surface-600 radius-sm">
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-[10px] text-text-muted uppercase tracking-wider">CPU 使用率</span>
+                  <span className="text-[10px] text-text-muted uppercase tracking-wider">{t('monitor.process.detail.cpuUsage')}</span>
                   <div className="flex items-center gap-2">
                     {history && history.cpuHistory.length > 1 && (
                       <Sparkline
@@ -527,7 +757,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
               {/* Memory */}
               <div data-vm-field="memory" data-vm-status="ok" data-vm-source="ProcessDetail" className="bg-surface-900 px-3 py-2 border-l-2 border-surface-600 radius-sm">
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-[10px] text-text-muted uppercase tracking-wider">内存使用</span>
+                  <span className="text-[10px] text-text-muted uppercase tracking-wider">{t('monitor.process.detail.memoryUsage')}</span>
                   <div className="flex items-center gap-2">
                     {history && history.memoryHistory.length > 1 && (
                       <Sparkline
@@ -552,33 +782,29 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
 
           {/* Network Tab */}
           {expandedSection === 'network' && (
-            <div className="space-y-2 animate-fade-in">
+            <div className="space-y-2 content-switch-enter">
               <div className="flex items-center gap-1 mb-2">
                 <NetworkIcon size={12} className="text-info" />
-                <span className="text-[10px] text-text-muted uppercase tracking-wider">网络连接</span>
+                <span className="text-[10px] text-text-muted uppercase tracking-wider">{t('monitor.process.detail.networkConnections')}</span>
               </div>
               {networkState.loading && (
                 <div className="flex items-center justify-center py-6 gap-2">
                   <LoadingSpinner size="sm" />
-                  <span className="text-xs text-text-muted">正在获取网络连接...</span>
+                  <span className="text-xs text-text-muted">{t('monitor.process.detail.loadingNetwork')}</span>
                 </div>
               )}
-              {networkState.error && (
-                <div className="flex items-center gap-2 px-3 py-2 bg-error/10 border-l-2 border-error radius-sm">
-                  <AlertIcon size={12} className="text-error" />
-                  <span className="text-[10px] text-error">{networkState.error}</span>
-                  <button
-                    className="ml-auto text-[10px] text-text-muted hover:text-text-primary"
-                    onClick={() => setNetworkState({ data: null, loading: false, error: null, loaded: false })}
-                  >
-                    <RefreshIcon size={12} />
-                  </button>
-                </div>
+              {(networkState.loaded || networkState.error) && (
+                <ProcessProbeNotice
+                  loading={networkState.loading}
+                  result={networkState.data}
+                  error={networkState.error}
+                  onRetry={() => setNetworkState({ data: networkState.data, loading: false, error: null, loaded: false })}
+                />
               )}
-              {networkState.loaded && !networkState.error && (
-                networkState.data && networkState.data.length > 0 ? (
+              {networkState.loaded && !networkState.error && networkState.data?.available && (
+                networkState.data.connections.length > 0 ? (
                   <div className="space-y-1">
-                    {networkState.data.map((conn, i) => (
+                    {networkState.data.connections.map((conn, i) => (
                       <div key={i} className="bg-surface-900 px-3 py-2 border-l-2 border-info/30 radius-sm">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-mono text-text-primary">
@@ -596,7 +822,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                     ))}
                   </div>
                 ) : (
-                  <div className="text-[10px] text-text-muted py-4 text-center">暂无网络连接</div>
+                  <div className="text-[10px] text-text-muted py-4 text-center">{t('monitor.process.detail.noNetwork')}</div>
                 )
               )}
             </div>
@@ -604,17 +830,17 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
 
           {/* Environment Tab */}
           {expandedSection === 'env' && (
-            <div className="space-y-2 animate-fade-in">
+            <div className="space-y-2 content-switch-enter">
               <div className="flex items-center gap-2 mb-2">
                 <CodeIcon size={12} className="text-gold" />
-                <span className="text-[10px] text-text-muted uppercase tracking-wider">环境变量</span>
+                <span className="text-[10px] text-text-muted uppercase tracking-wider">{t('monitor.process.detail.environment')}</span>
                 <div className="ml-auto flex items-center gap-1 bg-surface-900 px-2 py-1 radius-sm">
                   <SearchIcon size={10} className="text-text-muted" />
                   <input
                     type="text"
                     value={envSearch}
                     onChange={e => setEnvSearch(e.target.value)}
-                    placeholder="搜索..."
+                    placeholder={t('monitor.process.detail.search')}
                     className="bg-transparent text-[10px] text-text-primary outline-none w-24"
                   />
                 </div>
@@ -622,40 +848,27 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
               {envState.loading && (
                 <div className="flex items-center justify-center py-6 gap-2">
                   <LoadingSpinner size="sm" />
-                  <span className="text-xs text-text-muted">正在获取环境变量...</span>
+                  <span className="text-xs text-text-muted">{t('monitor.process.detail.loadingEnvironment')}</span>
                 </div>
               )}
-              {envState.error && (
-                <div className="flex items-center gap-2 px-3 py-2 bg-error/10 border-l-2 border-error radius-sm">
-                  <AlertIcon size={12} className="text-error" />
-                  <span className="text-[10px] text-error">{envState.error}</span>
-                  <button
-                    className="ml-auto text-[10px] text-text-muted hover:text-text-primary"
-                    onClick={() => setEnvState({ data: null, loading: false, error: null, loaded: false })}
-                  >
-                    <RefreshIcon size={12} />
-                  </button>
-                </div>
+              {(envState.loaded || envState.error) && (
+                <ProcessProbeNotice
+                  loading={envState.loading}
+                  result={envState.data}
+                  error={envState.error}
+                  onRetry={() => setEnvState({ data: envState.data, loading: false, error: null, loaded: false })}
+                />
               )}
-              {envState.loaded && !envState.error && envState.data && (
+              {envState.loaded && !envState.error && envState.data?.available && (
                 <>
-                  {envState.data.requiresElevation && (
-                    <div className="flex items-center gap-2 px-3 py-2 bg-warning/10 border-l-2 border-warning radius-sm">
-                      <AlertIcon size={12} className="text-warning" />
-                      <span className="text-[10px] text-warning">需要管理员权限 - 部分环境变量不可用</span>
-                    </div>
-                  )}
                   <div className="space-y-1 max-h-[240px] overflow-y-auto">
                     {Object.entries(envState.data.variables)
                       .filter(([k, v]) => !envSearch || k.toLowerCase().includes(envSearch.toLowerCase()) || v.toLowerCase().includes(envSearch.toLowerCase()))
                       .map(([key, value]) => (
-                        <div key={key} className="bg-surface-900 px-3 py-1.5 border-l-2 border-surface-600 radius-sm">
-                          <div className="text-[10px] text-gold font-mono font-bold truncate">{key}</div>
-                          <div className="text-[10px] text-text-secondary font-mono truncate">{value}</div>
-                        </div>
+                        <ProcessEnvironmentVariableRow key={key} name={key} value={value} />
                       ))}
                     {Object.keys(envState.data.variables).length === 0 && (
-                      <div className="text-[10px] text-text-muted py-4 text-center">暂无环境变量</div>
+                      <div className="text-[10px] text-text-muted py-4 text-center">{t('monitor.process.detail.noEnvironment')}</div>
                     )}
                   </div>
                 </>
@@ -665,37 +878,27 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
 
           {/* Modules Tab */}
           {expandedSection === 'modules' && (
-            <div className="space-y-2 animate-fade-in">
+            <div className="space-y-2 content-switch-enter">
               <div className="flex items-center gap-1 mb-2">
                 <PackageIcon size={12} className="text-steel" />
-                <span className="text-[10px] text-text-muted uppercase tracking-wider">已加载模块</span>
+                <span className="text-[10px] text-text-muted uppercase tracking-wider">{t('monitor.process.detail.loadedModules')}</span>
               </div>
               {modulesState.loading && (
                 <div className="flex items-center justify-center py-6 gap-2">
                   <LoadingSpinner size="sm" />
-                  <span className="text-xs text-text-muted">正在获取模块列表...</span>
+                  <span className="text-xs text-text-muted">{t('monitor.process.detail.loadingModules')}</span>
                 </div>
               )}
-              {modulesState.error && (
-                <div className="flex items-center gap-2 px-3 py-2 bg-error/10 border-l-2 border-error radius-sm">
-                  <AlertIcon size={12} className="text-error" />
-                  <span className="text-[10px] text-error">{modulesState.error}</span>
-                  <button
-                    className="ml-auto text-[10px] text-text-muted hover:text-text-primary"
-                    onClick={() => setModulesState({ data: null, loading: false, error: null, loaded: false })}
-                  >
-                    <RefreshIcon size={12} />
-                  </button>
-                </div>
+              {(modulesState.loaded || modulesState.error) && (
+                <ProcessProbeNotice
+                  loading={modulesState.loading}
+                  result={modulesState.data}
+                  error={modulesState.error}
+                  onRetry={() => setModulesState({ data: modulesState.data, loading: false, error: null, loaded: false })}
+                />
               )}
-              {modulesState.loaded && !modulesState.error && modulesState.data && (
+              {modulesState.loaded && !modulesState.error && modulesState.data?.available && (
                 <>
-                  {modulesState.data.requiresElevation && (
-                    <div className="flex items-center gap-2 px-3 py-2 bg-warning/10 border-l-2 border-warning radius-sm">
-                      <AlertIcon size={12} className="text-warning" />
-                      <span className="text-[10px] text-warning">需要管理员权限 - 部分模块信息不可用</span>
-                    </div>
-                  )}
                   <div className="space-y-1 max-h-[240px] overflow-y-auto">
                     {modulesState.data.modules.map((mod, i) => (
                       <div key={i} className="bg-surface-900 px-3 py-1.5 border-l-2 border-surface-600 radius-sm">
@@ -707,7 +910,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                       </div>
                     ))}
                     {modulesState.data.modules.length === 0 && (
-                      <div className="text-[10px] text-text-muted py-4 text-center">暂无模块信息</div>
+                      <div className="text-[10px] text-text-muted py-4 text-center">{t('monitor.process.detail.noModules')}</div>
                     )}
                   </div>
                 </>
@@ -717,16 +920,21 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
 
           {/* Relationships */}
           <SectionHeader
-            title={`关联 (${(relationship?.relatedPorts?.length ?? 0)} 端口 · ${(relationship?.children?.length ?? 0)} 子进程 · ${(relationship?.relatedWindows?.length ?? 0)} 窗口)`}
+            title={String(i18n.t('monitor.process.detail.relationshipSummary', {
+              lng: locale,
+              ports: relationship?.relatedPorts?.length ?? 0,
+              children: relationship?.children?.length ?? 0,
+              windows: relationship?.relatedWindows?.length ?? 0,
+            }))}
             icon={<TreeIcon size={14} />}
             isOpen={expandedSection === 'relations'}
             onToggle={() => setActiveTab('relations')}
           />
           {expandedSection === 'relations' && (
-            <div className="space-y-2 animate-fade-in">
+            <div className="space-y-2 content-switch-enter">
               {isPartialData && (
                 <div className="bg-surface-900 px-3 py-2 border-l-2 border-warning/50 radius-sm">
-                  <span className="text-[10px] text-warning">关联信息不可用 - 详细查询超时</span>
+                  <span className="text-[10px] text-warning">{t('monitor.process.detail.relationshipUnavailable')}</span>
                 </div>
               )}
 
@@ -735,7 +943,9 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                 <div data-vm-field="port" data-vm-status="ok" data-vm-source="ProcessDetail">
                   <div className="flex items-center gap-1 mb-1">
                     <PortIcon size={12} className="text-gold" />
-                    <span className="text-[10px] text-text-muted uppercase tracking-wider">绑定端口 ({self.ports.length})</span>
+                    <span className="text-[10px] text-text-muted uppercase tracking-wider">
+                      {String(i18n.t('monitor.process.detail.boundPorts', { lng: locale, count: self.ports.length }))}
+                    </span>
                   </div>
                   <div className="space-y-1">
                     {(relationship?.relatedPorts ?? []).filter(p => p.pid === pid).map(port => (
@@ -750,7 +960,9 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                 <div>
                   <div className="flex items-center gap-1 mb-1">
                     <TreeIcon size={12} className="text-accent" />
-                    <span className="text-[10px] text-text-muted uppercase tracking-wider">子进程 ({relationship!.children.length})</span>
+                    <span className="text-[10px] text-text-muted uppercase tracking-wider">
+                      {String(i18n.t('monitor.process.detail.children', { lng: locale, count: relationship!.children.length }))}
+                    </span>
                   </div>
                   <div className="space-y-1">
                     {relationship!.children.map(child => (
@@ -765,7 +977,9 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                 <div>
                   <div className="flex items-center gap-1 mb-1">
                     <TreeIcon size={12} className="text-info" />
-                    <span className="text-[10px] text-text-muted uppercase tracking-wider">祖先链 ({relationship!.ancestors.length})</span>
+                    <span className="text-[10px] text-text-muted uppercase tracking-wider">
+                      {String(i18n.t('monitor.process.detail.ancestors', { lng: locale, count: relationship!.ancestors.length }))}
+                    </span>
                   </div>
                   <div className="space-y-1">
                     {relationship!.ancestors.map(anc => (
@@ -780,14 +994,18 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                 <div>
                   <div className="flex items-center gap-1 mb-1">
                     <ProcessIcon size={12} className="text-steel" />
-                    <span className="text-[10px] text-text-muted uppercase tracking-wider">兄弟进程 ({relationship!.siblings.length})</span>
+                    <span className="text-[10px] text-text-muted uppercase tracking-wider">
+                      {String(i18n.t('monitor.process.detail.siblings', { lng: locale, count: relationship!.siblings.length }))}
+                    </span>
                   </div>
                   <div className="space-y-1 max-h-[120px] overflow-y-auto">
                     {relationship!.siblings.slice(0, 10).map(sib => (
                       <CompactProcessRow key={sib.pid} proc={sib} />
                     ))}
                     {relationship!.siblings.length > 10 && (
-                      <span className="text-[10px] text-text-muted px-3">...还有 {relationship!.siblings.length - 10} 个</span>
+                      <span className="text-[10px] text-text-muted px-3">
+                        {String(i18n.t('monitor.process.detail.more', { lng: locale, count: relationship!.siblings.length - 10 }))}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -798,7 +1016,9 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                 <div>
                   <div className="flex items-center gap-1 mb-1">
                     <WindowIcon size={12} className="text-success" />
-                    <span className="text-[10px] text-text-muted uppercase tracking-wider">关联窗口 ({relationship!.relatedWindows.length})</span>
+                    <span className="text-[10px] text-text-muted uppercase tracking-wider">
+                      {String(i18n.t('monitor.process.detail.relatedWindows', { lng: locale, count: relationship!.relatedWindows.length }))}
+                    </span>
                   </div>
                   <div className="space-y-1">
                     {relationship!.relatedWindows.map(win => (
@@ -815,28 +1035,28 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
 
           {/* Attached Relationship Graph */}
           {expandedSection === 'relation-view' && (
-            <div className="space-y-3 animate-fade-in">
-              <AttachedGraphView scope={{ kind: 'process', targetId: pid, depth: 2 }} minHeight={360} />
-              <AttachedFlowView scope={{ kind: 'process', targetId: pid, depth: 2 }} />
+            <div className="space-y-3">
+              <AttachedGraphView key={`process-graph-${pid}`} scope={{ kind: 'process', targetId: pid, depth: 2 }} minHeight={360} />
+              <AttachedFlowView key={`process-flow-${pid}`} scope={{ kind: 'process', targetId: pid, depth: 2 }} />
             </div>
           )}
 
           {/* Action Buttons */}
           <div className="flex items-center gap-2 pt-2 border-t border-surface-700">
             <button
-              onClick={() => setShowKillConfirm(true)}
+              onClick={() => setKillConfirmTarget(exactProcessTarget(pid, processStartedAt))}
               className="btn-danger flex items-center gap-1.5 text-xs px-3 py-1.5"
             >
               <CloseIcon size={12} />
-              结束进程
+              {t('monitor.process.detail.actions.terminate')}
             </button>
             {(relationship?.children?.length ?? 0) > 0 && (
               <button
-                onClick={() => setShowKillTreeConfirm(true)}
+                onClick={() => setKillTreeConfirmTarget(exactProcessTarget(pid, processStartedAt))}
                 className="btn-danger flex items-center gap-1.5 text-xs px-3 py-1.5"
               >
                 <TreeIcon size={12} />
-                结束进程树
+                {t('monitor.process.detail.actions.terminateTree')}
               </button>
             )}
             <button
@@ -845,7 +1065,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
               disabled={!self.workingDir}
             >
               <FolderIcon size={12} />
-              打开目录
+              {t('monitor.process.actions.openDirectory')}
             </button>
             <button
               onClick={handleCopyCommand}
@@ -853,7 +1073,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
               disabled={!self.commandLine}
             >
               <CopyIcon size={12} />
-              复制命令
+              {t('monitor.process.actions.copyCommand')}
             </button>
             {onNavigateToNeuralGraph && (
               <button
@@ -863,7 +1083,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
                 className="btn-secondary flex items-center gap-1.5 text-xs px-3 py-1.5"
               >
                 <TreeIcon size={12} />
-                关系图
+                {t('monitor.process.actions.graph')}
               </button>
             )}
             <button
@@ -874,7 +1094,7 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
               className="btn-secondary flex items-center gap-1.5 text-xs px-3 py-1.5"
             >
               <NetworkIcon size={12} />
-              View in global topology
+              {t('monitor.process.detail.actions.globalTopology')}
             </button>
           </div>
         </div>
@@ -882,22 +1102,30 @@ export const ProcessDetailPanel = memo(function ProcessDetailPanel({
 
       {/* Kill Confirm Dialogs */}
       <ConfirmDialog
-        isOpen={showKillConfirm}
-        title="终止进程"
-        message={`确定要终止进程 "${self.name}" (PID: ${self.pid}) 吗？`}
-        confirmText="终止"
+        isOpen={killConfirmTarget !== null}
+        title={t('monitor.process.terminateDialog.title')}
+        message={String(i18n.t('monitor.process.terminateDialog.message', {
+          lng: locale,
+          name: self.name,
+          pid: self.pid,
+        }))}
+        confirmText={t('monitor.process.terminateDialog.confirm')}
         variant="danger"
         onConfirm={handleKill}
-        onCancel={() => setShowKillConfirm(false)}
+        onCancel={() => setKillConfirmTarget(null)}
       />
       <ConfirmDialog
-        isOpen={showKillTreeConfirm}
-        title="终止进程树"
-        message={`确定要终止 "${self.name}" 及其 ${relationship?.children?.length ?? 0} 个子进程吗？`}
-        confirmText="终止全部"
+        isOpen={killTreeConfirmTarget !== null}
+        title={t('monitor.process.detail.terminateTreeDialog.title')}
+        message={String(i18n.t('monitor.process.detail.terminateTreeDialog.message', {
+          lng: locale,
+          name: self.name,
+          count: relationship?.children?.length ?? 0,
+        }))}
+        confirmText={t('monitor.process.detail.terminateTreeDialog.confirm')}
         variant="danger"
         onConfirm={handleKillTree}
-        onCancel={() => setShowKillTreeConfirm(false)}
+        onCancel={() => setKillTreeConfirmTarget(null)}
       />
     </>
   )

@@ -13,6 +13,7 @@ import { NeuralGraphWithControls } from './topology/NeuralGraph'
 import { TopologyDetailPanel } from './topology/TopologyDetailPanel'
 import type { GraphNode, GraphEdge } from './topology/NeuralGraphEngine'
 import type { ProcessInfo, PortInfo, WindowInfo } from '@shared/types-extended'
+import { createPortTopologyNodeId } from '@shared/topology/scope'
 
 // ============ Data Transform ============
 
@@ -97,8 +98,9 @@ function buildGraphData(
 
   // 3. Port nodes + edges
   for (const port of ports) {
+    const portNodeId = createPortTopologyNodeId(port)
     nodes.push({
-      id: `port-${port.port}-${port.pid}`,
+      id: portNodeId,
       label: `:${port.port}`,
       nodeType: port.state === 'LISTENING' ? 'port-listening'
         : port.state === 'ESTABLISHED' ? 'port-established'
@@ -119,9 +121,9 @@ function buildGraphData(
 
     if (processMap.has(port.pid)) {
       edges.push({
-        id: `edge-process-${port.pid}-port-${port.port}`,
+        id: `edge-process-${port.pid}-${portNodeId}`,
         source: `process-${port.pid}`,
-        target: `port-${port.port}-${port.pid}`,
+        target: portNodeId,
         edgeType: 'process-binds-port',
         weight: 0.6
       })
@@ -146,8 +148,8 @@ function buildGraphData(
         })
       }
       edges.push({
-        id: `edge-port-${port.port}-${port.pid}-ext-${port.foreignAddress.replace(/[:.]/g, '-')}`,
-        source: `port-${port.port}-${port.pid}`,
+        id: `edge-${portNodeId}-ext-${port.foreignAddress.replace(/[:.]/g, '-')}`,
+        source: portNodeId,
         target: extId,
         edgeType: 'port-connected',
         weight: 0.4

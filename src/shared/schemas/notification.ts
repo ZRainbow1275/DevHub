@@ -1,8 +1,47 @@
 import { z } from 'zod'
+import { aiToolTypeSchema } from './tool-detect'
 
 export const notificationLevelSchema = z.enum(['INFO', 'WARN', 'ERROR', 'FATAL'])
 export const notificationChannelSchema = z.enum(['toast', 'os-notification', 'statusbar', 'email', 'webhook', 'desktop-bell'])
 export const notificationSourceSchema = z.enum(['ai-task', 'csv-batch', 'watchdog', 'inject', 'system'])
+export const legacyNotificationTypeSchema = z.enum([
+  'task-complete',
+  'task-error',
+  'port-conflict',
+  'zombie-process',
+  'high-resource',
+  'project-error'
+])
+
+export const aiTaskNotificationTargetSchema = z.object({
+  taskId: z.string().trim().min(1).max(260),
+  taskStartedAt: z.number().int().positive(),
+  toolType: aiToolTypeSchema,
+  eventId: z.string().uuid()
+}).strict()
+
+export const notificationNavigationOutcomeSchema = z.enum(['selected', 'duplicate', 'stale', 'missing'])
+
+export function notificationNavigationAckActionId(
+  eventId: string,
+  outcome: z.infer<typeof notificationNavigationOutcomeSchema>
+): string {
+  z.string().uuid().parse(eventId)
+  return `legacy-nav-ack:${notificationNavigationOutcomeSchema.parse(outcome)}`
+}
+
+export const notificationContextSchema = z.object({
+  legacyType: legacyNotificationTypeSchema.optional(),
+  taskId: z.string().min(1).max(260).optional(),
+  taskStartedAt: z.number().int().positive().optional(),
+  toolType: aiToolTypeSchema.optional(),
+  eventId: z.string().uuid().optional(),
+  windowHwnd: z.number().int().positive().optional(),
+  aliasOrToolName: z.string().min(1).max(120).optional(),
+  displayName: z.string().min(1).max(120).optional(),
+  navigationRequestedAt: z.number().int().nonnegative().optional(),
+  navigationExpiresAt: z.number().int().positive().optional()
+}).strict()
 
 export const notificationActionSchema = z.object({
   label: z.string().min(1).max(60),
@@ -19,10 +58,13 @@ export const notificationSchema = z.object({
   body: z.string().max(2000),
   channels: z.array(notificationChannelSchema).min(1),
   aggregationKey: z.string().min(16).max(128),
+  context: notificationContextSchema.optional(),
+  taskCompletedAt: z.number().int().positive().optional(),
   signalContributions: z.record(z.string(), z.number()).optional(),
   actions: z.array(notificationActionSchema).max(3).default([]),
   occurrenceCount: z.number().int().min(1).default(1),
-  dismissedAt: z.number().int().nonnegative().nullable().default(null)
+  dismissedAt: z.number().int().nonnegative().nullable().default(null),
+  deliveryState: z.enum(['pending', 'settled']).optional()
 })
 
 export const notificationAggregationConfigSchema = z.object({
@@ -95,9 +137,31 @@ export const notifyInvokeActionRequestSchema = z.object({
   actionId: z.string().min(1).max(160)
 })
 
+export const osNotificationTestRequestSchema = z.object({ confirm: z.literal(true) }).strict()
+export const osNotificationTestResultSchema = z.object({
+  checkedAt: z.number().int().nonnegative(),
+  platform: z.string().max(32), build: z.enum(['development', 'packaged']),
+  appId: z.string().max(128), executable: z.string().max(2048),
+  supported: z.boolean(), enabled: z.boolean(),
+  apiOutcome: z.enum(['show', 'suppressed', 'unsupported', 'failed', 'timeout']),
+  reason: z.string().max(2048).nullable(), delivery: notifyEmitResponseSchema.nullable(),
+  identity: z.object({ configured: z.literal(true), shortcut: z.literal('unverified'), permissions: z.literal('unverified') }).strict(),
+  visibility: z.object({ banner: z.literal('unverified'), actionCenter: z.literal('unverified'), click: z.literal('unverified') }).strict()
+}).strict()
+export type OsNotificationTestResult = z.infer<typeof osNotificationTestResultSchema>
+
+export const resourceNotificationNavigationSchema = z.object({
+  view: z.literal('process'), neutral: z.literal(true), expiresAt: z.number().int().positive()
+}).strict()
+export type ResourceNotificationNavigation = z.infer<typeof resourceNotificationNavigationSchema>
+
 export type NotificationLevel = z.infer<typeof notificationLevelSchema>
 export type NotificationChannel = z.infer<typeof notificationChannelSchema>
 export type NotificationSource = z.infer<typeof notificationSourceSchema>
+export type LegacyNotificationType = z.infer<typeof legacyNotificationTypeSchema>
+export type AITaskNotificationTarget = z.infer<typeof aiTaskNotificationTargetSchema>
+export type NotificationNavigationOutcome = z.infer<typeof notificationNavigationOutcomeSchema>
+export type NotificationContext = z.infer<typeof notificationContextSchema>
 export type NotificationAction = z.infer<typeof notificationActionSchema>
 export type DevhubNotification = z.infer<typeof notificationSchema>
 export type NotificationAggregationConfig = z.infer<typeof notificationAggregationConfigSchema>

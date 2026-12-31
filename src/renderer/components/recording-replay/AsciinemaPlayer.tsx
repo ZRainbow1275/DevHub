@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import type { AsciinemaCast } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 import { formatDuration } from './Timeline'
 
 interface AsciinemaPlayerProps {
@@ -10,6 +11,7 @@ interface AsciinemaPlayerProps {
 }
 
 export function AsciinemaPlayer({ cast, cursorOffsetMs }: AsciinemaPlayerProps) {
+  const { t } = useT()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const [terminalError, setTerminalError] = useState<string | null>(null)
@@ -59,20 +61,20 @@ export function AsciinemaPlayer({ cast, cursorOffsetMs }: AsciinemaPlayerProps) 
     const terminal = terminalRef.current
     if (!terminal) return
     terminal.reset()
-    terminal.write(visibleText || '等待 cast 输出')
-  }, [visibleText])
+    terminal.write(visibleText || t('replay.waitingCast', 'Waiting for cast output'))
+  }, [t, visibleText])
 
   return (
     <section className="border border-surface-800 bg-surface-950 p-3 radius-md">
       <div className="mb-2 flex items-center justify-between text-xs uppercase tracking-wider text-accent">
-        <span>asciinema cast</span>
+        <span>{t('replay.labels.asciinemaCast', 'asciinema cast')}</span>
         <span>{formatDuration(cursorOffsetMs)}</span>
       </div>
       <div className="border border-surface-800 bg-black p-2 radius-sm" data-testid="asciinema-player">
         <div className="xterm min-h-56 overflow-hidden" ref={containerRef} />
-        <pre className="sr-only">{visibleText || '等待 cast 输出'}</pre>
+        <pre className="sr-only">{visibleText || t('replay.waitingCast', 'Waiting for cast output')}</pre>
       </div>
-      {terminalError ? <div className="mt-2 text-xs text-warning">xterm 初始化失败，已保留本地 cast 文本：{terminalError}</div> : null}
+      {terminalError ? <div className="mt-2 text-xs text-warning">{t('replay.xtermFallback', 'xterm initialization failed; the local cast text is still available')}: {terminalError}</div> : null}
     </section>
   )
 }

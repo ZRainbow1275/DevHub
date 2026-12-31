@@ -1,9 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { I18nextProvider } from 'react-i18next'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CsvExternalChangeEvent, CsvTaskRow18, DagSnapshot } from '@shared/schemas/r8-runtime'
 import { CSV_TASK_ROW_SCHEMA_VERSION } from '@shared/schemas/csv-task-row'
 import { BUILTIN_NODE_TEMPLATES } from '@shared/schemas/dag-editor-state'
 import { useDagEditorStore } from '../../stores/dagEditorStore'
+import { canReleaseWorkbench } from '../../utils/workbenchRetention'
+import i18n from '../../i18n'
 import { DagEditorPanel } from './DagEditorPanel'
 
 function row(taskId: string, dependsOn = ''): CsvTaskRow18 {
@@ -50,6 +53,12 @@ function snapshot(rows: CsvTaskRow18[]): DagSnapshot {
   }
 }
 
+function renderDagEditor() {
+  return render(<DagEditorPanel />, {
+    wrapper: ({ children }) => <I18nextProvider i18n={i18n}>{children}</I18nextProvider>
+  })
+}
+
 describe('DagEditorPanel', () => {
   const rows = [row('A'), row('B')]
   let emitExternalChange: ((payload: CsvExternalChangeEvent) => void) | null = null
@@ -80,7 +89,8 @@ describe('DagEditorPanel', () => {
     }
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en-US')
     vi.clearAllMocks()
     emitExternalChange = null
     useDagEditorStore.getState().reset()
@@ -90,52 +100,65 @@ describe('DagEditorPanel', () => {
     })
   })
 
+  it('retains unsaved rows with no editor mounted after the CSV lock is released', async () => {
+    const store = useDagEditorStore.getState()
+    expect(canReleaseWorkbench()).toBe(true)
+    store.loadRowsFromLock(await api.csv.lock())
+    store.applyRowsUpdate(current => current.map(row => ({ ...row, note: 'unwritten draft' })), { field: 'note', label: 'row-edit', taskId: 'A' })
+    store.setLockReleased(await api.csv.unlock())
+    expect(useDagEditorStore.getState().editorState).toMatchObject({ isLocked: false, isDirty: true })
+    expect(canReleaseWorkbench()).toBe(false)
+    store.reset()
+    expect(canReleaseWorkbench()).toBe(true)
+  })
+
   it('locks a real CSV path, syncs four views, supports drag dependency, undo, and cycle save guard', async () => {
-    render(<DagEditorPanel />)
+    renderDagEditor()
     expect(await screen.findByTestId('template-node-palette')).toHaveTextContent('5 builtin / 0 user')
 
     fireEvent.change(screen.getByPlaceholderText('D:/path/tasks.csv'), { target: { value: 'D:/tasks.csv' } })
-    fireEvent.click(screen.getByRole('button', { name: '锁定并载入' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Lock and load' }))
     expect(await screen.findByText('A')).toBeInTheDocument()
     expect(screen.getByTestId('dag-editor-cytoscape-canvas')).toHaveAttribute('data-cytoscape-engine', 'cytoscape')
 
     fireEvent.dragStart(screen.getByText('A'))
     fireEvent.drop(screen.getByText('B'))
-    fireEvent.click(screen.getByRole('button', { name: 'List' }))
-    await waitFor(() => expect(screen.getByLabelText('B dependsOn')).toHaveValue('after:A'))
+    fireEvent.click(screen.getByTestId('dag-view-list-btn'))
+    await waitFor(() => expect(screen.getByTestId('dag-row-B-depends-on')).toHaveValue('after:A'))
 
-    fireEvent.click(screen.getByRole('button', { name: '保存选中为模板' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save selected as template' }))
     await waitFor(() => expect(api.csv.saveTemplate).toHaveBeenCalledWith('Task A', expect.objectContaining({ taskId: 'A' }), 'r8-dag-editor', 'Saved from A'))
     expect(screen.getByTestId('template-node-palette')).toHaveTextContent('5 builtin / 1 user')
     fireEvent.change(screen.getByLabelText('Node template'), { target: { value: 'tpl-1' } })
-    fireEvent.click(screen.getByRole('button', { name: '插入模板' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Insert template' }))
     expect(await screen.findByText('Task-A-3')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+    fireEvent.click(screen.getByTestId('dag-undo-btn'))
     await waitFor(() => expect(screen.queryByText('Task-A-3')).not.toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
-    await waitFor(() => expect(screen.getByLabelText('B dependsOn')).toHaveValue(''))
+    fireEvent.click(screen.getByTestId('dag-undo-btn'))
+    await waitFor(() => expect(screen.getByTestId('dag-row-B-depends-on')).toHaveValue(''))
 
-    fireEvent.change(screen.getByLabelText('A dependsOn'), { target: { value: 'after:B' } })
-    fireEvent.change(screen.getByLabelText('B dependsOn'), { target: { value: 'after:A' } })
+    fireEvent.change(screen.getByTestId('dag-row-A-depends-on'), { target: { value: 'after:B' } })
+    fireEvent.change(screen.getByTestId('dag-row-B-depends-on'), { target: { value: 'after:A' } })
     await waitFor(() => expect(screen.getByTestId('csv-save-btn')).toBeDisabled())
     expect(await screen.findByText('A -> B -> A')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Gantt' }))
-    expect(screen.getByText('等待无环 DAG snapshot')).toBeInTheDocument()
+    expect(screen.getByText('Waiting for an acyclic DAG snapshot')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Kanban' }))
     expect(screen.getAllByText('pending').length).toBeGreaterThan(0)
   })
 
   it('loads builtin TemplateNodePalette entries and inserts a real row template', async () => {
-    render(<DagEditorPanel />)
+    renderDagEditor()
+    await waitFor(() => expect(screen.getByTestId('template-node-palette')).toHaveTextContent('5 builtin / 0 user'))
 
     fireEvent.change(screen.getByPlaceholderText('D:/path/tasks.csv'), { target: { value: 'D:/tasks.csv' } })
-    fireEvent.click(screen.getByRole('button', { name: '锁定并载入' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Lock and load' }))
     expect(await screen.findByTestId('template-node-palette')).toHaveTextContent('5 builtin / 0 user')
 
-    fireEvent.click(screen.getByRole('button', { name: '写测试' }))
-    fireEvent.click(screen.getByRole('button', { name: '插入模板' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Write tests' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Insert template' }))
 
     await waitFor(() => expect(api.dag.detectCycle).toHaveBeenLastCalledWith(expect.objectContaining({
       rows: expect.arrayContaining([expect.objectContaining({ taskName: '写测试', skill: 'write-tests' })])
@@ -144,10 +167,11 @@ describe('DagEditorPanel', () => {
   })
 
   it('validates NodeDetailPanel edits with the shared 18-column schema before save', async () => {
-    render(<DagEditorPanel />)
+    renderDagEditor()
+    await waitFor(() => expect(screen.getByTestId('template-node-palette')).toHaveTextContent('5 builtin / 0 user'))
 
     fireEvent.change(screen.getByPlaceholderText('D:/path/tasks.csv'), { target: { value: 'D:/tasks.csv' } })
-    fireEvent.click(screen.getByRole('button', { name: '锁定并载入' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Lock and load' }))
     expect(await screen.findByTestId('node-detail-panel')).toHaveTextContent('18 columns')
 
     fireEvent.change(screen.getByLabelText('A detail inputArgs'), { target: { value: '{not-json' } })
@@ -160,10 +184,11 @@ describe('DagEditorPanel', () => {
   })
 
   it('opens a three-action external modify modal from the real CSV mtime stream', async () => {
-    render(<DagEditorPanel />)
+    renderDagEditor()
+    await waitFor(() => expect(screen.getByTestId('template-node-palette')).toHaveTextContent('5 builtin / 0 user'))
 
     fireEvent.change(screen.getByPlaceholderText('D:/path/tasks.csv'), { target: { value: 'D:/tasks.csv' } })
-    fireEvent.click(screen.getByRole('button', { name: '锁定并载入' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Lock and load' }))
     expect(await screen.findByText('A')).toBeInTheDocument()
 
     const externalChange: CsvExternalChangeEvent = {
@@ -177,24 +202,24 @@ describe('DagEditorPanel', () => {
     act(() => {
       emitExternalChange?.(externalChange)
     })
-    expect(await screen.findByTestId('external-change-modal')).toHaveTextContent('检测到外部 CSV 文件变更')
-    expect(screen.getByRole('button', { name: '重新加载外部版本' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '覆盖保存本地版本' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '继续本地编辑' })).toBeInTheDocument()
+    expect(await screen.findByTestId('external-change-modal')).toHaveTextContent('External CSV file change detected')
+    expect(screen.getByRole('button', { name: 'Reload external version' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Overwrite with local version' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Keep local edits' })).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: '继续本地编辑' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Keep local edits' }))
     await waitFor(() => expect(screen.queryByTestId('external-change-modal')).not.toBeInTheDocument())
 
     act(() => {
       emitExternalChange?.({ ...externalChange, observedAt: 21, observedMtimeMs: 13 })
     })
-    fireEvent.click(await screen.findByRole('button', { name: '覆盖保存本地版本' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Overwrite with local version' }))
     await waitFor(() => expect(api.csv.save).toHaveBeenLastCalledWith(expect.objectContaining({ forceWrite: true })))
 
     act(() => {
       emitExternalChange?.({ ...externalChange, observedAt: 22, observedMtimeMs: 14 })
     })
-    fireEvent.click(await screen.findByRole('button', { name: '重新加载外部版本' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Reload external version' }))
     await waitFor(() => expect(api.csv.lock).toHaveBeenCalledTimes(2))
   })
 })

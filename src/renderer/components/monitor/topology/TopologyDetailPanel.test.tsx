@@ -42,7 +42,7 @@ describe('TopologyDetailPanel global topology bridge', () => {
     )
 
     fireEvent.click(screen.getByTestId('topology-detail-global-button'))
-    expect(window.sessionStorage.getItem('devhub:topology:global:selected-node')).toBe('port-5173-4200-TCP')
+    expect(window.sessionStorage.getItem('devhub:topology:global:selected-node')).toBe('port-5173-4200-TCP-127.0.0.1%3A5173')
 
     rerender(
       <TopologyDetailPanel

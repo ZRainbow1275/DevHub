@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { useScannerStore } from '../../stores/scannerStore'
 import { AlertIcon, GearIcon, NetworkIcon, RefreshIcon, TerminalIcon } from '../icons'
-import { SkillEditorPanel } from '../../views/skills/SkillEditorPanel'
 import { RecoveryDialog } from '../../views/recovery/RecoveryDialog'
-import { DagEditorPanel } from '../dag-editor/DagEditorPanel'
-import { RecordingReplayPanel } from '../recording-replay/RecordingReplayPanel'
 import { CsvLaunchWizard } from '../csv/CsvLaunchWizard'
 import { MonitorWindowCards } from './MonitorWindowCards'
 import { PanelDetachButton } from '../popout/PanelDetachButton'
 import { CountdownBadge } from '../permission/CountdownBadge'
 import { BUILTIN_DRAWER_CONTENTS } from '../drawer/drawer-model'
 import { useDrawerStore } from '../../stores/drawerStore'
+import { RequestContinueConfigPanel } from '../inject/RequestContinueConfigPanel'
 import { useT } from '../../hooks/useT'
+import { ResizableDetailSurface } from './ResizableDetailSurface'
+import type { DetachableViewProps } from '../popout/detachable-registry'
 import type { BackupBundle, BackupCategory, ChannelRegistration, CliOutputEvent, DiagnosticPackManifest, DiagnosticPackOptions, DiagnosticPreview, InjectResult, MonitorPopout, MonitorPopoutLayout, MonitorSnapshot, MonitorTool, MonitorWindowState, PermissionExpiryStreamPayload, QueueStats, RecordingSession, RecoveryReport, RestoreResult, SchemaMeta, SecurityTier, StatusAggregate, TaskResultExportResult, ToolDetectResult, ToolDetectionState, WatchdogStatus } from '@shared/schemas/r8-runtime'
 
 interface R8Health {
@@ -36,6 +37,7 @@ const BACKUP_CATEGORY_OPTIONS = [
   { value: 'audit-log', label: 'Audit Log', description: 'Redacted audit review copy' }
 ] as const satisfies ReadonlyArray<{ value: BackupCategory; label: string; description: string }>
 const BACKUP_CONFIRMATION_ACTOR = 'r8-ops-restore-wizard'
+const PERMISSION_EXPIRY_POLL_MS = 2_000
 const R8_DIAGNOSTIC_PANEL_REQUEST = {
   sectionsIncluded: [
     'observability-snapshot',
@@ -48,6 +50,19 @@ const R8_DIAGNOSTIC_PANEL_REQUEST = {
   redactionLevel: 'aggressive',
   customRedactionRules: []
 } satisfies DiagnosticPackOptions
+const R8_OPS_PRESENTATION_IDENTITY = { kind: 'singleton', surface: 'r8-ops' } as const
+const SkillEditorPanel = lazy(() => import('../../views/skills/SkillEditorPanel').then(module => ({
+  default: module.SkillEditorPanel
+})))
+const RecordingReplayPanel = lazy(() => import('../recording-replay/RecordingReplayPanel').then(module => ({
+  default: module.RecordingReplayPanel
+})))
+const DagEditorPanel = lazy(() => import('../dag-editor/DagEditorPanel').then(module => ({
+  default: module.DagEditorPanel
+})))
+const EnvironmentUpdatesPanel = lazy(() => import('../updates/EnvironmentUpdatesPanel').then(module => ({
+  default: module.EnvironmentUpdatesPanel
+})))
 
 function readMonitorPopoutTarget(): MonitorTool | null {
   const params = new URLSearchParams(window.location.search)
@@ -63,12 +78,69 @@ function isBackupBundle(value: unknown): value is BackupBundle {
   return typeof value === 'object' && value !== null && 'bundleId' in value && typeof (value as { bundleId?: unknown }).bundleId === 'string'
 }
 
+function localizeStatusTileLabel(tile: StatusAggregate['tiles'][number], t: ReturnType<typeof useT>['t']): string {
+  switch (tile.id) {
+    case 'projects': return t('ops.r8.statusTile.projects', 'Projects')
+    case 'ai-tasks': return t('ops.r8.statusTile.aiTasks', 'AI')
+    case 'public-ports': return t('ops.r8.statusTile.publicPorts', 'Public ports')
+    case 'listening-ports': return t('ops.r8.statusTile.listeningPorts', 'Listening ports')
+    case 'notifications': return t('ops.r8.statusTile.notifications', 'Notifications')
+    case 'popouts': return t('ops.r8.statusTile.popouts', 'Popouts')
+    case 'theme': return t('ops.r8.statusTile.theme', 'Theme')
+    default: return tile.label
+  }
+}
+
+function localizeStatusTileValue(tile: StatusAggregate['tiles'][number], t: ReturnType<typeof useT>['t']): React.ReactNode {
+  if (tile.id === 'theme') return t('ops.r8.statusTile.warmLight', 'Warm light')
+  return String(tile.value)
+}
+
 function DenseCard({ children, title }: { children: React.ReactNode; title: string }) {
   return (
     <section className="border border-surface-700 bg-surface-900/80 p-4 radius-md shadow-panel">
       <div className="mb-3 text-xs font-bold uppercase tracking-[0.22em] text-accent" style={{ fontFamily: 'var(--font-display)' }}>{title}</div>
       {children}
     </section>
+  )
+}
+
+function SchemaRegistryList({ schemas, label }: { schemas: readonly SchemaMeta[]; label: string }) {
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const rows = useVirtualizer({
+    count: schemas.length,
+    getScrollElement: () => viewportRef.current,
+    getItemKey: index => schemas[index].schemaName,
+    estimateSize: () => 20,
+    overscan: 4,
+  })
+
+  return (
+    <div ref={viewportRef} role="region" aria-label={label} tabIndex={0}
+      className="max-h-48 overflow-y-auto" data-testid="r8-schema-registry-viewport"
+      onKeyDown={event => {
+        if (event.key !== 'Home' && event.key !== 'End') return
+        if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+        event.preventDefault()
+        const viewport = event.currentTarget
+        viewport.scrollTop = event.key === 'Home' ? 0 : viewport.scrollHeight
+      }}>
+      <div role="list" className="relative" style={{ height: rows.getTotalSize() }}>
+        {rows.getVirtualItems().map(row => {
+          const schema = schemas[row.index]
+          return (
+            <div key={row.key} ref={rows.measureElement} data-index={row.index}
+              role="listitem" aria-posinset={row.index + 1} aria-setsize={schemas.length}
+              className="absolute inset-x-0 top-0 flex items-center gap-2 pb-1 text-xs text-text-secondary"
+              style={{ transform: `translateY(${row.start}px)` }}>
+              <GearIcon size={12} className="shrink-0 text-accent" aria-hidden="true" />
+              <span className="min-w-0 break-words">{schema.schemaName}</span>
+              <span className="shrink-0 font-mono text-[10px] text-text-muted">{schema.version}</span>
+            </div>
+          )
+        })}
+      </div>
+    </div>
   )
 }
 
@@ -95,7 +167,7 @@ function DeferredFact({ label, value, tooltip }: { label: string; value: React.R
   )
 }
 
-export function R8OpsPanel() {
+export function R8OpsPanel({ onContentReady }: DetachableViewProps = {}) {
   const { t } = useT()
   const ports = useScannerStore(state => state.ports)
   const [health, setHealth] = useState<R8Health | null>(null)
@@ -114,6 +186,7 @@ export function R8OpsPanel() {
   const [monitorPopouts, setMonitorPopouts] = useState<MonitorPopout[]>([])
   const [toolDetect, setToolDetect] = useState<ToolDetectResult[]>([])
   const [toolDetectionState, setToolDetectionState] = useState<ToolDetectionState | null>(null)
+  const [cliDetectionError, setCliDetectionError] = useState<string | null>(null)
   const [injectDryRun, setInjectDryRun] = useState<InjectResult | null>(null)
   const [csvSessions, setCsvSessions] = useState<unknown[]>([])
   const [csvTemplates, setCsvTemplates] = useState<unknown[]>([])
@@ -176,8 +249,7 @@ export function R8OpsPanel() {
         nextRecordings,
         nextRecoveryReports,
         nextInjectHistory,
-        nextSupervisor,
-        nextPermissionExpiry
+        nextSupervisor
       ] = await Promise.all([
         window.devhub.r8.integrations.healthCheck(),
         window.devhub.r8.ipc.listChannels(),
@@ -195,8 +267,7 @@ export function R8OpsPanel() {
         window.devhub.r8.recording.list(),
         window.devhub.r8.recovery.report(),
         window.devhub.r8.inject.history(),
-        window.devhub.r8.watchdog.supervisorStatus(),
-        window.devhub.r8.permission.expiryStream()
+        window.devhub.r8.watchdog.supervisorStatus()
       ])
       setHealth(nextHealth)
       setChannels(nextChannels)
@@ -214,7 +285,6 @@ export function R8OpsPanel() {
       setRecoveryReports(nextRecoveryReports)
       setInjectHistory(nextInjectHistory)
       setSupervisor(isR8SupervisorStatus(nextSupervisor) ? nextSupervisor : null)
-      setPermissionExpiry(nextPermissionExpiry)
       setOcrCode(nextOcr.code)
       setCloudCode(nextCloud.code)
       if (firstListeningPort) {
@@ -231,6 +301,10 @@ export function R8OpsPanel() {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  useEffect(() => {
+    if (health && !error) onContentReady?.()
+  }, [error, health, onContentReady])
 
   useEffect(() => {
     return window.devhub.r8.watchdog.onSupervisorEventStream((payload) => {
@@ -261,7 +335,7 @@ export function R8OpsPanel() {
         })
     }
     refreshPermissionExpiry()
-    const timer = window.setInterval(refreshPermissionExpiry, 1000)
+    const timer = window.setInterval(refreshPermissionExpiry, PERMISSION_EXPIRY_POLL_MS)
     return () => {
       disposed = true
       window.clearInterval(timer)
@@ -272,6 +346,7 @@ export function R8OpsPanel() {
     return window.devhub.r8.cli.onDetectionEvent?.(state => {
       setToolDetectionState(state)
       setToolDetect(state.results)
+      setCliDetectionError(null)
     })
   }, [])
 
@@ -437,18 +512,24 @@ export function R8OpsPanel() {
   const diagnosticScreenshotsIncluded = diagnosticManifest?.sectionsIncluded.includes('screenshots') ?? false
 
   return (
-    <div className="h-full overflow-y-auto bg-surface-950 p-5">
+    <ResizableDetailSurface
+      surface="r8-ops"
+    >
+      <div className="h-full overflow-y-auto bg-surface-950 p-5">
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-gold font-bold uppercase tracking-wider" style={{ fontFamily: 'var(--font-display)' }}>R8 OPERATIONS</h3>
-          <p className="text-sm text-text-muted">R8.B / R8.C 真实契约、Zod、IPC、诊断和禁用接口总览</p>
+          <p className="text-sm text-text-muted">{t('ops.r8.subtitle', 'R8.B / R8.C contracts, Zod schemas, IPC, diagnostics, and deferred APIs')}</p>
         </div>
         <div className="flex items-center gap-2">
           <button type="button" onClick={() => { void refresh() }} className="btn-secondary flex items-center gap-2">
             <RefreshIcon size={14} />
-            刷新
+            {t('common.refresh', 'Refresh')}
           </button>
-          <PanelDetachButton surface="r8-ops" />
+          <PanelDetachButton
+            surface="r8-ops"
+            targetIdentity={R8_OPS_PRESENTATION_IDENTITY}
+          />
         </div>
       </div>
 
@@ -462,7 +543,7 @@ export function R8OpsPanel() {
           </DenseCard>
         </div>
 
-        <DenseCard title="R8 健康">
+        <DenseCard title={t('ops.r8.section.health', 'R8 Health')}>
           <div className="space-y-2">
             <Fact label={t('ops.r8.fact.featureFlags', 'Feature Flags')} value={health?.featureFlags ?? 'N/A'} />
             <Fact label={t('ops.r8.fact.ipcChannels', 'IPC Channels')} value={health?.ipcChannels ?? 'N/A'} />
@@ -471,7 +552,7 @@ export function R8OpsPanel() {
           </div>
         </DenseCard>
 
-        <DenseCard title="IPC 限流与确认">
+        <DenseCard title={t('ops.r8.section.ipcGuardrails', 'IPC Rate Limits and Confirmation')}>
           <div className="space-y-2">
             <Fact label={t('ops.r8.fact.registered', 'Registered')} value={channels.length} />
             <Fact label={t('ops.r8.fact.highFreq', 'High Freq')} value={highFreqChannels.length} />
@@ -480,7 +561,7 @@ export function R8OpsPanel() {
           </div>
         </DenseCard>
 
-        <DenseCard title="禁用接口">
+        <DenseCard title={t('ops.r8.section.deferredApis', 'Deferred APIs')}>
           <div className="space-y-2">
             <DeferredFact
               label={t('ops.r8.fact.ocr', 'OCR')}
@@ -497,7 +578,12 @@ export function R8OpsPanel() {
           </div>
         </DenseCard>
 
-        <DenseCard title="R8.C 队列">
+        {/* source: 0602/01-spec §3.8/§5 — entry point #2: Watchdog-panel 请继续 config + arm-state (default OFF). */}
+        <DenseCard title={t('ops.r8.section.requestContinue', 'Auto-continue (Watchdog)')}>
+          <RequestContinueConfigPanel />
+        </DenseCard>
+
+        <DenseCard title={t('ops.r8.section.queue', 'R8.C Queue')}>
           <div className="space-y-2" data-testid="task-result-export-panel">
             <Fact label={t('ops.r8.fact.total', 'Total')} value={queueStats?.total ?? 'N/A'} />
             <Fact label={t('ops.r8.fact.queued', 'Queued')} value={queueStats?.queued ?? 'N/A'} />
@@ -546,12 +632,12 @@ export function R8OpsPanel() {
 
         <DenseCard title={t('ops.r8.section.diagnosticPack', 'Diagnostic Pack')}>
           <div className="space-y-2" data-testid="diagnostic-pack-panel">
-            <Fact label={t('ops.r8.fact.status', 'Status')} value={<span data-testid="diagnostic-pack-export-status">{diagnosticBusy ? 'exporting' : diagnosticManifest ? 'exported' : 'idle'}</span>} />
+            <Fact label={t('ops.r8.fact.status', 'Status')} value={<span data-testid="diagnostic-pack-export-status" data-state={diagnosticBusy ? 'exporting' : diagnosticManifest ? 'exported' : 'idle'}>{diagnosticBusy ? t('ops.r8.status.exporting') : diagnosticManifest ? t('ops.r8.status.exported') : t('ops.r8.status.idle')}</span>} />
             <Fact label={t('ops.r8.fact.previewSections', 'Preview Sections')} value={diagnosticPreview?.sections.length ?? 'N/A'} />
             <Fact label={t('ops.r8.fact.previewBytes', 'Preview Bytes')} value={diagnosticPreview?.totalEstimatedSize ?? 'N/A'} />
             <Fact label={t('ops.r8.fact.previewRedactions', 'Preview Redactions')} value={<span data-testid="diagnostic-pack-preview-redactions">{diagnosticPreviewRedactions ?? 'N/A'}</span>} />
             <Fact label={t('ops.r8.fact.exportSections', 'Export Sections')} value={<span data-testid="diagnostic-pack-section-count">{diagnosticManifest?.sectionsIncluded.length ?? 'N/A'}</span>} />
-            <Fact label={t('ops.r8.fact.screenshots', 'Screenshots')} value={<span data-testid="diagnostic-pack-screenshots">{diagnosticScreenshotsIncluded ? 'included' : 'excluded'}</span>} />
+            <Fact label={t('ops.r8.fact.screenshots', 'Screenshots')} value={<span data-testid="diagnostic-pack-screenshots" data-state={diagnosticScreenshotsIncluded ? 'included' : 'excluded'}>{diagnosticScreenshotsIncluded ? 'included' : 'excluded'}</span>} />
             <Fact label={t('ops.r8.fact.noTelemetry', 'No Telemetry')} value={diagnosticManifest ? String(diagnosticManifest.noTelemetry) : 'N/A'} />
             <div className="break-all font-mono text-[11px] text-text-muted" data-testid="diagnostic-pack-artifact-path">
               {diagnosticManifest?.artifactPath ?? ''}
@@ -667,7 +753,7 @@ export function R8OpsPanel() {
           </div>
         </DenseCard>
 
-        <DenseCard title="操作闭环状态">
+        <DenseCard title={t('ops.r8.section.operationLoop', 'Operation Loop Status')}>
           <div className="space-y-2">
             <Fact label={t('ops.r8.fact.csvSessions', 'CSV Sessions')} value={csvSessions.length} />
             <Fact label={t('ops.r8.fact.csvTemplates', 'CSV Templates')} value={csvTemplates.length} />
@@ -678,7 +764,7 @@ export function R8OpsPanel() {
           </div>
         </DenseCard>
 
-        <DenseCard title="CLI 进度">
+        <DenseCard title={t('ops.r8.section.cliProgress', 'CLI Progress')}>
           <div className="space-y-2">
             <Fact label={t('ops.r8.fact.tool', 'Tool')} value={cliLatest?.tool ?? 'N/A'} />
             <Fact label={t('ops.r8.fact.phase', 'Phase')} value={cliLatest?.phase ?? 'N/A'} />
@@ -687,18 +773,18 @@ export function R8OpsPanel() {
           </div>
         </DenseCard>
 
-        <DenseCard title="状态栏聚合">
+        <DenseCard title={t('ops.r8.section.statusAggregate', 'Status Bar Aggregate')}>
           <div className="grid grid-cols-2 gap-2">
             {(status?.tiles ?? []).slice(0, 12).map(tile => (
               <div key={tile.id} className="border border-surface-700 bg-surface-950 px-3 py-2 radius-sm">
-                <div className="text-[10px] uppercase tracking-wider text-text-muted">{tile.label}</div>
-                <div className="font-mono text-sm text-text-primary">{String(tile.value)}</div>
+                <div className="text-[10px] uppercase tracking-wider text-text-muted">{localizeStatusTileLabel(tile, t)}</div>
+                <div className="font-mono text-sm text-text-primary">{localizeStatusTileValue(tile, t)}</div>
               </div>
             ))}
           </div>
         </DenseCard>
 
-        <DenseCard title="端口安全分级">
+        <DenseCard title={t('ops.r8.section.portSecurityTier', 'Port Security Tier')}>
           {portTier ? (
             <div className="space-y-2">
               <Fact label={t('ops.r8.fact.target', 'Target')} value={`${portTier.ip}:${portTier.port}`} />
@@ -709,26 +795,18 @@ export function R8OpsPanel() {
               </div>
             </div>
           ) : (
-            <div className="text-sm text-text-muted">等待真实端口扫描数据</div>
+            <div className="text-sm text-text-muted">{t('ops.r8.empty.waitingPortScan', 'Waiting for real port scan data')}</div>
           )}
         </DenseCard>
 
         <DenseCard title={t('ops.r8.section.schemaRegistry', 'Schema Registry')}>
-          <div className="max-h-48 overflow-y-auto space-y-1">
-            {schemas.map(schema => (
-          <div key={schema.schemaName} className="flex items-center gap-2 text-xs text-text-secondary">
-            <GearIcon size={12} className="text-accent" />
-            <span>{schema.schemaName}</span>
-            <span className="font-mono text-[10px] text-text-muted">{schema.version}</span>
-          </div>
-            ))}
-          </div>
+          {schemas.length > 0 && <SchemaRegistryList schemas={schemas} label={t('ops.r8.section.schemaRegistry', 'Schema Registry')} />}
         </DenseCard>
       </div>
 
 
       <div className="mt-4">
-        <DenseCard title="AI 监控窗口">
+        <DenseCard title={t('ops.r8.section.aiMonitorWindow', 'AI Monitor Window')}>
           <MonitorWindowCards
             snapshot={monitorSnapshot}
             prefsDraft={monitorPrefsDraft}
@@ -745,25 +823,48 @@ export function R8OpsPanel() {
       </div>
 
       <div className="mt-4">
-        <DenseCard title="任务回放">
-          <RecordingReplayPanel />
-        </DenseCard>
+        <DeferredDenseCard
+          title={t('ops.r8.section.taskReplay', 'Task Replay')}
+          testId="r8-task-replay-section"
+        >
+          <Suspense fallback={<div className="py-6 text-center text-sm text-text-muted">{t('common.loading', 'Loading...')}</div>}>
+            <RecordingReplayPanel />
+          </Suspense>
+        </DeferredDenseCard>
       </div>
 
       <div className="mt-4">
-        <DenseCard title="DAG 编辑器">
-          <DagEditorPanel />
-        </DenseCard>
+        <DeferredDenseCard
+          title={t('ops.r8.section.dagEditor', 'DAG Editor')}
+          testId="r8-dag-editor-section"
+        >
+          <Suspense fallback={<div className="py-6 text-center text-sm text-text-muted">{t('common.loading', 'Loading...')}</div>}>
+            <DagEditorPanel />
+          </Suspense>
+        </DeferredDenseCard>
       </div>
 
       <div className="mt-4">
-        <DenseCard title="SKILL 编辑器">
-          <SkillEditorPanel />
-        </DenseCard>
+        <DeferredDenseCard
+          title={t('ops.r8.section.skillEditor', 'Skill Editor')}
+          testId="r8-skill-editor-section"
+        >
+          <Suspense fallback={<div className="py-6 text-center text-sm text-text-muted">{t('common.loading', 'Loading...')}</div>}>
+            <SkillEditorPanel />
+          </Suspense>
+        </DeferredDenseCard>
+      </div>
+
+      <div className="mt-4">
+        <DeferredDenseCard title={t('updates.title')} testId="r8-environment-updates-section">
+          <Suspense fallback={<div className="py-6 text-center text-sm text-text-muted">{t('common.loading')}</div>}>
+            <EnvironmentUpdatesPanel />
+          </Suspense>
+        </DeferredDenseCard>
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <DenseCard title="关键动作">
+        <DenseCard title={t('ops.r8.section.keyActions', 'Key Actions')}>
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn-secondary flex items-center gap-2" data-testid="diagnostic-pack-export-button" disabled={diagnosticBusy} onClick={() => { void exportDiagnosticPackFromPanel() }}>
               <AlertIcon size={14} />
@@ -771,41 +872,49 @@ export function R8OpsPanel() {
             </button>
             <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void createSelectedBackupFromPanel() }}>
               <NetworkIcon size={14} />
-              创建选中备份
+              {t('ops.r8.action.createSelectedBackup', 'Create selected backup')}
             </button>
             <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void window.devhub.r8.command.invoke('monitor.ai-task') }}>
               <TerminalIcon size={14} />
-              打开 AI 任务
+              {t('ops.r8.action.openAiTasks', 'Open AI tasks')}
             </button>
-            <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void window.devhub.r8.cli.detectAll({ force: true }).then(state => { setToolDetectionState(state); setToolDetect(state.results) }) }}>
+            <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => {
+              void window.devhub.r8.cli.detectAll({ force: true })
+                .then(state => { setToolDetectionState(state); setToolDetect(state.results); setCliDetectionError(null) })
+                .catch(reason => {
+                  const message = reason instanceof Error ? reason.message : String(reason)
+                  setCliDetectionError(message.includes('E_FEATURE_DISABLED:R8.C.cli.detect') ? t('settings.toolDetect.disabled') : message)
+                })
+            }}>
               <TerminalIcon size={14} />
-              检测 CLI
+              {t('ops.r8.action.detectCli', 'Detect CLI tools')}
             </button>
             <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void window.devhub.r8.inject.dryRun({ targetAlias: 'r8-ops-panel', text: 'R8 dry run', dryRun: true }).then(setInjectDryRun) }}>
               <GearIcon size={14} />
-              注入 Dry Run
+              {t('ops.r8.action.injectDryRun', 'Injection dry run')}
             </button>
             <button type="button" className="btn-secondary flex items-center gap-2" data-testid="open-inject-whitelist-drawer" onClick={() => { void openDrawerContent('right', BUILTIN_DRAWER_CONTENTS.RIGHT_INJECT_WHITELIST) }}>
               <TerminalIcon size={14} />
-              管理注入白名单
+              {t('ops.r8.action.manageInjectionAllowlist', 'Manage injection allowlist')}
             </button>
             <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void window.devhub.r8.recovery.scan().then(() => refresh()) }}>
               <RefreshIcon size={14} />
-              扫描恢复报告
+              {t('ops.r8.action.scanRecoveryReports', 'Scan recovery reports')}
             </button>
             <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void window.devhub.r8.recording.start({ label: 'R8 Ops Panel', source: 'system', confirmedBy: 'r8-ops-panel' }).then(() => refresh()) }}>
               <TerminalIcon size={14} />
-              开始录制
+              {t('ops.r8.action.startRecording', 'Start recording')}
             </button>
             <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void window.devhub.r8.skill.reload().then(() => refresh()) }}>
               <GearIcon size={14} />
-              重载技能库
+              {t('ops.r8.action.reloadSkills', 'Reload skills')}
             </button>
           </div>
         </DenseCard>
 
-        <DenseCard title="CLI / 注入结果">
+        <DenseCard title={t('ops.r8.section.cliInjectionResults', 'CLI / Injection Results')}>
           <div className="space-y-2 text-xs">
+            {cliDetectionError && <div role="status" className="border border-warning/50 bg-warning/10 p-2 text-xs text-warning radius-sm">{cliDetectionError}</div>}
             <Fact label={t('ops.r8.fact.detected', 'Detected')} value={toolDetect.length} />
             <Fact label={t('ops.r8.fact.found', 'Found')} value={toolDetect.filter(tool => tool.found).length} />
             <Fact label={t('ops.r8.fact.scan', 'Scan')} value={toolDetectionState ? `${toolDetectionState.scanDurationMs}ms` : 'N/A'} />
@@ -814,14 +923,16 @@ export function R8OpsPanel() {
               {toolDetect.map(tool => (
                 <div key={tool.tool} className="grid grid-cols-[auto_1fr] gap-2 border border-surface-800 bg-surface-950 px-2 py-1 radius-sm">
                   <span className={tool.found ? 'text-success' : 'text-text-muted'}>{tool.tool}</span>
-                  <span className="truncate text-text-muted">{tool.version ?? tool.error ?? 'not detected'}</span>
+                  <span className="truncate text-text-muted">
+                    {tool.version ?? tool.error ?? t('settings.toolDetect.notDetected', 'Not detected')}
+                  </span>
                 </div>
               ))}
             </div>
           </div>
         </DenseCard>
 
-        <DenseCard title="代表性 IPC">
+        <DenseCard title={t('ops.r8.section.representativeIpc', 'Representative IPC')}>
           <div className="max-h-48 overflow-y-auto space-y-1 text-xs">
             {channels.slice(0, 24).map(channel => (
               <div key={channel.channel} className="grid grid-cols-[1fr_auto_auto] gap-2 border border-surface-800 bg-surface-950 px-2 py-1 radius-sm">
@@ -833,6 +944,32 @@ export function R8OpsPanel() {
           </div>
         </DenseCard>
       </div>
-    </div>
+      </div>
+    </ResizableDetailSurface>
+  )
+}
+
+function DeferredDenseCard({ children, title, testId }: {
+  children: React.ReactNode
+  title: string
+  testId: string
+}) {
+  const [mounted, setMounted] = useState(false)
+  return (
+    <details
+      className="border border-surface-700 bg-surface-900/80 p-4 radius-md shadow-panel"
+      data-testid={testId}
+      onToggle={event => {
+        if (event.currentTarget.open) setMounted(true)
+      }}
+    >
+      <summary
+        className="cursor-pointer select-none text-xs font-bold uppercase tracking-[0.22em] text-accent"
+        style={{ fontFamily: 'var(--font-display)' }}
+      >
+        {title}
+      </summary>
+      {mounted ? <div className="mt-3">{children}</div> : null}
+    </details>
   )
 }

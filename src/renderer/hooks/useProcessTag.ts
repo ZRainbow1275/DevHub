@@ -3,27 +3,63 @@ import type { ProcessInfo } from '@shared/types-extended'
 import { processTagsListResponseSchema, type ProcessTag, type ProcessTagColor } from '@shared/schemas/r8-runtime'
 import { buildProcessIdentityPair } from '@shared/process-tags-history'
 
+let processTagSource: unknown = null
+let cachedProcessTags: ProcessTag[] | null = null
+let processTagRequestSource: unknown = null
+let processTagRequest: Promise<ProcessTag[]> | null = null
+
 export function processIdentityForProcess(process: Pick<ProcessInfo, 'name' | 'workingDir'>): string {
   return buildProcessIdentityPair(process.name, process.workingDir)
 }
 
 export function useProcessTagRegistry() {
-  const [tags, setTags] = useState<ProcessTag[]>([])
+  const sourceAtRender = window.devhub?.systemProcess
+  const [tags, setTags] = useState<ProcessTag[]>(
+    processTagSource === sourceAtRender && cachedProcessTags ? cachedProcessTags : []
+  )
   const [loading, setLoading] = useState(false)
 
-  const reloadTags = useCallback(async () => {
+  const reloadTags = useCallback(async (force = true) => {
+    const source = window.devhub.systemProcess
+    if (!force && processTagSource === source && cachedProcessTags) {
+      setTags(cachedProcessTags)
+      return
+    }
     setLoading(true)
     try {
-      const response = await window.devhub.systemProcess.listProcessTags()
-      const parsed = processTagsListResponseSchema.safeParse(response)
-      setTags(parsed.success ? parsed.data.tags : [])
+      if (!processTagRequest || processTagRequestSource !== source) {
+        processTagRequestSource = source
+        const pending = source.listProcessTags().then(response => {
+          const parsed = processTagsListResponseSchema.safeParse(response)
+          return parsed.success ? parsed.data.tags : []
+        })
+        processTagRequest = pending
+        void pending.then(
+          () => {
+            if (processTagRequest === pending) {
+              processTagRequest = null
+              processTagRequestSource = null
+            }
+          },
+          () => {
+            if (processTagRequest === pending) {
+              processTagRequest = null
+              processTagRequestSource = null
+            }
+          }
+        )
+      }
+      const next = await processTagRequest
+      processTagSource = source
+      cachedProcessTags = next
+      setTags(next)
     } finally {
       setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    reloadTags().catch(() => setTags([]))
+    reloadTags(false).catch(() => setTags([]))
   }, [reloadTags])
 
   const tagByIdentity = useMemo(() => {
@@ -51,7 +87,12 @@ export function useProcessTagRegistry() {
       color,
       pinned,
     })
-    setTags(current => [saved, ...current.filter(item => item.key !== saved.key)])
+    setTags(current => {
+      const next = [saved, ...current.filter(item => item.key !== saved.key)]
+      processTagSource = window.devhub.systemProcess
+      cachedProcessTags = next
+      return next
+    })
     return saved
   }, [])
 
@@ -61,7 +102,12 @@ export function useProcessTagRegistry() {
       cwd: process.workingDir,
     })
     if (result.removed > 0) {
-      setTags(current => current.filter(item => item.key !== result.key))
+      setTags(current => {
+        const next = current.filter(item => item.key !== result.key)
+        processTagSource = window.devhub.systemProcess
+        cachedProcessTags = next
+        return next
+      })
     }
     return result
   }, [])

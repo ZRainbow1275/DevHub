@@ -1,6 +1,7 @@
 import { useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { RecordingEvent, RecordingScreenshotResult } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 import { formatDuration } from './Timeline'
 
 interface ScreenshotTrackProps {
@@ -12,6 +13,7 @@ interface ScreenshotTrackProps {
 }
 
 export function ScreenshotTrack({ cursorTs, events, onSeek, screenshot, startedAtAbsTs }: ScreenshotTrackProps) {
+  const { t } = useT()
   const parentRef = useRef<HTMLDivElement | null>(null)
   const rows = events.filter((event): event is Extract<RecordingEvent, { kind: 'screenshot' }> => event.kind === 'screenshot')
   const columnVirtualizer = useVirtualizer({
@@ -26,11 +28,11 @@ export function ScreenshotTrack({ cursorTs, events, onSeek, screenshot, startedA
   return (
     <section className="border border-surface-800 bg-surface-950 p-3 radius-md" data-testid="screenshot-track">
       <div className="mb-2 flex items-center justify-between text-xs uppercase tracking-wider text-accent">
-        <span>screenshot</span>
+        <span>{t('replay.labels.screenshot', 'screenshot')}</span>
         <span>{formatDuration(cursorTs - startedAtAbsTs)}</span>
       </div>
       <div className="mb-2 h-10 max-w-full overflow-x-auto pb-1" ref={parentRef}>
-        {rows.length === 0 ? <span className="text-xs text-text-muted">无截图事件</span> : (
+        {rows.length === 0 ? <span className="text-xs text-text-muted">{t('replay.emptyScreenshots', 'No screenshot events')}</span> : (
           <div style={{ height: '100%', position: 'relative', width: `${columnVirtualizer.getTotalSize()}px` }}>
             {columnVirtualizer.getVirtualItems().map(virtualColumn => {
               const event = rows[virtualColumn.index]
@@ -51,11 +53,11 @@ export function ScreenshotTrack({ cursorTs, events, onSeek, screenshot, startedA
       </div>
       {screenshot ? (
         <div className="border border-surface-800 bg-black/40 p-2 radius-sm">
-          <img alt="Recorded task screenshot" className="max-h-56 w-full object-contain" src={toFileUrl(screenshot.filePath)} />
+          <img alt={t('replay.labels.screenshot', 'screenshot')} className="max-h-56 w-full object-contain" src={toFileUrl(screenshot.filePath)} />
           <div className="mt-1 text-xs text-text-muted">{screenshot.width}x{screenshot.height} · {screenshot.sizeBytes} bytes</div>
         </div>
       ) : (
-        <div className="border border-dashed border-surface-700 px-3 py-8 text-center text-xs text-text-muted radius-sm">原始截图文件不可用或该时间点未捕获截图</div>
+        <div className="border border-dashed border-surface-700 px-3 py-8 text-center text-xs text-text-muted radius-sm">{t('replay.screenshotUnavailable', 'The source screenshot is unavailable or no screenshot was captured at this time.')}</div>
       )}
     </section>
   )

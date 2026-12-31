@@ -1,6 +1,7 @@
 export interface DisposalRegistryEntry {
   dispose: () => Promise<void> | void
   name: string
+  timeoutMs?: number
 }
 
 export interface DisposalFailure {
@@ -75,13 +76,14 @@ export class DisposalRegistry {
 
     for (const entry of entries) {
       let timer: NodeJS.Timeout | null = null
+      const entryTimeoutMs = entry.timeoutMs ?? timeoutMs
       try {
         await Promise.race([
           Promise.resolve(entry.dispose()),
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
-              reject(new Error(`Timed out after ${timeoutMs}ms`))
-            }, timeoutMs)
+              reject(new Error(`Timed out after ${entryTimeoutMs}ms`))
+            }, entryTimeoutMs)
             timer.unref?.()
           })
         ])

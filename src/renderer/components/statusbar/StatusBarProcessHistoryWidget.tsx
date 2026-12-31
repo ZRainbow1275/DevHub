@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react'
 import type { ProcessInfo } from '@shared/types-extended'
 import { useProcessHistory24h } from '../../hooks/useProcessHistory'
+import { useT } from '../../hooks/useT'
 import { useProcessStore } from '../../stores/processStore'
 import { ProcessIcon } from '../icons'
 import { ProcessSparkline } from '../monitor/process/ProcessSparkline'
@@ -34,6 +35,7 @@ function dispatchProcessMonitor(process: ProcessInfo | null): void {
 }
 
 export function StatusBarProcessHistoryWidget() {
+  const { t } = useT()
   const processes = useProcessStore(state => state.processes)
   const topProcess = useMemo(() => selectStatusbarHistoryProcess(processes), [processes])
   const topProcessName = topProcess?.name
@@ -54,8 +56,10 @@ export function StatusBarProcessHistoryWidget() {
   const history = topProcess ? getHistory(topProcess) : undefined
   const latestCpu = topProcess ? Math.max(0, Math.round(safeNumber(topProcess.cpu))) : null
   const title = topProcess
-    ? `进程 24h 趋势：${topProcess.name}，CPU ${latestCpu}%`
-    : '进程 24h 趋势暂无可用扫描结果'
+    ? t('statusbar.history.title')
+        .replace('{{name}}', topProcess.name)
+        .replace('{{cpu}}', String(latestCpu))
+    : t('statusbar.history.empty')
 
   return (
     <button
@@ -69,7 +73,7 @@ export function StatusBarProcessHistoryWidget() {
       onClick={() => dispatchProcessMonitor(topProcess)}
     >
       <ProcessIcon size={12} className="shrink-0" />
-      <span className="uppercase tracking-wider text-text-muted">进程24h</span>
+      <span className="uppercase tracking-wider text-text-muted">{t('statusbar.history.label')}</span>
       <ProcessSparkline
         history={history}
         metric="cpu"

@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { DevhubNotification, NotificationLevel } from '@shared/schemas/notification'
 import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 import { AlertIcon, BellIcon, CloseIcon, InfoIcon, LightningIcon } from '../icons'
+import { localizeNotificationText } from './localizeNotificationText'
 
 function levelIcon(level: NotificationLevel) {
   if (level === 'FATAL') return <LightningIcon size={16} className="text-error" />
@@ -36,6 +38,15 @@ export function NotificationCenter() {
       unsubscribeStream?.()
       unsubscribeStatusbar?.()
     }
+  }, [refresh])
+
+  useEffect(() => {
+    const openCenter = () => {
+      setOpen(true)
+      refresh()
+    }
+    window.addEventListener('devhub:open-notification-center', openCenter)
+    return () => window.removeEventListener('devhub:open-notification-center', openCenter)
   }, [refresh])
 
   useEffect(() => {
@@ -73,8 +84,8 @@ export function NotificationCenter() {
       <button
         ref={triggerRef}
         type="button"
-        title="通知中心"
-        aria-label="通知中心"
+        title={t('notify.center.title', 'Notification Center')}
+        aria-label={t('notify.center.title', 'Notification Center')}
         aria-expanded={open}
         aria-haspopup="dialog"
         className="relative flex h-9 w-9 items-center justify-center text-text-tertiary hover:bg-surface-800 hover:text-text-primary transition-colors no-drag"
@@ -115,17 +126,25 @@ export function NotificationCenter() {
           <div className="max-h-[360px] overflow-y-auto">
             {count === 0 ? (
               <div className="px-4 py-8 text-center text-xs text-text-muted">{t('notify.center.emptyActive', 'No active notifications')}</div>
-            ) : notifications.map(notification => (
+            ) : notifications.map(notification => {
+              const localizedTitle = localizeNotificationText(notification.title, t)
+              const localizedBody = localizeNotificationText(notification.body, t)
+              return (
               <article key={notification.id} className="border-b border-surface-800 p-3 last:border-b-0">
                 <div className="flex gap-3">
                   <div className="mt-1">{levelIcon(notification.level)}</div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-text-muted">
-                      <span>{notification.level}</span>
-                      <span>{notification.source}</span>
+                      <span>{t(`notify.level.${notification.level.toLowerCase()}` as TranslationKey, notification.level)}</span>
+                      <span>{t(`notify.source.${notification.source}` as TranslationKey, notification.source)}</span>
+                      {notification.occurrenceCount > 1 && (
+                        <span className="text-warning">
+                          {notification.occurrenceCount} {t('notify.occurrences', 'occurrences')}
+                        </span>
+                      )}
                     </div>
-                    <h3 className="truncate text-sm font-semibold text-text-primary">{notification.title}</h3>
-                    <p className="mt-1 line-clamp-2 text-xs leading-5 text-text-secondary">{notification.body}</p>
+                    <h3 className="truncate text-sm font-semibold text-text-primary">{localizedTitle}</h3>
+                    <p className="mt-1 line-clamp-2 text-xs leading-5 text-text-secondary">{localizedBody}</p>
                     {notification.actions.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-2">
                         {notification.actions.map(action => (
@@ -135,7 +154,9 @@ export function NotificationCenter() {
                             className="border border-surface-600 px-2 py-1 text-[10px] text-text-secondary hover:border-accent hover:text-accent radius-sm"
                             onClick={() => { void window.devhub?.r8?.notify?.invokeAction?.({ id: notification.id, actionId: action.actionId }) }}
                           >
-                            {action.label}
+                            {action.actionId.startsWith('legacy-focus:')
+                              ? t('notify.action.open', action.label)
+                              : action.label}
                           </button>
                         ))}
                       </div>
@@ -151,7 +172,8 @@ export function NotificationCenter() {
                   </button>
                 </div>
               </article>
-            ))}
+              )
+            })}
           </div>
         </div>,
         document.body

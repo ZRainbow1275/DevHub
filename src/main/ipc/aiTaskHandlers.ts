@@ -1,18 +1,29 @@
 import { ipcMain, BrowserWindow } from 'electron'
-import { IPC_CHANNELS_EXT, AITask, AITaskHistory, AIToolType, AIWindowAlias, AIRenameAndApplyRequest, AIRenameAndApplyResult, AIToolDetectionConfig, CalibrationResult, CalibrationSample, ConfidenceReport, StateTransition, ToolProfile, validateAliasName, ProgressEstimate, TimelineEntry, isAIWindowAlias, AICompletionOracleEvent, AICompletionOracleRecord } from '@shared/types-extended'
+import { randomUUID } from 'node:crypto'
+import { IPC_CHANNELS_EXT, AITask, AITaskHistory, AIToolType, AIWindowAlias, AIRenameAndApplyRequest, AIRenameAndApplyResult, AIToolDetectionConfig, CalibrationResult, CalibrationSample, ConfidenceReport, StateTransition, ToolProfile, validateAliasName, ProgressEstimate, TimelineEntry, isAIWindowAlias, AICompletionOracleEvent, AICompletionOracleRecord, type ProcessInfo, type WindowInfo } from '@shared/types-extended'
 import { AITaskTracker } from '../services/AITaskTracker'
 import { AIAliasManager, hashCommand, stripAppliedAliasPrefix } from '../services/AIAliasManager'
 import { ScannerRegistry } from '../services/runtime/ScannerRegistry'
 import { getProcessScanner } from './processHandlers'
 import { getWindowManager } from './windowHandlers'
-import { getNotificationService } from '../services/NotificationService'
+import { getNotificationService, notificationEventId } from '../services/NotificationService'
+import { attachAiTaskNotificationEvents } from '../services/monitor/MonitorNotifications'
 import { withRateLimit, RATE_LIMITS } from '../utils/rateLimiter'
 import { validateString, validateObject, guardProtoPollution } from '../utils/validation'
 import type { SharedMonitorRuntime } from './runtimeBundle'
+import type { R8RuntimeService } from '../services/R8RuntimeService'
+import type { SystemProcessScanner } from '../services/SystemProcessScanner'
+import {
+  aiTaskWindowRequestSchema,
+  aiTaskWindowResponseSchema,
+  windowExactTargetSchema,
+  type AITaskWindowResponse
+} from '@shared/schemas/r8-runtime'
 
 let aiTaskTracker: AITaskTracker | null = null
 let aliasManager: AIAliasManager | null = null
 let ownsAITaskTracker = false
+let detachAITaskTrackerListeners: (() => void) | null = null
 
 function isPositiveInteger(value: unknown): value is number {
   return Number.isInteger(value) && Number(value) > 0 && Number(value) <= Number.MAX_SAFE_INTEGER
@@ -77,7 +88,11 @@ function toCompletionOracleEvent(value: unknown): AICompletionOracleEvent {
   }
 }
 
-export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedMonitorRuntime): void {
+export function setupAITaskHandlers(
+  mainWindow: BrowserWindow,
+  runtime?: SharedMonitorRuntime,
+  runtimeService?: Pick<R8RuntimeService, 'assertAiTaskGenerationSender' | 'isWindowDetailSender' | 'isWindowTargetGenerationCurrent'>
+): void {
   const registeredProcessScanner = ScannerRegistry.getInstance('process')
   const registeredAiTaskTracker = ScannerRegistry.getInstance('aiTask')
   const registeredWindowManager = ScannerRegistry.getInstance('window')
@@ -90,6 +105,14 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
   aiTaskTracker = runtime?.aiTaskTracker ?? registeredAiTaskTracker ?? new AITaskTracker(processScanner, runtime?.aliasManager)
   aliasManager = runtime?.aliasManager ?? aiTaskTracker.getAliasManager()
   ownsAITaskTracker = !runtime?.aiTaskTracker && !registeredAiTaskTracker
+  const broadcast = (channel: string, payload: unknown): void => {
+    const targets = new Set([mainWindow, ...BrowserWindow.getAllWindows()])
+    for (const target of targets) {
+      if (!target.isDestroyed() && !target.webContents.isDestroyed()) {
+        target.webContents.send(channel, payload)
+      }
+    }
+  }
 
   // Wire window scanner so AITaskTracker can match windows to tasks
   aiTaskTracker.setWindowScanner(async () => {
@@ -98,45 +121,18 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
     const result = await wm.scanWindows()
     return result.data ?? []
   })
-
-  // Set up event listeners
-  aiTaskTracker.on('task-started', (task: AITask) => {
-    mainWindow.webContents.send('ai-task:started', task)
-    mainWindow.webContents.send('ai-task:updated', task)
+  aiTaskTracker.setRecallWindowScanner(async () => {
+    const wm = runtime?.windowManager ?? registeredWindowManager ?? getWindowManager()
+    if (!wm) return []
+    const result = await wm.scanWindowsForExplicitRecall()
+    return result.data ?? []
   })
 
-  aiTaskTracker.on('task-status-changed', (task: AITask) => {
-    mainWindow.webContents.send(IPC_CHANNELS_EXT.AI_TASK_STATUS_CHANGED, task)
-    mainWindow.webContents.send('ai-task:updated', task)
-  })
-
-  aiTaskTracker.on('task-completed', (history: AITaskHistory, taskAlias?: string, taskWindowHwnd?: number) => {
-    mainWindow.webContents.send(IPC_CHANNELS_EXT.AI_TASK_COMPLETED, history)
-
-    if (history.status !== 'completed') {
-      return
-    }
-
-    // 通过 NotificationService 发送通知（自动去重，与 ToolMonitor 协调）
-    const notificationService = getNotificationService()
-    const toolName = AIAliasManager.getToolDisplayName(history.toolType)
-    notificationService.notifyTaskComplete(
-      toolName,
-      history.duration,
-      taskAlias,
-      history.id,
-      taskWindowHwnd,
-      undefined // pid not available from history, only from live task
-    )
-  })
-
-  // Error notification
-  aiTaskTracker.on('task-status-changed', (task: AITask) => {
-    if (task.status.state === 'error') {
-      const notificationService = getNotificationService()
-      const toolName = AIAliasManager.getToolDisplayName(task.toolType)
-      notificationService.notifyTaskError(toolName, task.alias, task.id, task.windowHwnd, task.pid)
-    }
+  detachAITaskTrackerListeners = attachAiTaskNotificationEvents(aiTaskTracker, {
+    getNotificationService,
+    getToolDisplayName: AIAliasManager.getToolDisplayName,
+    notificationEventId,
+    broadcast,
   })
 
   // Start tracking
@@ -149,7 +145,107 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
     IPC_CHANNELS_EXT.AI_TASK_SCAN, RATE_LIMITS.SCAN,
     async (): Promise<AITask[]> => {
       if (!aiTaskTracker) return []
-      return aiTaskTracker.scanForAITasks()
+      const inventoryScanner = processScanner as SystemProcessScanner & {
+        getInventorySnapshot?: (options?: { refresh?: boolean }) => Promise<ProcessInfo[]>
+        getRawProcessEnumerationSnapshot?: () => { capturedAt: number } | null
+      }
+      const processes = inventoryScanner.getInventorySnapshot
+        ? await inventoryScanner.getInventorySnapshot({ refresh: true })
+        : await processScanner.getAll({ refresh: true })
+      await aiTaskTracker.scanForAITasks(processes)
+      await aiTaskTracker.refreshTaskStatuses(
+        processes,
+        inventoryScanner.getRawProcessEnumerationSnapshot?.()?.capturedAt
+      )
+      const tasks = aiTaskTracker.getAllTasks()
+      runtime?.scannerCache?.updateAITasks(tasks)
+      return tasks
+    }
+  ))
+
+  ipcMain.handle(IPC_CHANNELS_EXT.AI_TASK_FOCUS, withRateLimit(
+    IPC_CHANNELS_EXT.AI_TASK_FOCUS, RATE_LIMITS.ACTION,
+    async (event, input: unknown): Promise<AITaskWindowResponse> => {
+      const failed = (error: string, hwnd: number | null = null): AITaskWindowResponse => (
+        aiTaskWindowResponseSchema.parse({ success: false, hwnd, error })
+      )
+      const parsed = aiTaskWindowRequestSchema.safeParse(input)
+      if (!parsed.success) return failed('Invalid AI task window request')
+      const request = parsed.data
+
+      if (runtimeService) {
+        runtimeService.assertAiTaskGenerationSender(event.sender.id, request.taskId)
+      } else if (mainWindow.webContents.id !== event.sender.id) {
+        throw new Error('E_FORBIDDEN:AI task generation sender')
+      }
+
+      const tracker = aiTaskTracker
+      if (!tracker) return failed('AI task tracker not initialized')
+      const taskBeforeResolve = tracker.getTaskById(request.taskId)
+      if (
+        !taskBeforeResolve
+        || taskBeforeResolve.startTime !== request.taskStartedAt
+        || taskBeforeResolve.identitySource === 'managed-terminal'
+      ) return failed('AI task window is no longer bound to this session')
+
+      const resolvedWindow = await tracker.resolveTaskWindow(request.taskId)
+      const taskAfterResolve = tracker.getTaskById(request.taskId)
+      if (
+        !resolvedWindow
+        || !taskAfterResolve
+        || taskAfterResolve.startTime !== request.taskStartedAt
+        || taskAfterResolve.identitySource === 'managed-terminal'
+      ) return failed('AI task window is no longer bound to this session')
+
+      const wm = runtime?.windowManager ?? registeredWindowManager ?? getWindowManager()
+      if (!wm) return failed('Window manager not initialized', resolvedWindow.hwnd)
+      if (resolvedWindow.pid !== taskAfterResolve.pid) {
+        return failed('E_STALE:AI task window owner changed', resolvedWindow.hwnd)
+      }
+      const fingerprintHash = wm.getWindowFingerprintHash(resolvedWindow)
+      if (!fingerprintHash) return failed('E_STALE:AI task window fingerprint is unavailable', resolvedWindow.hwnd)
+      const targetResult = windowExactTargetSchema.safeParse({
+        kind: 'window',
+        hwnd: resolvedWindow.hwnd,
+        ownerPid: resolvedWindow.pid,
+        ownerProcessStartedAt: request.taskStartedAt,
+        fingerprintHash,
+        windowLeaseId: resolvedWindow.windowLeaseId
+      })
+      if (!targetResult.success) return failed('E_NOT_READY:AI task window incarnation is unavailable', resolvedWindow.hwnd)
+      const exactVerification = await wm.verifyExactWindowTarget(targetResult.data)
+      if (!exactVerification.success || !exactVerification.data) {
+        return failed(exactVerification.error ?? 'E_STALE:AI task window identity changed', resolvedWindow.hwnd)
+      }
+      const isCurrentTaskGeneration = () => {
+        const current = tracker.getTaskById(request.taskId)
+        return Boolean(
+          current
+          && current.pid === taskAfterResolve.pid
+          && current.startTime === request.taskStartedAt
+          && current.identitySource !== 'managed-terminal'
+        )
+      }
+      if (!isCurrentTaskGeneration()) {
+        return failed('AI task window is no longer bound to this session', resolvedWindow.hwnd)
+      }
+      const result = await wm.focusWindow(
+        resolvedWindow.hwnd,
+        resolvedWindow.pid,
+        isCurrentTaskGeneration,
+        exactVerification.data.target
+      )
+      const taskAfterFocus = tracker.getTaskById(request.taskId)
+      if (
+        !taskAfterFocus
+        || taskAfterFocus.startTime !== request.taskStartedAt
+        || taskAfterFocus.identitySource === 'managed-terminal'
+      ) return failed('AI task window is no longer bound to this session', resolvedWindow.hwnd)
+      return aiTaskWindowResponseSchema.parse({
+        success: result.success,
+        hwnd: resolvedWindow.hwnd,
+        error: result.error
+      })
     }
   ))
 
@@ -161,15 +257,11 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
     }
   ))
 
-  // Known limitation: AI_TASK_GET_ALL currently returns only active tasks
-  // (same as AI_TASK_GET_ACTIVE). Historical completed tasks are typed as
-  // AITaskHistory[] and are not compatible with AITask[]. Use
-  // AI_TASK_GET_HISTORY to retrieve completed task records.
   ipcMain.handle(IPC_CHANNELS_EXT.AI_TASK_GET_ALL, withRateLimit(
     IPC_CHANNELS_EXT.AI_TASK_GET_ALL, RATE_LIMITS.QUERY,
     async (): Promise<AITask[]> => {
       if (!aiTaskTracker) return []
-      return aiTaskTracker.getActiveTasks()
+      return aiTaskTracker.getAllTasks()
     }
   ))
 
@@ -190,7 +282,10 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
   ipcMain.handle(IPC_CHANNELS_EXT.AI_TASK_START_TRACKING, withRateLimit(
     IPC_CHANNELS_EXT.AI_TASK_START_TRACKING, RATE_LIMITS.ACTION,
     async (_, pid: number): Promise<AITask | null> => {
-      if (!aiTaskTracker) return null
+      if (!aiTaskTracker || !isPositiveInteger(pid)) return null
+      if (!ownsAITaskTracker) {
+        return aiTaskTracker.getAllTasks().find(task => task.pid === pid) ?? null
+      }
       aiTaskTracker.startTracking()
       // Return the task associated with this PID if it exists after scanning
       const tasks = await aiTaskTracker.scanForAITasks()
@@ -201,8 +296,8 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
   ipcMain.handle(IPC_CHANNELS_EXT.AI_TASK_STOP_TRACKING, withRateLimit(
     IPC_CHANNELS_EXT.AI_TASK_STOP_TRACKING, RATE_LIMITS.ACTION,
     async (_, pid: number): Promise<boolean> => {
-      if (!aiTaskTracker) return false
-      if (typeof pid === 'number' && pid > 0) {
+      if (!aiTaskTracker || !ownsAITaskTracker) return false
+      if (isPositiveInteger(pid)) {
         return aiTaskTracker.stopTask(pid)
       }
       // No valid pid provided — stop the global tracking loop
@@ -404,7 +499,7 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
 
   ipcMain.handle(IPC_CHANNELS_EXT.AI_ALIAS_RENAME_AND_APPLY, withRateLimit(
     IPC_CHANNELS_EXT.AI_ALIAS_RENAME_AND_APPLY, RATE_LIMITS.ACTION,
-    async (_, request: unknown): Promise<AIRenameAndApplyResult> => {
+    async (event, request: unknown): Promise<AIRenameAndApplyResult> => {
       const fail = (code: AIRenameAndApplyResult['code'], error: string): AIRenameAndApplyResult => ({
         success: false,
         titleApplied: false,
@@ -423,6 +518,19 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
       if (!isPositiveInteger(payload.hwnd) || !isPositiveInteger(payload.pid)) {
         return fail('ALIAS_SCHEMA_INVALID', 'Invalid hwnd or pid')
       }
+      const targetResult = windowExactTargetSchema.safeParse(payload.target)
+      if (
+        !targetResult.success
+        || targetResult.data.hwnd !== payload.hwnd
+        || targetResult.data.ownerPid !== payload.pid
+      ) return fail('WINDOW_TARGET_INVALID', 'E_STALE:AI rename target identity is incomplete or mismatched')
+      if (typeof payload.confirmedBy !== 'string' || payload.confirmedBy.trim().length < 3) {
+        return fail('WINDOW_TARGET_INVALID', 'E_CONFIRMATION_REQUIRED:AI rename confirmation is missing')
+      }
+      if (
+        event.sender.id !== mainWindow.webContents.id
+        && !runtimeService?.isWindowDetailSender(event.sender.id, targetResult.data)
+      ) throw Object.assign(new Error('E_PERMISSION:sender is not authorized for this window detail target'), { code: 'E_PERMISSION' })
       if (typeof payload.newName !== 'string') {
         return fail('ALIAS_NAME_INVALID', 'Invalid alias name')
       }
@@ -449,6 +557,28 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
         : undefined
       const stableMatchCriteria = { ...payload.alias.matchCriteria }
       delete stableMatchCriteria.pid
+
+      const wm = runtime?.windowManager ?? registeredWindowManager ?? getWindowManager()
+      if (!wm) return fail('WINDOW_MANAGER_UNAVAILABLE', 'Window manager not initialized')
+      const isTargetGenerationCurrent = (windowInfo: WindowInfo): boolean => {
+        if (runtimeService) {
+          return runtimeService.isWindowTargetGenerationCurrent({
+            window: windowInfo,
+            requestId: randomUUID(),
+            expectedTarget: targetResult.data
+          })
+        }
+        const current = processScanner.getBasicInfo(targetResult.data.ownerPid)
+        return (current?.startTimeReal ?? current?.startTime) === targetResult.data.ownerProcessStartedAt
+      }
+      const exactVerification = await wm.verifyExactWindowTarget(targetResult.data)
+      if (
+        !exactVerification.success
+        || !exactVerification.data
+        || !isTargetGenerationCurrent(exactVerification.data.window)
+      ) {
+        return fail('WINDOW_TARGET_INVALID', exactVerification.error ?? 'E_STALE:AI rename target generation changed')
+      }
 
       const aliasToSave: AIWindowAlias = {
         ...payload.alias,
@@ -481,14 +611,25 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
       }
 
       if (shouldApplyTitle && appliedTitle) {
-        const wm = runtime?.windowManager ?? registeredWindowManager ?? getWindowManager()
         if (!wm) {
           if (previousAlias) aliasManager.set(previousAlias)
           else aliasManager.remove(aliasToSave.id)
           return fail('WINDOW_MANAGER_UNAVAILABLE', 'Window manager not initialized')
         }
 
-        const titleResult = await wm.setWindowTitle(payload.hwnd, appliedTitle)
+        const exactVerification = await wm.verifyExactWindowTarget(targetResult.data)
+        if (
+          !exactVerification.success
+          || !exactVerification.data
+          || !isTargetGenerationCurrent(exactVerification.data.window)
+        ) {
+          const rolledBack = previousAlias ? aliasManager.set(previousAlias) : aliasManager.remove(aliasToSave.id)
+          return fail(
+            rolledBack ? 'WINDOW_TARGET_INVALID' : 'ROLLBACK_FAILED',
+            exactVerification.error ?? 'E_STALE:AI rename target changed',
+          )
+        }
+        const titleResult = await wm.setWindowTitle(payload.hwnd, appliedTitle, exactVerification.data.target)
         if (!titleResult.success) {
           const rolledBack = previousAlias ? aliasManager.set(previousAlias) : aliasManager.remove(aliasToSave.id)
           return fail(
@@ -498,13 +639,12 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
         }
       }
 
-      const activeTask = aiTaskTracker?.getActiveTasks().find(task => task.pid === payload.pid)
-      if (activeTask) {
-        activeTask.alias = trimmedName
-        activeTask.aliasColor = aliasToSave.color
-        activeTask.windowHwnd = payload.hwnd
-        mainWindow.webContents.send(IPC_CHANNELS_EXT.AI_TASK_STATUS_CHANGED, activeTask)
-        mainWindow.webContents.send('ai-task:updated', activeTask)
+      const currentTask = aiTaskTracker?.getAllTasks().find(task => task.pid === payload.pid)
+      if (currentTask) {
+        currentTask.alias = trimmedName
+        currentTask.aliasColor = aliasToSave.color
+        currentTask.windowHwnd = payload.hwnd
+        broadcast(IPC_CHANNELS_EXT.AI_TASK_STATUS_CHANGED, currentTask)
       }
 
       return {
@@ -518,6 +658,8 @@ export function setupAITaskHandlers(mainWindow: BrowserWindow, runtime?: SharedM
 }
 
 export function cleanupAITaskHandlers(): void {
+  detachAITaskTrackerListeners?.()
+  detachAITaskTrackerListeners = null
   if (aiTaskTracker && ownsAITaskTracker) {
     aiTaskTracker.cleanup()
   }
@@ -526,6 +668,7 @@ export function cleanupAITaskHandlers(): void {
   ownsAITaskTracker = false
 
   ipcMain.removeHandler(IPC_CHANNELS_EXT.AI_TASK_SCAN)
+  ipcMain.removeHandler(IPC_CHANNELS_EXT.AI_TASK_FOCUS)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.AI_TASK_GET_ACTIVE)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.AI_TASK_GET_ALL)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.AI_TASK_GET_HISTORY)

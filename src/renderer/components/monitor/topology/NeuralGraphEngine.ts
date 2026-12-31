@@ -24,6 +24,7 @@ import { select, type Selection } from 'd3-selection'
 import { zoom, zoomIdentity, type ZoomBehavior } from 'd3-zoom'
 import { drag as d3Drag, type DragBehavior, type SubjectPosition } from 'd3-drag'
 import 'd3-transition' // side-effect import — augments Selection with .transition()
+import i18n from '../../../i18n'
 
 // ============ Public Types ============
 
@@ -663,22 +664,22 @@ export class NeuralGraphEngine {
     if (node.nodeType === 'process') {
       if (meta.pid !== undefined) lines.push(`PID: ${String(meta.pid)}`)
       if (node.cpu !== undefined) lines.push(`CPU: ${node.cpu.toFixed(1)}%`)
-      if (meta.memory !== undefined) lines.push(`内存: ${Number(meta.memory).toFixed(1)}MB`)
-      if (meta.processType) lines.push(`类型: ${String(meta.processType)}`)
-      if (meta.status) lines.push(`状态: ${String(meta.status)}`)
+      if (meta.memory !== undefined) lines.push(String(i18n.t('topology.tooltip.memory', { value: Number(meta.memory).toFixed(1) })))
+      if (meta.processType) lines.push(String(i18n.t('topology.tooltip.type', { value: String(meta.processType) })))
+      if (meta.status) lines.push(String(i18n.t('topology.tooltip.status', { value: String(meta.status) })))
     } else if (node.nodeType.startsWith('port')) {
-      if (meta.port !== undefined) lines.push(`端口: ${String(meta.port)}`)
-      if (meta.state) lines.push(`状态: ${String(meta.state)}`)
-      if (meta.protocol) lines.push(`协议: ${String(meta.protocol)}`)
-      if (meta.processName) lines.push(`进程: ${String(meta.processName)}`)
+      if (meta.port !== undefined) lines.push(String(i18n.t('topology.tooltip.port', { value: String(meta.port) })))
+      if (meta.state) lines.push(String(i18n.t('topology.tooltip.status', { value: String(meta.state) })))
+      if (meta.protocol) lines.push(String(i18n.t('topology.tooltip.protocol', { value: String(meta.protocol) })))
+      if (meta.processName) lines.push(String(i18n.t('topology.tooltip.process', { value: String(meta.processName) })))
     } else if (node.nodeType === 'window') {
-      if (meta.title) lines.push(`标题: ${String(meta.title)}`)
-      if (meta.processName) lines.push(`进程: ${String(meta.processName)}`)
+      if (meta.title) lines.push(String(i18n.t('topology.tooltip.title', { value: String(meta.title) })))
+      if (meta.processName) lines.push(String(i18n.t('topology.tooltip.process', { value: String(meta.processName) })))
       if (meta.hwnd !== undefined) lines.push(`HWND: ${String(meta.hwnd)}`)
     } else if (node.nodeType === 'external') {
-      if (meta.address) lines.push(`地址: ${String(meta.address)}`)
+      if (meta.address) lines.push(String(i18n.t('topology.tooltip.address', { value: String(meta.address) })))
     } else if (node.nodeType === 'project') {
-      if (meta.projectName) lines.push(`项目: ${String(meta.projectName)}`)
+      if (meta.projectName) lines.push(String(i18n.t('topology.tooltip.project', { value: String(meta.projectName) })))
     }
     return lines.join('\n')
   }

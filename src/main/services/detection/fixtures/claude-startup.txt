@@ -1,0 +1,7 @@
+Welcome to Claude Code
+
+  /help for help, /status for your current setup
+
+  cwd: D:\Desktop\CREATOR ONE\devhub
+
+>

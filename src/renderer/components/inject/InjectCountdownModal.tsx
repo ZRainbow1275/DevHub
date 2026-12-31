@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { InjectCountdownStreamPayload } from '@shared/schemas/inject'
 import { AlertIcon, CheckIcon, CloseIcon, TerminalIcon } from '../icons'
+import { useT } from '../../hooks/useT'
 
 interface InjectCountdownModalProps {
   busy?: boolean
@@ -12,6 +13,7 @@ interface InjectCountdownModalProps {
 const CONFIRMED_BY = 'inject-countdown-modal'
 
 export function InjectCountdownModal({ busy = false, payload, onCancel, onInjectNow }: InjectCountdownModalProps) {
+  const { t } = useT()
   const progressPercent = payload.totalMs <= 0
     ? 100
     : Math.max(0, Math.min(100, Math.round(((payload.totalMs - payload.remainingMs) / payload.totalMs) * 100)))
@@ -55,15 +57,15 @@ export function InjectCountdownModal({ busy = false, payload, onCancel, onInject
         <div className="relative z-10 space-y-4 p-6">
           <div className="grid gap-2 text-sm">
             <div className="flex items-center justify-between gap-3">
-              <span className="text-text-muted">Target</span>
+              <span className="text-text-muted">{t('ops.r8.inject.target', 'Target')}</span>
               <span className="max-w-[260px] truncate font-mono text-text-primary">{payload.targetAlias}</span>
             </div>
             <div className="flex items-center justify-between gap-3">
-              <span className="text-text-muted">Scenario</span>
+              <span className="text-text-muted">{t('ops.r8.inject.scenario', 'Scenario')}</span>
               <span className="font-mono text-text-primary">{payload.scenario}</span>
             </div>
             <div className="flex items-center justify-between gap-3">
-              <span className="text-text-muted">Remaining</span>
+              <span className="text-text-muted">{t('ops.r8.inject.remaining', 'Remaining')}</span>
               <span className="font-mono text-warning" data-testid="inject-countdown-remaining">{payload.remainingMs}ms</span>
             </div>
           </div>

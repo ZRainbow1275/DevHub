@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { MisreportKind, TaskState } from '@shared/schemas/r8-runtime'
 import { AlertIcon } from '../../components/icons'
+import { useT } from '../../hooks/useT'
 
 interface MisreportButtonProps {
   ariaLabel?: string
@@ -16,17 +17,23 @@ interface MisreportButtonProps {
 }
 
 export function MisreportButton({
-  ariaLabel = '标记误报',
-  armedLabel = '确认误报',
-  idleLabel = '误报',
+  ariaLabel,
+  armedLabel,
+  idleLabel,
   instanceId,
   kind = 'false-idle',
   expectedTaskState = 'running',
-  successMessage = '误报已记录',
-  title = '标记当前 AI 状态为误报',
+  successMessage,
+  title,
   userNote,
   onReported
 }: MisreportButtonProps) {
+  const { t } = useT()
+  const resolvedAriaLabel = ariaLabel ?? t('monitor.misreport.aria')
+  const resolvedArmedLabel = armedLabel ?? t('monitor.misreport.armed')
+  const resolvedIdleLabel = idleLabel ?? t('monitor.misreport.idle')
+  const resolvedSuccessMessage = successMessage ?? t('monitor.misreport.success')
+  const resolvedTitle = title ?? t('monitor.misreport.title')
   const [remainingSeconds, setRemainingSeconds] = useState(0)
   const [armed, setArmed] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -52,7 +59,7 @@ export function MisreportButton({
     }
     const bridge = window.devhub?.r8?.ai
     if (!bridge?.reportMisreport) {
-      setMessage('反馈通道不可用')
+      setMessage(t('monitor.misreport.unavailable'))
       return
     }
     setSubmitting(true)
@@ -65,23 +72,23 @@ export function MisreportButton({
         reportedBy: 'self',
         confirmedBy: 'misreport-button'
       })
-      setMessage(successMessage)
+      setMessage(resolvedSuccessMessage)
       onReported?.(result.id)
       setArmed(false)
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : '误报提交失败')
+      setMessage(error instanceof Error ? error.message : t('monitor.misreport.failed'))
     } finally {
       setSubmitting(false)
     }
   }
 
   const label = submitting
-    ? '提交中'
+    ? t('monitor.misreport.submitting')
     : remainingSeconds > 0
-      ? `确认 ${remainingSeconds}s`
+      ? t('monitor.misreport.countdown').replace('{{seconds}}', String(remainingSeconds))
       : armed
-        ? armedLabel
-        : idleLabel
+        ? resolvedArmedLabel
+        : resolvedIdleLabel
 
   return (
     <div className="flex items-center gap-2" onClick={event => event.stopPropagation()}>
@@ -90,8 +97,8 @@ export function MisreportButton({
         onClick={submit}
         disabled={submitting || remainingSeconds > 0}
         className="btn-icon-sm bg-warning/10 text-warning/80 hover:bg-warning hover:text-surface-950 disabled:opacity-60 disabled:cursor-not-allowed"
-        title={title}
-        aria-label={ariaLabel}
+        title={resolvedTitle}
+        aria-label={resolvedAriaLabel}
       >
         <AlertIcon size={14} />
       </button>

@@ -92,7 +92,7 @@ describe('R8.B window group key', () => {
 
     expect(byMonitor).toHaveLength(2)
     expect(byDesktop).toHaveLength(1)
-    expect(byDesktop[0]?.label).toBe('当前桌面')
+    expect(byDesktop[0]?.label).toBe('未知')
     expect(byMonitor.reduce((sum, group) => sum + group.entries.length, 0)).toBe(2)
     expect(byExe).toHaveLength(1)
     expect(byExe[0]?.entries.map(entry => entry.hwnd)).toEqual([101, 102])

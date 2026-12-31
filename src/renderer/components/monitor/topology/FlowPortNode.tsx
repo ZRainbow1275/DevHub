@@ -7,6 +7,7 @@ import { memo } from 'react'
 import { Handle, Position } from '@xyflow/react'
 import type { Node, NodeProps } from '@xyflow/react'
 import { PortIcon } from '../../icons'
+import { useT } from '../../../hooks/useT'
 
 export interface FlowPortNodeData extends Record<string, unknown> {
   label: string
@@ -35,6 +36,7 @@ function stateColor(state: string): { border: string; text: string; bg: string }
 }
 
 export const FlowPortNode = memo(function FlowPortNode({ data, selected }: FlowPortNodeProps) {
+  const { t } = useT()
   const colors = stateColor(data.state)
 
   return (
@@ -59,7 +61,7 @@ export const FlowPortNode = memo(function FlowPortNode({ data, selected }: FlowP
         <div className="min-w-0 flex-1">
           <div
             className="text-xs font-bold text-text-primary font-mono"
-            title={`端口 ${data.port}`}
+            title={t('monitor.port.nodeTitle').replace('{{port}}', String(data.port))}
           >
             :{data.port}
           </div>

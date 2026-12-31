@@ -1,4 +1,5 @@
 import type { GraphLayout } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 
 interface GraphLayoutMenuProps {
   value: GraphLayout
@@ -14,9 +15,10 @@ const LAYOUTS: Array<{ value: GraphLayout; label: string }> = [
 ]
 
 export function GraphLayoutMenu({ value, onChange }: GraphLayoutMenuProps) {
+  const { t } = useT()
   return (
     <label className="flex items-center gap-2 text-xs text-text-muted">
-      布局
+      {t('topology.layout')}
       <select
         data-testid="graph-layout-menu"
         className="input-sm min-w-28 bg-surface-900 text-text-primary"

@@ -3,29 +3,27 @@ import {
   IPC_CHANNELS_EXT,
   ProcessInfo,
   ProcessGroup,
-  ProcessRelationship,
   ProcessDeepDetail,
   AccessReport,
-  NetworkConnectionInfo,
-  LoadedModuleInfo,
+  ProcessConnectionsResult,
+  ProcessEnvironmentResult,
+  ProcessModulesResult,
   PortInfo,
   PortTopologyData,
   PortFocusData,
   PortDetailIncrementalResult,
   WindowInfo,
+  WindowScannerDiff,
+  WindowScanResult,
   WindowGroup,
   WindowLayout,
   WindowLayoutSnapshot,
-  ApplyLayoutIntent,
-  ApplyLayoutResult,
   TilePreset,
   MonitorInfo,
   WindowFavoriteRecord,
-  WindowFavoriteToggleResult,
-  WindowOpenDirectoryResult,
-  WindowScreenshotResult,
   AITask,
   AITaskHistory,
+  AITaskStatistics,
   AIToolType,
   AIWindowAlias,
   AIRenameAndApplyRequest,
@@ -58,40 +56,70 @@ import {
   ScannerStatus
 } from '@shared/types-extended'
 import type { ScopedFlow, ScopedTopologyGraph, TopologyScope } from '@shared/topology/scope'
-import type {
-  ProcessBatchCancelResponse,
-  ProcessBatchProgress,
-  ProcessBatchRequest,
-  ProcessBatchStartResponse,
-  ProcessBatchUndoResponse,
-  ThumbnailBatchRequest,
-  ThumbnailBatchResponse,
-  ThumbnailGroupsResponse,
-  ThumbnailRefreshRequest,
-  ThumbnailViewportConfigResponse,
-  ThumbnailWallViewport,
-  ThumbnailWindowAliasRequest,
-  ThumbnailWindowAliasResponse,
-  MoveWindowToDesktopRequest,
-  MoveWindowToDesktopResponse,
-  MoveWindowToMonitorRequest,
-  MoveWindowToMonitorResponse,
-  R8MonitorsResponse,
-  VirtualDesktopListResponse,
-  WindowVdWatchPayload,
-  WindowLayoutApplyRequest,
-  WindowLayoutApplyResponse,
-  WindowLayoutListResponse,
-  WindowLayoutSaveRequest,
-  WindowLayoutSaveResponse,
-  WindowBatchCancelResponse,
-  WindowBatchProgress,
-  WindowBatchRequest,
-  WindowBatchStartResponse,
-  WindowBatchUndoResponse,
-  WindowVdInfoRequest,
-  WindowVdInfoResponse
+import {
+  aiTaskNotificationTargetSchema,
+  type AITaskNotificationTarget
+} from '@shared/schemas/notification'
+import {
+  processHistoryBatchResponseSchema,
+  processHistoryReadResultSchema,
+  popoutProcessTargetSchema,
+  processRelationshipResultSchema,
+  processShortHistoryResultSchema,
+  processTerminationResultSchema,
+  type ProcessHistoryBatchResponse,
+  type ProcessHistoryReadResult,
+  type ProcessRelationshipResult,
+  type ProcessShortHistoryResult,
+  type ProcessBatchCancelResponse,
+  type ProcessBatchProgress,
+  type ProcessBatchRequest,
+  type ProcessBatchStartResponse,
+  type ProcessBatchUndoResponse,
+  type ProcessPriorityRequest,
+  type ProcessTerminationRequest,
+  type ProcessTerminationResult,
+  type ProcessZombieCleanupRequest,
+  type ProcessZombieCleanupResult,
+  type PopoutTarget,
+  type ThumbnailBatchRequest,
+  type ThumbnailBatchResponse,
+  type ThumbnailGroupsResponse,
+  type ThumbnailRefreshRequest,
+  type AITaskWindowTarget,
+  type AITaskWindowResponse,
+  type ThumbnailViewportConfigResponse,
+  type ThumbnailWallViewport,
+  type ThumbnailWindowAliasRequest,
+  type ThumbnailWindowAliasResponse,
+  type DevhubNotification,
+  type R8MonitorsResponse,
+  type VirtualDesktopListResponse,
+  type WindowVdWatchPayload,
+  type WindowLayoutListResponse,
+  type WindowLayoutSaveRequest,
+  type WindowLayoutSaveResponse,
+  type WindowVdInfoRequest,
+  type WindowVdInfoResponse,
+  type PortDetailRequest,
+  type PortReleaseRequest,
+  type PortTargetResolutionRequest,
+  type PortTargetResolutionResult,
+  type WindowTargetResolutionRequest,
+  type WindowTargetResolutionResult,
+  type WindowExactTarget,
+  type WindowExactOperationRequest,
+  type WindowExactOperationData
 } from '@shared/schemas/r8-runtime'
+// source: 02-spec §4 — F2 system monitor response types for the systemProcess bridge.
+import type {
+  ProcessSetModeResult,
+  SystemMetrics,
+  SystemMetricsScope,
+  ProcessGetUnifiedResult,
+  ProcessLoadDeepResult,
+  ProcessProbeRequest
+} from '@shared/schemas/system-monitor'
 
 function isIPCEnvelope<T>(payload: unknown): payload is IPCEnvelope<T> {
   if (!payload || typeof payload !== 'object') {
@@ -116,7 +144,7 @@ function isScannerSnapshotPushPayload(payload: unknown): payload is ScannerSnaps
   return 'snapshot' in candidate
 }
 
-const SCANNER_ACK_FLUSH_MS = 8_000
+const SCANNER_ACK_FLUSH_MS = 16
 const scannerChannelSeqs = new Map<string, number>()
 const scannerResyncInFlight = new Map<string, Promise<void>>()
 const pendingScannerAcks = new Map<string, ScannerAckRequest>()
@@ -133,10 +161,25 @@ function applyScannerChannelSeqs(channelSeqs?: ScannerChannelSeqMap): void {
   }
 
   for (const [channel, seq] of Object.entries(channelSeqs)) {
-    if (typeof seq === 'number') {
+    if (typeof seq === 'number' && seq >= (scannerChannelSeqs.get(channel) ?? -1)) {
       scannerChannelSeqs.set(channel, seq)
     }
   }
+}
+
+function readScannerSnapshot(
+  payload: ScannerCacheSnapshot | ScannerSnapshotPushPayload | null
+): ScannerCacheSnapshot | null {
+  if (!payload || !isScannerSnapshotPushPayload(payload)) return payload
+
+  const stale = Object.entries(payload.channelSeqs ?? {}).some(
+    ([channel, seq]) => typeof seq === 'number' && seq < (scannerChannelSeqs.get(channel) ?? -1)
+  )
+  if (stale) return null
+
+  applyScannerChannelSeqs(payload.channelSeqs)
+  if (payload.ackRequired !== false) ackScannerSnapshotBaselines(payload.channelSeqs)
+  return payload.snapshot
 }
 
 function flushScannerAcks(): void {
@@ -247,14 +290,29 @@ export const systemProcessApi = {
   scan: (): Promise<ServiceResult<ProcessInfo[]>> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_SCAN),
 
+  // source: 02-spec §4 — F2 system monitor bridge (set-mode / system-metrics / unified / load-deep).
+  setMode: (mode: 'dev' | 'all'): Promise<ProcessSetModeResult> =>
+    ipcRenderer.invoke('process:set-mode', { mode }),
+
+  getSystemMetrics: (scope?: SystemMetricsScope): Promise<SystemMetrics | null> =>
+    scope === undefined
+      ? ipcRenderer.invoke('process:get-system-metrics')
+      : ipcRenderer.invoke('process:get-system-metrics', scope),
+
+  getUnified: (input?: { mode?: 'dev' | 'all'; includeDeep?: boolean }): Promise<ProcessGetUnifiedResult> =>
+    ipcRenderer.invoke('process:get-unified', input ?? {}),
+
+  loadDeep: (pids: number[]): Promise<ProcessLoadDeepResult> =>
+    ipcRenderer.invoke('process:load-deep', { pids }),
+
   getBasicInfo: (pid: number): Promise<ProcessInfo | null> =>
     ipcRenderer.invoke('process:get-basic-info', pid),
 
-  kill: (pid: number): Promise<boolean> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_KILL, pid),
+  kill: async (request: ProcessTerminationRequest): Promise<ProcessTerminationResult> =>
+    processTerminationResultSchema.parse(await ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_KILL, request)),
 
-  cleanupZombies: (): Promise<number> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_CLEANUP_ZOMBIES),
+  cleanupZombies: (request: ProcessZombieCleanupRequest): Promise<ProcessZombieCleanupResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_CLEANUP_ZOMBIES, request),
 
   getGroups: (): Promise<ProcessGroup[]> =>
     ipcRenderer.invoke('process:get-groups'),
@@ -262,11 +320,19 @@ export const systemProcessApi = {
   getProcessTree: (pid: number): Promise<ProcessInfo[]> =>
     ipcRenderer.invoke('process:get-tree', pid),
 
-  getFullRelationship: (pid: number): Promise<ProcessRelationship | null> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_FULL_RELATIONSHIP, pid),
+  getFullRelationship: async (
+    target: Extract<PopoutTarget, { kind: 'process' }>
+  ): Promise<ProcessRelationshipResult> => processRelationshipResultSchema.parse(
+    await ipcRenderer.invoke(
+      IPC_CHANNELS_EXT.PROCESS_GET_FULL_RELATIONSHIP,
+      popoutProcessTargetSchema.parse(target)
+    )
+  ),
 
-  getProcessHistory: (pid: number): Promise<{ cpuHistory: number[]; memoryHistory: number[] }> =>
-    ipcRenderer.invoke('process:get-history', pid),
+  getProcessHistory: (
+    target: Extract<PopoutTarget, { kind: 'process' }>
+  ): Promise<ProcessShortHistoryResult> =>
+    ipcRenderer.invoke('process:get-history', target).then(value => processShortHistoryResultSchema.parse(value)),
 
   listProcessTags: () =>
     ipcRenderer.invoke('process:tags-list'),
@@ -283,14 +349,17 @@ export const systemProcessApi = {
   importProcessTags: (json: string) =>
     ipcRenderer.invoke('process:tags-import', { json }),
 
-  getProcessHistory24h: (input: { exe: string; cwd?: string }) =>
-    ipcRenderer.invoke('process:history-24h', input),
+  getProcessHistory24h: (input: { exe: string; cwd?: string }): Promise<ProcessHistoryReadResult> =>
+    ipcRenderer.invoke('process:history-24h', input).then(value => processHistoryReadResultSchema.parse(value)),
 
-  getProcessHistoryBatch: (keys: string[]) =>
-    ipcRenderer.invoke('process:history-batch', { keys }),
+  getProcessHistoryBatch: (keys: string[]): Promise<ProcessHistoryBatchResponse> =>
+    ipcRenderer.invoke('process:history-batch', { keys }).then(value => processHistoryBatchResponseSchema.parse(value)),
 
   batchOp: (request: ProcessBatchRequest): Promise<ProcessBatchStartResponse> =>
     ipcRenderer.invoke('process:batch-op', request),
+
+  batchStatus: (jobId: string): Promise<ProcessBatchProgress> =>
+    ipcRenderer.invoke('process:batch-status', { jobId }),
 
   batchCancel: (jobId: string, confirmedBy?: string): Promise<ProcessBatchCancelResponse> =>
     ipcRenderer.invoke('process:batch-cancel', { jobId, confirmedBy }),
@@ -304,29 +373,32 @@ export const systemProcessApi = {
     return () => ipcRenderer.removeListener('process:batch-progress', handler)
   },
 
-  getDeepDetail: (pid: number): Promise<ProcessDeepDetail | null> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_DEEP_DETAIL, pid),
+  getDeepDetail: (request: ProcessProbeRequest): Promise<ProcessDeepDetail | null> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_DEEP_DETAIL, request),
 
-  probeAccess: (pid: number): Promise<AccessReport> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_PROBE_ACCESS, pid),
+  probeAccess: (request: ProcessProbeRequest): Promise<AccessReport> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_PROBE_ACCESS, request),
 
-  getConnections: (pid: number): Promise<NetworkConnectionInfo[]> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_CONNECTIONS, pid),
+  getConnections: (request: ProcessProbeRequest): Promise<ProcessConnectionsResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_CONNECTIONS, request),
 
-  getEnvironment: (pid: number): Promise<{ variables: Record<string, string>; requiresElevation: boolean }> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_ENVIRONMENT, pid),
+  cancelProbe: (requestId: string): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_CANCEL_PROBE, { requestId }),
 
-  killTree: (pid: number): Promise<boolean> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_KILL_TREE, pid),
+  getEnvironment: (request: ProcessProbeRequest): Promise<ProcessEnvironmentResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_ENVIRONMENT, request),
 
-  setPriority: (pid: number, priority: string): Promise<boolean> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_SET_PRIORITY, pid, priority),
+  killTree: async (request: ProcessTerminationRequest): Promise<ProcessTerminationResult> =>
+    processTerminationResultSchema.parse(await ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_KILL_TREE, request)),
+
+  setPriority: (request: ProcessPriorityRequest): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_SET_PRIORITY, request),
 
   openFileLocation: (filePath: string): Promise<void> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_OPEN_FILE_LOCATION, filePath),
 
-  getModules: (pid: number): Promise<{ modules: LoadedModuleInfo[]; requiresElevation: boolean }> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_MODULES, pid),
+  getModules: (request: ProcessProbeRequest): Promise<ProcessModulesResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PROCESS_GET_MODULES, request),
 
   relaunchAsAdmin: (): Promise<{ ok: boolean; reason?: string }> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.APP_RELAUNCH_AS_ADMIN),
@@ -351,11 +423,14 @@ export const portApi = {
   scanCommon: (): Promise<PortInfo[]> =>
     ipcRenderer.invoke('port:scan-common'),
 
+  resolveTarget: (request: PortTargetResolutionRequest): Promise<PortTargetResolutionResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PORT_RESOLVE_TARGET, request),
+
   check: (port: number): Promise<PortInfo | null> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.PORT_CHECK, port),
 
-  release: (port: number): Promise<boolean> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.PORT_RELEASE, port),
+  release: (request: PortReleaseRequest): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.PORT_RELEASE, request),
 
   isAvailable: (port: number): Promise<boolean> =>
     ipcRenderer.invoke('port:is-available', port),
@@ -372,11 +447,11 @@ export const portApi = {
   getPortFocusData: (port: number): Promise<PortFocusData | null> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.PORT_GET_FOCUS_DATA, port),
 
-  getPortDetailIncremental: (port: number): Promise<PortDetailIncrementalResult> =>
-    ipcRenderer.invoke('port:get-detail-incremental', port),
+  getPortDetailIncremental: (request: PortDetailRequest): Promise<PortDetailIncrementalResult> =>
+    ipcRenderer.invoke('port:get-detail-incremental', request),
 
-  cancelPortQuery: (port: number): Promise<boolean> =>
-    ipcRenderer.invoke('port:cancel-query', port),
+  cancelPortQuery: (request: PortDetailRequest): Promise<boolean> =>
+    ipcRenderer.invoke('port:cancel-query', request),
 
   onConflict: (callback: (data: { port: number; resolved: boolean }) => void) => {
     const handler = (_: unknown, data: { port: number; resolved: boolean }) => callback(data)
@@ -397,26 +472,14 @@ export const topologyApi = {
 }
 
 export const windowApi = {
-  scan: (includeSystemWindows?: boolean): Promise<ServiceResult<WindowInfo[]>> =>
+  scan: (includeSystemWindows?: boolean): Promise<WindowScanResult> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SCAN, includeSystemWindows ?? false),
 
-  focus: (hwnd: number): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_FOCUS, hwnd),
+  resolveTarget: (request: WindowTargetResolutionRequest): Promise<WindowTargetResolutionResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RESOLVE_TARGET, request),
 
-  move: (hwnd: number, x: number, y: number, width: number, height: number): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_MOVE, hwnd, x, y, width, height),
-
-  minimize: (hwnd: number): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_MINIMIZE, hwnd),
-
-  maximize: (hwnd: number): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_MAXIMIZE, hwnd),
-
-  close: (hwnd: number): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_CLOSE, hwnd),
-
-  focusGroup: (groupId: string): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_FOCUS_GROUP, groupId),
+  executeExact: (request: WindowExactOperationRequest): Promise<ServiceResult<WindowExactOperationData | undefined>> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_EXECUTE_EXACT, request),
 
   createGroup: (name: string, windowHwnds: number[], projectId?: string): Promise<WindowGroup> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_CREATE_GROUP, name, windowHwnds, projectId),
@@ -430,17 +493,8 @@ export const windowApi = {
   renameGroup: (groupId: string, newName: string): Promise<ServiceResult> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RENAME_GROUP, groupId, newName),
 
-  minimizeGroup: (groupId: string): Promise<ServiceResult> =>
-    ipcRenderer.invoke('window:minimize-group', groupId),
-
-  closeGroup: (groupId: string): Promise<ServiceResult> =>
-    ipcRenderer.invoke('window:close-group', groupId),
-
   saveLayout: (name: string, description?: string): Promise<WindowLayout> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SAVE_LAYOUT, name, description),
-
-  restoreLayout: (layoutId: string): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RESTORE_LAYOUT, layoutId),
 
   getLayouts: (): Promise<WindowLayout[]> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_GET_LAYOUTS),
@@ -448,11 +502,8 @@ export const windowApi = {
   removeLayout: (layoutId: string): Promise<boolean> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_REMOVE_LAYOUT, layoutId),
 
-  applyLayout: (intent: ApplyLayoutIntent): Promise<ApplyLayoutResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_APPLY_LAYOUT, intent),
-
-  saveSnapshot: (name: string, description: string | undefined, hwnds: number[], monitorId?: number): Promise<ServiceResult<WindowLayoutSnapshot>> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SAVE_SNAPSHOT, { name, description, hwnds, monitorId }),
+  saveSnapshot: (name: string, description: string | undefined, targets: WindowExactTarget[], monitorId?: number): Promise<ServiceResult<WindowLayoutSnapshot>> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SAVE_SNAPSHOT, { name, description, targets, monitorId }),
 
   updateSnapshot: (id: string, patch: { name?: string; description?: string }): Promise<ServiceResult> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_UPDATE_SNAPSHOT, { id, ...patch }),
@@ -460,17 +511,11 @@ export const windowApi = {
   deleteSnapshot: (id: string): Promise<ServiceResult> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_DELETE_SNAPSHOT, id),
 
-  restoreSnapshot: (id: string): Promise<ApplyLayoutResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RESTORE_SNAPSHOT, id),
-
   listSnapshots: (): Promise<WindowLayoutSnapshot[]> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_LIST_SNAPSHOTS),
 
   previewLayout: (preset: TilePreset, count: number, monitorId?: number): Promise<WindowInfo['rect'][]> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_PREVIEW_LAYOUT, { preset, count, monitorId }),
-
-  restorePrevious: (restorePointId?: string): Promise<ApplyLayoutResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RESTORE_PREVIOUS, restorePointId),
 
   getMonitorInfo: (): Promise<MonitorInfo[]> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_GET_MONITOR_INFO),
@@ -490,80 +535,23 @@ export const windowApi = {
     return () => ipcRenderer.removeListener('window:vd-watch', handler)
   },
 
-  moveToDesktop: (request: MoveWindowToDesktopRequest): Promise<MoveWindowToDesktopResponse> =>
-    ipcRenderer.invoke('window:move-to-desktop', request),
-
-  moveToMonitor: (request: MoveWindowToMonitorRequest): Promise<MoveWindowToMonitorResponse> =>
-    ipcRenderer.invoke('window:move-to-monitor', request),
-
   saveR8LayoutPreset: (request: WindowLayoutSaveRequest): Promise<WindowLayoutSaveResponse> =>
     ipcRenderer.invoke('window:layout-save', request),
 
   listR8LayoutPresets: (): Promise<WindowLayoutListResponse> =>
     ipcRenderer.invoke('window:layout-list'),
 
-  applyR8LayoutPreset: (request: WindowLayoutApplyRequest): Promise<WindowLayoutApplyResponse> =>
-    ipcRenderer.invoke('window:layout-apply', request),
-
-  tileGroup: (groupId: string, preset: TilePreset = 'tile-auto'): Promise<ApplyLayoutResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_TILE_GROUP, { groupId, preset }),
-  // New window operations
-  restore: (hwnd: number): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RESTORE, hwnd),
-
-  setTopmost: (hwnd: number, topmost: boolean): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SET_TOPMOST, hwnd, topmost),
-
-  setAlwaysOnTop: (hwnd: number, topmost: boolean): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_ALWAYS_ON_TOP, hwnd, topmost),
-
   getTopmost: (hwnd: number): Promise<ServiceResult<{ hwnd: number; topmost: boolean }>> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_GET_TOPMOST, hwnd),
 
-  listTopmost: (): Promise<ServiceResult<{ hwnds: number[] }>> =>
+  listTopmost: (): Promise<ServiceResult<{ hwnds: number[]; leases: Array<{ hwnd: number; windowLeaseId: number }> }>> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_LIST_TOPMOST),
-
-  setOpacity: (hwnd: number, opacity: number): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SET_OPACITY, hwnd, opacity),
-
-  setTitle: (hwnd: number, title: string): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SET_TITLE, hwnd, title),
-
-  sendKeys: (hwnd: number, keys: string): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SEND_KEYS, hwnd, keys),
-
-  tileLayout: (hwnds: number[]): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_TILE_LAYOUT, hwnds),
-
-  cascadeLayout: (hwnds: number[]): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_CASCADE_LAYOUT, hwnds),
-
-  stackLayout: (hwnds: number[]): Promise<ServiceResult> =>
-    ipcRenderer.invoke('window:stack-layout', hwnds),
-
-  minimizeAll: (): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_MINIMIZE_ALL),
-
-  restoreAll: (): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RESTORE_ALL),
 
   addToGroup: (groupId: string, hwnd: number): Promise<ServiceResult> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_ADD_TO_GROUP, groupId, hwnd),
 
-  restoreGroup: (groupId: string): Promise<ServiceResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_RESTORE_GROUP, groupId),
-
-  screenshot: (hwnd: number): Promise<ServiceResult<WindowScreenshotResult>> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_SCREENSHOT, hwnd),
-
-  toggleFavorite: (hwnd: number): Promise<ServiceResult<WindowFavoriteToggleResult>> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_TOGGLE_FAVORITE, hwnd),
-
   getFavorites: (): Promise<WindowFavoriteRecord[]> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_GET_FAVORITES),
-
-  openWorkingDir: (hwnd: number): Promise<ServiceResult<WindowOpenDirectoryResult>> =>
-    ipcRenderer.invoke(IPC_CHANNELS_EXT.WINDOW_OPEN_WORKING_DIR, hwnd),
 
   getThumbnailsBatch: (request: ThumbnailBatchRequest): Promise<ThumbnailBatchResponse> =>
     ipcRenderer.invoke('window:thumbnails-batch', request),
@@ -580,21 +568,6 @@ export const windowApi = {
   saveThumbnailViewport: (viewport: ThumbnailWallViewport): Promise<ThumbnailViewportConfigResponse> =>
     ipcRenderer.invoke('window:viewport-config', viewport),
 
-  batchOp: (request: WindowBatchRequest): Promise<WindowBatchStartResponse> =>
-    ipcRenderer.invoke('window:batch-op', request),
-
-  batchCancel: (jobId: string, confirmedBy?: string): Promise<WindowBatchCancelResponse> =>
-    ipcRenderer.invoke('window:batch-cancel', { jobId, confirmedBy }),
-
-  batchUndo: (jobId: string, confirmedBy?: string): Promise<WindowBatchUndoResponse> =>
-    ipcRenderer.invoke('window:batch-undo', { jobId, confirmedBy }),
-
-  onBatchProgress: (callback: (progress: WindowBatchProgress) => void) => {
-    const handler = (_: unknown, progress: WindowBatchProgress) => callback(progress)
-    ipcRenderer.on('window:batch-progress', handler)
-    return () => ipcRenderer.removeListener('window:batch-progress', handler)
-  },
-
   onUpdated: (callback: (windows: WindowInfo[]) => void) => {
     const handler = (_: unknown, windows: WindowInfo[]) => callback(windows)
     ipcRenderer.on('window:updated', handler)
@@ -605,6 +578,9 @@ export const windowApi = {
 export const aiTaskApi = {
   scan: (): Promise<AITask[]> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.AI_TASK_SCAN),
+
+  focus: (target: AITaskWindowTarget): Promise<AITaskWindowResponse> =>
+    ipcRenderer.invoke(IPC_CHANNELS_EXT.AI_TASK_FOCUS, { ...target, action: 'focus' }),
 
   getActive: (): Promise<AITask[]> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.AI_TASK_GET_ACTIVE),
@@ -624,7 +600,7 @@ export const aiTaskApi = {
   getTimeline: (taskId: string): Promise<TimelineEntry[]> =>
     ipcRenderer.invoke('ai-task:get-timeline', taskId),
 
-  getStatistics: (): Promise<unknown> =>
+  getStatistics: (): Promise<AITaskStatistics | null> =>
     ipcRenderer.invoke(IPC_CHANNELS_EXT.AI_TASK_GET_STATISTICS),
 
   getAll: (): Promise<AITask[]> =>
@@ -685,14 +661,11 @@ export const aiTaskApi = {
     return () => ipcRenderer.removeListener(IPC_CHANNELS_EXT.AI_TASK_COMPLETED, handler)
   },
 
-  onTaskUpdated: (callback: (task: AITask) => void) => {
-    const handler = (_: unknown, task: AITask) => callback(task)
-    ipcRenderer.on('ai-task:updated', handler)
-    return () => ipcRenderer.removeListener('ai-task:updated', handler)
-  },
-
-  onNavigateToTask: (callback: (taskId: string) => void) => {
-    const handler = (_: unknown, taskId: string) => callback(taskId)
+  onNavigateToTask: (callback: (target: AITaskNotificationTarget) => void) => {
+    const handler = (_: unknown, payload: unknown) => {
+      const target = aiTaskNotificationTargetSchema.safeParse(payload)
+      if (target.success) callback(target.data)
+    }
     ipcRenderer.on(IPC_CHANNELS_EXT.NAVIGATE_TO_TASK, handler)
     return () => ipcRenderer.removeListener(IPC_CHANNELS_EXT.NAVIGATE_TO_TASK, handler)
   }
@@ -738,9 +711,26 @@ export const notificationApi = {
     ipcRenderer.invoke('notification:get-unread-count'),
 
   onNotification: (callback: (notification: AppNotification) => void) => {
-    const handler = (_: unknown, notification: AppNotification) => callback(notification)
-    ipcRenderer.on('notification:new', handler)
-    return () => ipcRenderer.removeListener('notification:new', handler)
+    // Preserve the legacy renderer API without subscribing to the retired notification:new stream.
+    // The unified service emits once on notify:stream; adapting here avoids duplicate UI messages.
+    const handler = (_: unknown, notification: DevhubNotification) => callback({
+      id: notification.id,
+      type: notification.context?.legacyType
+        ?? (notification.level === 'ERROR' || notification.level === 'FATAL' ? 'task-error' : 'task-complete'),
+      title: notification.title,
+      body: notification.body,
+      actions: notification.actions.map(action => ({ label: action.label, action: action.actionId })),
+      createdAt: notification.ts,
+      read: notification.dismissedAt !== null,
+      metadata: {
+        ...notification.context,
+        source: notification.source,
+        level: notification.level,
+        occurrenceCount: notification.occurrenceCount
+      }
+    })
+    ipcRenderer.on('notify:stream', handler)
+    return () => ipcRenderer.removeListener('notify:stream', handler)
   }
 }
 
@@ -798,8 +788,8 @@ export const scannerApi = {
     ipcRenderer.send('scanner:subscribe')
   },
 
-  getSnapshot: (): Promise<ScannerCacheSnapshot | null> =>
-    ipcRenderer.invoke('scanner:snapshot'),
+  getSnapshot: async (): Promise<ScannerCacheSnapshot | null> =>
+    readScannerSnapshot(await ipcRenderer.invoke('scanner:snapshot')),
 
   getStatus: (): Promise<ScannerStatus | null> =>
     ipcRenderer.invoke('scanner:status'),
@@ -838,10 +828,10 @@ export const scannerApi = {
     return () => ipcRenderer.removeListener('scanner:ports:diff', handler)
   },
 
-  onWindowsDiff: (callback: (diff: ScannerDiff<WindowInfo>) => void) => {
+  onWindowsDiff: (callback: (diff: WindowScannerDiff) => void) => {
     const handler = (
       _: unknown,
-      payload: ScannerDiff<WindowInfo> | IPCEnvelope<ScannerDiff<WindowInfo> | ScannerDiff<WindowInfo>[]>
+      payload: WindowScannerDiff | IPCEnvelope<WindowScannerDiff | WindowScannerDiff[]>
     ) => {
       const normalized = normalizeScannerDiffPayload('scanner:windows:diff', payload)
       for (const diff of normalized.diffs) {
@@ -883,14 +873,8 @@ export const scannerApi = {
       _: unknown,
       payload: ScannerCacheSnapshot | ScannerSnapshotPushPayload
     ) => {
-      if (isScannerSnapshotPushPayload(payload)) {
-        applyScannerChannelSeqs(payload.channelSeqs)
-        callback(payload.snapshot)
-        ackScannerSnapshotBaselines(payload.channelSeqs)
-        return
-      }
-
-      callback(payload)
+      const snapshot = readScannerSnapshot(payload)
+      if (snapshot) callback(snapshot)
     }
     ipcRenderer.on('scanner:snapshot:push', handler)
     return () => ipcRenderer.removeListener('scanner:snapshot:push', handler)

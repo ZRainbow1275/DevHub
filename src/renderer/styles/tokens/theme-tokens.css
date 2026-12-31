@@ -57,17 +57,17 @@
   --border-input: 2px solid var(--surface-600);
   --border-button: 2px solid var(--surface-600);
 
-  /* Shadows / Elevation - No shadows, hard offsets for industrial feel */
-  --shadow-sm: 2px 2px 0 rgba(0,0,0,0.2);
-  --shadow-md: 3px 3px 0 rgba(0,0,0,0.3);
-  --shadow-lg: 5px 5px 0 rgba(0,0,0,0.4);
-  --shadow-card: 3px 3px 0 rgba(0,0,0,0.35);
-  --shadow-card-hover: 5px 5px 0 rgba(0,0,0,0.45);
-  --shadow-button: 2px 2px 0 rgba(0,0,0,0.25);
-  --shadow-elevated: 6px 6px 0 rgba(0,0,0,0.5);
+  /* Hard, restrained offsets keep the constructive geometry without darkening the canvas. */
+  --shadow-sm: 2px 2px 0 rgba(76,55,34,0.12);
+  --shadow-md: 3px 3px 0 rgba(76,55,34,0.16);
+  --shadow-lg: 5px 5px 0 rgba(76,55,34,0.2);
+  --shadow-card: 3px 3px 0 rgba(76,55,34,0.16);
+  --shadow-card-hover: 5px 5px 0 rgba(76,55,34,0.22);
+  --shadow-button: 2px 2px 0 rgba(76,55,34,0.14);
+  --shadow-elevated: 6px 6px 0 rgba(76,55,34,0.24);
   --elevation-type: border;
-  --elevation-1: inset 0 0 0 2px rgba(214, 69, 69, 0.2);
-  --elevation-2: inset 0 0 0 2px rgba(214, 69, 69, 0.4);
+  --elevation-1: inset 0 0 0 2px rgba(189, 45, 42, 0.16);
+  --elevation-2: inset 0 0 0 2px rgba(189, 45, 42, 0.28);
 
   /* ===== LAYER 5: MOTION ===== */
   --motion-duration-fast: 100ms;
@@ -91,8 +91,8 @@
     -45deg,
     transparent,
     transparent 10px,
-    rgba(255,255,255,0.02) 10px,
-    rgba(255,255,255,0.02) 11px
+    rgba(189,45,42,0.025) 10px,
+    rgba(189,45,42,0.025) 11px
   );
   --deco-divider: linear-gradient(135deg, var(--red-500) 33%, var(--gold-500) 33%, var(--gold-500) 66%, var(--steel-500) 66%);
   --deco-divider-height: 3px;

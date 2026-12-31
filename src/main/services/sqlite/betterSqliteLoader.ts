@@ -3,6 +3,16 @@ import type BetterSqlite3 from 'better-sqlite3'
 
 export type BetterSqliteConstructor = typeof BetterSqlite3
 
+export function isConfirmedSqliteCorruptionError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string'
+    && (code === 'SQLITE_CORRUPT'
+      || code.startsWith('SQLITE_CORRUPT_')
+      || code === 'SQLITE_NOTADB'
+      || code.startsWith('SQLITE_NOTADB_'))
+}
+
 const nodeRequire = createRequire(import.meta.url)
 let cached: BetterSqliteConstructor | undefined
 let cachedError: Error | undefined

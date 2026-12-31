@@ -1,8 +1,19 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { WindowInfo } from '@shared/types-extended'
+import { WindowInfo, type ServiceResult, type WindowLayout } from '@shared/types-extended'
 import type { Win32WindowEnumeratorLike } from './integrations/Win32WindowEnumerator'
 
 const storeData: Record<string, unknown> = { layouts: [], groups: [], layoutSnapshots: [], restorePoints: [] }
+
+const fsPromisesMock = vi.hoisted(() => ({
+  mkdir: vi.fn(async () => undefined),
+  writeFile: vi.fn(async () => undefined),
+  unlink: vi.fn(async () => undefined)
+}))
+
+vi.mock('node:fs/promises', async (importOriginal) => ({
+  ...await importOriginal<typeof import('node:fs/promises')>(),
+  ...fsPromisesMock
+}))
 
 vi.mock('electron-store', () => ({
   default: class StoreMock {
@@ -59,7 +70,8 @@ function createDisabledWin32Enumerator(): Win32WindowEnumeratorLike {
       success: false,
       data: [],
       error: 'WIN32_NATIVE_UNSUPPORTED_PLATFORM'
-    }))
+    })),
+    getWindowLeasePropertyName: () => 'DevHub.WindowLease.test'
   }
 }
 
@@ -89,6 +101,9 @@ describe('WindowManager group persistence', () => {
     vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([])
     vi.mocked(clipboard.readText).mockReturnValue('')
     vi.mocked(clipboard.writeText).mockClear()
+    fsPromisesMock.mkdir.mockClear()
+    fsPromisesMock.writeFile.mockClear()
+    fsPromisesMock.unlink.mockClear()
   })
 
   afterEach(() => {
@@ -170,49 +185,172 @@ describe('WindowManager group persistence', () => {
     expect(options.label).toBe('window-manager:set-window-pos')
   })
 
-  it('sends arbitrary text through SendInput after focusing the real HWND', async () => {
-    const execute = vi.fn()
-      .mockRejectedValueOnce(new Error('WINDOW_SEND_TEXT_NO_EDIT_CHILD'))
-      .mockRejectedValueOnce(new Error('WINDOW_SEND_TEXT_VERIFY_FAILED'))
-      .mockResolvedValueOnce('')
+  it('revalidates the exact owner generation inside the shared helper before a mutating action', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+    const exactTarget = {
+      hwnd: 404,
+      ownerPid: 25_560,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7
+    }
+
+    await expect(manager.moveWindow(404, 10, 20, 640, 480, exactTarget)).resolves.toEqual({ success: true })
+
+    const [script, options] = execute.mock.calls[0]
+    expect(script).toContain('$exactTarget=[IntPtr]404')
+    expect(script).toContain('[WindowHelper]::IsWindow($exactTarget)')
+    expect(script).toContain('GetWindowThreadProcessId($exactTarget')
+    expect(script).toContain('$actualPid -ne 25560')
+    expect(script).toContain('$actualStartedAt -ne [Int64]1700000000000')
+    expect(script).toContain("[WindowHelper]::GetProp($exactTarget")
+    expect(script).toContain('-ne [Int64]7')
+    expect(script.lastIndexOf('$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($exactTarget'))
+      .toBeLessThan(script.indexOf('[WindowHelper]::SetWindowPos'))
+    expect(options.label).toBe('window-manager:set-window-pos')
+  })
+
+  it('revalidates the exact lease between compound move and opacity mutations', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+    const exactTarget = {
+      hwnd: 404,
+      ownerPid: 25_560,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7
+    }
+
+    await manager.moveWindow(404, 10, 20, 640, 480, exactTarget)
+    await manager.setWindowOpacity(404, 75, exactTarget)
+
+    const moveScript = execute.mock.calls[0]?.[0] as string
+    const restoreIndex = moveScript.indexOf('[WindowHelper]::ShowWindow')
+    const finalMoveLeaseIndex = moveScript.lastIndexOf('[WindowHelper]::GetProp($exactTarget')
+    const moveIndex = moveScript.indexOf('[WindowHelper]::SetWindowPos')
+    expect(restoreIndex).toBeGreaterThan(-1)
+    expect(restoreIndex).toBeLessThan(finalMoveLeaseIndex)
+    expect(finalMoveLeaseIndex).toBeLessThan(moveIndex)
+
+    const opacityScript = execute.mock.calls[1]?.[0] as string
+    const prepareOpacityIndex = opacityScript.indexOf('[WindowHelper]::SetWindowLong')
+    const finalOpacityLeaseIndex = opacityScript.lastIndexOf('[WindowHelper]::GetProp($exactTarget')
+    const applyOpacityIndex = opacityScript.indexOf('[WindowHelper]::SetLayeredWindowAttributes')
+    expect(opacityScript).not.toContain('[WindowHelper]::SetOpacity(')
+    expect(prepareOpacityIndex).toBeGreaterThan(-1)
+    expect(prepareOpacityIndex).toBeLessThan(finalOpacityLeaseIndex)
+    expect(finalOpacityLeaseIndex).toBeLessThan(applyOpacityIndex)
+  })
+
+  it('fails closed instead of using global SendInput when no exact edit child exists', async () => {
+    const execute = vi.fn().mockRejectedValueOnce(new Error('WINDOW_SEND_TEXT_NO_EDIT_CHILD'))
     const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
 
     const result = await manager.sendTextToWindow(777, "hello 中文 it's")
 
-    expect(result).toEqual({ success: true, data: { characters: 13, mode: 'sendinput' } })
-    expect(execute).toHaveBeenCalledTimes(3)
-    expect(execute.mock.calls[0][0]).toContain('[EditTextInjectionHelper]::PasteText([IntPtr]777,')
+    expect(result).toEqual({
+      success: false,
+      error: expect.stringContaining('WINDOW_SEND_TEXT_NO_EDIT_CHILD')
+    })
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(execute.mock.calls[0][0]).toContain('[EditTextInjectionHelper]::SendText([IntPtr]777,')
     expect(execute.mock.calls[0][0]).toContain('public class EditTextInjectionHelper')
     expect(execute.mock.calls[0][0]).toContain('WM_GETTEXT')
     expect(execute.mock.calls[0][0]).toContain('WM_GETTEXTLENGTH')
     expect(execute.mock.calls[0][0]).not.toContain('GetWindowTextLength')
-    expect(execute.mock.calls[0][1].label).toBe('window-manager:send-text-to-window-clipboard-paste')
-    expect(execute.mock.calls[1][0]).toContain('[EditTextInjectionHelper]::SendText([IntPtr]777,')
-    expect(execute.mock.calls[1][1].label).toBe('window-manager:send-text-to-window-wm-char')
-    const [script, options] = execute.mock.calls[2]
-    expect(script).toContain('SendInput')
-    expect(script).toContain('TextInputHelper')
-    expect(script).toContain('SendUnicode')
-    expect(script).toContain('[WindowHelper]::Focus([IntPtr]777)')
-    expect(script).toContain("[TextInputHelper]::SendUnicode('hello 中文 it''s')")
-    expect(options.label).toBe('window-manager:send-text-to-window')
+    expect(execute.mock.calls[0][1].label).toBe('window-manager:send-text-to-window-wm-char')
+    expect(execute.mock.calls[0][0]).not.toContain('TextInputHelper')
+    expect(execute.mock.calls[0][0]).not.toContain('SendUnicode')
+  })
+
+  it('revalidates an exact process generation immediately before native text mutation', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const actionGuard = vi.fn(() => true)
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+    const exactTarget = {
+      hwnd: 777,
+      ownerPid: 25_560,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7,
+      expectedTitle: 'Exact target',
+      expectedClassName: 'ConsoleWindowClass'
+    }
+
+    await expect(manager.sendTextToWindow(
+      777,
+      'exact text',
+      25_560,
+      actionGuard,
+      1_700_000_000_000,
+      exactTarget
+    )).resolves.toEqual({ success: true, data: { characters: 10, mode: 'wm-char' } })
+
+    expect(actionGuard).toHaveBeenCalled()
+    const [script] = execute.mock.calls[0]
+    expect(script.match(/\$actualStartedAt -ne \[Int64\]1700000000000/g)).toHaveLength(3)
+    expect(script.lastIndexOf('$actualStartedAt -ne [Int64]1700000000000'))
+      .toBeLessThan(script.indexOf('[EditTextInjectionHelper]::SendText'))
+    expect(script.lastIndexOf('$actualStartedAt -ne [Int64]1700000000000'))
+      .toBeGreaterThan(script.indexOf('Start-Sleep -Milliseconds 120'))
+    expect(script).toContain('IsChild(owner, target)')
+    expect(script).toContain('GetWindowThreadProcessId(target')
+    expect(script).toContain('actualStartedAt != expectedStartedAt')
+    const helperStart = script.indexOf('private static void EnsureOwnedTarget')
+    const helperEnd = script.indexOf('private static bool WaitForTextSuffix')
+    const ensureOwnedTarget = script.slice(helperStart, helperEnd)
+    expect(ensureOwnedTarget.lastIndexOf('GetProp(owner, leasePropertyName)'))
+      .toBeGreaterThan(ensureOwnedTarget.indexOf('actualStartedAt != expectedStartedAt'))
+    expect(ensureOwnedTarget.lastIndexOf('GetWindowThreadProcessId(owner'))
+      .toBeGreaterThan(ensureOwnedTarget.indexOf('actualStartedAt != expectedStartedAt'))
   })
 
   it('sends text directly to an edit child with WM_CHAR when available', async () => {
-    const execute = vi.fn()
-      .mockRejectedValueOnce(new Error('WINDOW_SEND_TEXT_VERIFY_FAILED'))
-      .mockResolvedValueOnce('')
+    const execute = vi.fn().mockResolvedValueOnce('')
     const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
 
     const result = await manager.sendTextToWindow(778, 'fallback')
 
     expect(result).toEqual({ success: true, data: { characters: 8, mode: 'wm-char' } })
-    expect(execute).toHaveBeenCalledTimes(2)
-    expect(execute.mock.calls[0][0]).toContain('[EditTextInjectionHelper]::PasteText([IntPtr]778,')
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(execute.mock.calls[0][0]).toContain('[EditTextInjectionHelper]::SendText([IntPtr]778,')
     expect(execute.mock.calls[0][0]).toContain('public class EditTextInjectionHelper')
-    expect(execute.mock.calls[0][1].label).toBe('window-manager:send-text-to-window-clipboard-paste')
-    expect(execute.mock.calls[1][0]).toContain('[EditTextInjectionHelper]::SendText([IntPtr]778,')
-    expect(execute.mock.calls[1][1].label).toBe('window-manager:send-text-to-window-wm-char')
+    expect(execute.mock.calls[0][1].label).toBe('window-manager:send-text-to-window-wm-char')
+  })
+
+  it('normalizes LF and CRLF before verifying a mutated edit control', async () => {
+    const execute = vi.fn().mockResolvedValueOnce('')
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+
+    await expect(manager.sendTextToWindow(778, 'line one\nline two')).resolves.toMatchObject({ success: true })
+
+    const [script] = execute.mock.calls[0]
+    expect(script).toContain('NormalizeLineEndings(ReadWindowText(target))')
+    expect(script).toContain('NormalizeLineEndings(text)')
+  })
+
+  it('keeps native text payloads out of PowerShell argv and returned errors', async () => {
+    const marker = 'DEVHUB_SECRET_TEXT_MARKER'
+    const execute = vi.fn().mockRejectedValueOnce(new Error(`Command failed with ${marker}`))
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+
+    const result = await manager.sendTextToWindow(778, marker)
+    const [script, options] = execute.mock.calls[0]
+
+    expect(script).not.toContain(marker)
+    expect(options.input).toBe(marker)
+    expect(result).toEqual({ success: false, error: 'E_WINDOW_TEXT_INJECTION_FAILED' })
+  })
+
+  it('does not mutate the system clipboard while falling back to native text injection', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+
+    const result = await manager.sendTextToWindow(780, 'preserve rich clipboard')
+
+    expect(result).toEqual({ success: true, data: { characters: 23, mode: 'wm-char' } })
+    expect(clipboard.readText).not.toHaveBeenCalled()
+    expect(clipboard.writeText).not.toHaveBeenCalled()
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(execute.mock.calls[0][1].label).toBe('window-manager:send-text-to-window-wm-char')
   })
 
   it('injects text into an owned Electron BrowserWindow through the DOM and verifies the value', async () => {
@@ -240,7 +378,10 @@ describe('WindowManager group persistence', () => {
     expect(browserWindow.show).toHaveBeenCalled()
     expect(browserWindow.focus).toHaveBeenCalled()
     expect(browserWindow.webContents.focus).toHaveBeenCalled()
-    expect(executeJavaScript.mock.calls[0]?.[0]).toContain('electron dom')
+    const script = executeJavaScript.mock.calls[0]?.[0] as string
+    expect(script).toContain('electron dom')
+    expect(script).toContain("Object.getOwnPropertyDescriptor(prototype, 'value')?.set")
+    expect(script).toContain('requestAnimationFrame')
   })
 
   it('focuses multiple HWNDs through one PowerShell helper invocation', async () => {
@@ -261,11 +402,221 @@ describe('WindowManager group persistence', () => {
     expect(options.label).toBe('window-manager:focus-windows')
   })
 
+  it('verifies a live HWND and the final foreground window before reporting focus success', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+
+    expect(await manager.focusWindow(703)).toEqual({ success: true })
+
+    const [script, options] = execute.mock.calls[0]
+    expect(script).toContain('WINDOW_FOCUS_WINDOW_NOT_FOUND')
+    expect(script).toContain('ShowWindowAsync')
+    expect(script).toContain('IsWindowVisible')
+    expect(script).toContain('WINDOW_FOCUS_SHOW_FAILED')
+    expect(script).toContain('WINDOW_FOCUS_VERIFY_FAILED')
+    expect(script).toContain('uint callerThread = GetCurrentThreadId()')
+    expect(script).toContain('AttachThreadInput(callerThread, fgThread, true)')
+    expect(script).toContain('for(int i=0;i<10 && (GetForegroundWindow()!=h || !IsWindowVisible(h));i++)')
+    expect(script).toContain('GetForegroundWindow() != h')
+    expect(options.label).toBe('window-manager:focus-window')
+  })
+
+  it('uses the existing native user32 bridge before spawning PowerShell', async () => {
+    const execute = vi.fn()
+    const nativeFocus = vi.fn(async () => ({ success: true }))
+    const manager = new WindowManager({ execute } as never, {
+      ...createDisabledWin32Enumerator(),
+      focusWindow: nativeFocus
+    })
+
+    expect(await manager.focusWindow(704)).toEqual({ success: true })
+    expect(nativeFocus).toHaveBeenCalledWith(704)
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('fails closed when an explicit HWND no longer belongs to the expected process', async () => {
+    const execute = vi.fn()
+    const nativeFocus = vi.fn(async () => ({ success: false, error: 'WINDOW_IDENTITY_MISMATCH' }))
+    const manager = new WindowManager({ execute } as never, {
+      ...createDisabledWin32Enumerator(),
+      focusWindow: nativeFocus
+    })
+
+    expect(await manager.focusWindow(704, 25_560)).toEqual({
+      success: false,
+      error: 'WINDOW_IDENTITY_MISMATCH'
+    })
+    expect(nativeFocus).toHaveBeenCalledWith(704, 25_560)
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('does not enter an unbound PowerShell fallback after an exact native focus failure', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const nativeFocus = vi.fn(async () => ({ success: false, error: 'WINDOW_FOCUS_VERIFY_FAILED' }))
+    const manager = new WindowManager({ execute } as never, {
+      ...createDisabledWin32Enumerator(),
+      focusWindow: nativeFocus
+    })
+
+    await expect(manager.focusWindow(704, 25_560, undefined, {
+      hwnd: 704,
+      ownerPid: 25_560,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7,
+      expectedTitle: 'Exact target',
+      expectedClassName: 'ConsoleWindowClass',
+      expectedProcessName: 'target.exe'
+    })).resolves.toEqual({ success: false, error: 'WINDOW_FOCUS_VERIFY_FAILED' })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('does not fall back to PowerShell when a guarded task generation changes', async () => {
+    const execute = vi.fn()
+    const actionGuard = vi.fn()
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false)
+    const nativeFocus = vi.fn(async (_hwnd: number, _pid?: number, guard?: () => boolean) => (
+      guard?.() === false
+        ? { success: false, error: 'WINDOW_TASK_GENERATION_CHANGED' }
+        : { success: true }
+    ))
+    const manager = new WindowManager({ execute } as never, {
+      ...createDisabledWin32Enumerator(),
+      focusWindow: nativeFocus
+    })
+
+    expect(await manager.focusWindow(704, 25_560, actionGuard)).toEqual({
+      success: false,
+      error: 'WINDOW_TASK_GENERATION_CHANGED'
+    })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('does not fall back to PowerShell when native focus throws across a task generation change', async () => {
+    const execute = vi.fn()
+    const actionGuard = vi.fn()
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false)
+    const nativeFocus = vi.fn(async () => {
+      throw new Error('native focus unavailable')
+    })
+    const manager = new WindowManager({ execute } as never, {
+      ...createDisabledWin32Enumerator(),
+      focusWindow: nativeFocus
+    })
+
+    expect(await manager.focusWindow(704, 25_560, actionGuard)).toEqual({
+      success: false,
+      error: 'WINDOW_TASK_GENERATION_CHANGED'
+    })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('revalidates the HWND owner generation inside the same helper action that closes it', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+
+    await expect(manager.closeWindow(704, 25_560, 1_700_000_000_000, {
+      hwnd: 704,
+      ownerPid: 25_560,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7,
+      expectedTitle: 'Exact target',
+      expectedClassName: 'ConsoleWindowClass'
+    })).resolves.toEqual({ success: true })
+
+    expect(execute).toHaveBeenCalledOnce()
+    const [script, options] = execute.mock.calls[0]
+    expect(script).toContain('$target=[IntPtr]704')
+    expect(script).toContain('[WindowHelper]::IsWindow($target)')
+    expect(script).toContain('GetWindowThreadProcessId($target')
+    expect(script).toContain('$actualPid -ne 25560')
+    expect(script).toContain('$ownerProcess=[System.Diagnostics.Process]::GetProcessById([int]$actualPid)')
+    expect(script).toContain('$actualStartedAt -ne [Int64]1700000000000')
+    expect(script).toContain('[WindowHelper]::Close($target)')
+    expect(script).toContain('SendMessageTimeout')
+    expect(script).not.toContain('PostMessage(h,0x0010')
+    expect(script.lastIndexOf('$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($target'))
+      .toBeGreaterThan(script.indexOf('$actualStartedAt -ne [Int64]1700000000000'))
+    expect(script.lastIndexOf('$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($target'))
+      .toBeLessThan(script.indexOf('[WindowHelper]::Close($target)'))
+    expect(script.lastIndexOf("[WindowHelper]::GetProp($exactTarget, 'DevHub.WindowLease.test')"))
+      .toBeGreaterThan(script.lastIndexOf('$actualStartedAt -ne [Int64]1700000000000'))
+    expect(script.lastIndexOf("[WindowHelper]::GetProp($exactTarget, 'DevHub.WindowLease.test')"))
+      .toBeLessThan(script.indexOf('[WindowHelper]::Close($target)'))
+    expect(options.label).toBe('window-manager:close-window')
+  })
+
+  it('does not close a reused HWND when the helper observes a different owner', async () => {
+    const execute = vi.fn().mockRejectedValue(new Error('WINDOW_IDENTITY_MISMATCH'))
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+
+    await expect(manager.closeWindow(704, 25_560, 1_700_000_000_000)).resolves.toEqual({
+      success: false,
+      error: 'WINDOW_IDENTITY_MISMATCH'
+    })
+    expect(execute).toHaveBeenCalledOnce()
+  })
+
+  it('fails closed instead of emitting safe keys through an unbound global input API', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const focusWindow = vi.fn().mockResolvedValue({ success: true })
+    const actionGuard = vi.fn(() => true)
+    const manager = new WindowManager({ execute } as never, {
+      ...createDisabledWin32Enumerator(),
+      focusWindow
+    })
+
+    const exactTarget = {
+      hwnd: 704,
+      ownerPid: 25_560,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'trusted-fingerprint',
+      windowLeaseId: 7,
+      expectedTitle: 'DevHub',
+      expectedClassName: 'Chrome_WidgetWin_1',
+      expectedProcessName: 'electron'
+    }
+    await expect(manager.sendKeysToWindow(
+      704,
+      'Escape',
+      25_560,
+      actionGuard,
+      1_700_000_000_000,
+      exactTarget
+    )).resolves.toEqual({
+      success: false,
+      error: 'E_NOT_READY: exact HWND-bound safe-key injection is unavailable'
+    })
+    expect(focusWindow).not.toHaveBeenCalled()
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('returns a truthful failure when neither focus path can verify the foreground HWND', async () => {
+    const execute = vi.fn()
+      .mockRejectedValueOnce(new Error('WINDOW_FOCUS_VERIFY_FAILED'))
+      .mockRejectedValueOnce(new Error('WINDOW_FOCUS_WINDOW_NOT_FOUND'))
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+
+    const result = await manager.focusWindow(704)
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('WINDOW_FOCUS_VERIFY_FAILED')
+    expect(result.error).toContain('WINDOW_FOCUS_WINDOW_NOT_FOUND')
+    expect(execute).toHaveBeenCalledTimes(2)
+    expect(execute.mock.calls[1][0]).toContain('ShowWindowAsync')
+    expect(execute.mock.calls[1][0]).toContain('IsWindowVisible')
+    expect(execute.mock.calls[1][0]).toContain('WINDOW_FOCUS_SHOW_FAILED')
+    expect(execute.mock.calls[1][0]).toContain('GetCurrentThreadId')
+    expect(execute.mock.calls[1][0]).toContain('AttachThreadInput($callerThread,$foregroundThread,$true)')
+    expect(execute.mock.calls[1][0]).toContain('GetForegroundWindow() -ne $target')
+  })
+
   it('parses mocked EnumWindows/GetWindowTextW output into real WindowInfo rows', async () => {
     const execute = vi.fn()
       .mockResolvedValueOnce([
-        '6001|Cursor - Editing main.ts|Chrome_WidgetWin_1|7101|10|20|800|600|0',
-        '6002|Visual Studio Code - main.ts (Copilot suggesting)|Chrome_WidgetWin_1|7102|30|40|1024|768|1'
+        '6001|Cursor - Editing main.ts|Chrome_WidgetWin_1|7101|10|20|800|600|0|1713830400000',
+        '6002|Visual Studio Code - main.ts (Copilot suggesting)|Chrome_WidgetWin_1|7102|30|40|1024|768|1|1713830401000'
       ].join('\n'))
       .mockResolvedValueOnce([
         '"Id","ProcessName"',
@@ -283,6 +634,8 @@ describe('WindowManager group persistence', () => {
         title: 'Cursor - Editing main.ts',
         processName: 'cursor',
         pid: 7101,
+        ownerProcessStartedAt: 1_713_830_400_000,
+        fingerprintHash: expect.any(String),
         className: 'Chrome_WidgetWin_1',
         rect: { x: 10, y: 20, width: 800, height: 600 },
         isVisible: true,
@@ -294,6 +647,8 @@ describe('WindowManager group persistence', () => {
         title: 'Visual Studio Code - main.ts (Copilot suggesting)',
         processName: 'Code',
         pid: 7102,
+        ownerProcessStartedAt: 1_713_830_401_000,
+        fingerprintHash: expect.any(String),
         rect: { x: 30, y: 40, width: 1024, height: 768 },
         isMinimized: true
       })
@@ -302,6 +657,7 @@ describe('WindowManager group persistence', () => {
     expect(execute.mock.calls[0][0]).toContain('EnumWindows')
     expect(execute.mock.calls[0][0]).toContain('GetWindowText')
     expect(execute.mock.calls[1][0]).toContain('Get-Process -Id 7101,7102')
+    expect(execute.mock.calls[1][0]).toMatch(/ConvertTo-Csv -NoTypeInformation; exit 0$/)
   })
 
   it('prefers direct Koffi EnumWindows/GetWindowTextW snapshots before PowerShell fallback', async () => {
@@ -317,6 +673,7 @@ describe('WindowManager group persistence', () => {
           title: 'Cursor - Editing native.ts',
           className: 'Chrome_WidgetWin_1',
           pid: 7103,
+          ownerProcessStartedAt: 1_713_830_400_000,
           x: 100,
           y: 120,
           width: 900,
@@ -340,6 +697,8 @@ describe('WindowManager group persistence', () => {
         title: 'Cursor - Editing native.ts',
         processName: 'cursor',
         pid: 7103,
+        ownerProcessStartedAt: 1_713_830_400_000,
+        fingerprintHash: expect.any(String),
         className: 'Chrome_WidgetWin_1',
         rect: { x: 100, y: 120, width: 900, height: 700 },
         isVisible: true,
@@ -347,6 +706,313 @@ describe('WindowManager group persistence', () => {
         isSystemWindow: false
       })
     ])
+  })
+
+  it('uses a native process name without spawning PowerShell on the first window scan', async () => {
+    const execute = vi.fn()
+    const nativeEnumerator: Win32WindowEnumeratorLike = {
+      enumerateVisibleWindows: vi.fn(async () => ({
+        success: true,
+        data: [{
+          hwnd: 6003,
+          title: 'Cursor - Editing native.ts',
+          className: 'Chrome_WidgetWin_1',
+          processName: 'cursor',
+          pid: 7103,
+          x: 100,
+          y: 120,
+          width: 900,
+          height: 700,
+          isMinimized: false
+        } as never]
+      }))
+    }
+    const manager = new WindowManager({ execute } as never, nativeEnumerator)
+
+    await expect(manager.scanWindows(false)).resolves.toMatchObject({
+      success: true,
+      data: [expect.objectContaining({ hwnd: 6003, pid: 7103, processName: 'cursor' })]
+    })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('reuses a trusted process name for an unchanged HWND owner on warm native scans', async () => {
+    const execute = vi.fn().mockResolvedValue([
+      '"Id","ProcessName"',
+      '"7103","cursor"'
+    ].join('\n'))
+    const nativeWindow = {
+      hwnd: 6003,
+      title: 'Cursor - Editing native.ts',
+      className: 'Chrome_WidgetWin_1',
+      pid: 7103,
+      ownerProcessStartedAt: 1_000,
+      x: 100,
+      y: 120,
+      width: 900,
+      height: 700,
+      isMinimized: false
+    }
+    const nativeEnumerator: Win32WindowEnumeratorLike = {
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [{ ...nativeWindow }] }))
+    }
+    const manager = new WindowManager({ execute } as never, nativeEnumerator)
+
+    await expect(manager.scanWindows(false)).resolves.toMatchObject({ success: true })
+    await expect(manager.scanWindows(false)).resolves.toMatchObject({
+      success: true,
+      data: [expect.objectContaining({ hwnd: 6003, pid: 7103, processName: 'cursor' })]
+    })
+
+    expect(nativeEnumerator.enumerateVisibleWindows).toHaveBeenCalledTimes(2)
+    expect(execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not reuse a cached process name across the same HWND and PID owner generation', async () => {
+    const execute = vi.fn()
+      .mockResolvedValueOnce(['"Id","ProcessName"', '"7103","cursor"'].join('\n'))
+      .mockResolvedValueOnce(['"Id","ProcessName"', '"7103","replacement"'].join('\n'))
+    let ownerProcessStartedAt = 1_000
+    const nativeEnumerator: Win32WindowEnumeratorLike = {
+      enumerateVisibleWindows: vi.fn(async () => ({
+        success: true,
+        data: [{
+          hwnd: 6003,
+          title: 'Editor',
+          className: 'Chrome_WidgetWin_1',
+          pid: 7103,
+          ownerProcessStartedAt,
+          x: 100,
+          y: 120,
+          width: 900,
+          height: 700,
+          isMinimized: false
+        }]
+      }))
+    }
+    const manager = new WindowManager({ execute } as never, nativeEnumerator)
+
+    await expect(manager.scanWindows(false)).resolves.toMatchObject({
+      data: [expect.objectContaining({ processName: 'cursor', ownerProcessStartedAt: 1_000 })]
+    })
+    ownerProcessStartedAt = 2_000
+    await expect(manager.scanWindows(false)).resolves.toMatchObject({
+      data: [expect.objectContaining({ processName: 'replacement', ownerProcessStartedAt: 2_000 })]
+    })
+    expect(execute).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not retry an unresolved process-name lookup for the same unchanged HWND owner', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const nativeWindow = {
+      hwnd: 6003,
+      title: 'Protected process window',
+      className: 'ProtectedWindowClass',
+      pid: 7103,
+      ownerProcessStartedAt: 1_000,
+      x: 100,
+      y: 120,
+      width: 900,
+      height: 700,
+      isMinimized: false
+    }
+    const nativeEnumerator: Win32WindowEnumeratorLike = {
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [{ ...nativeWindow }] }))
+    }
+    const manager = new WindowManager({ execute } as never, nativeEnumerator)
+
+    await expect(manager.scanWindows(false)).resolves.toMatchObject({
+      success: true,
+      data: [expect.objectContaining({ hwnd: 6003, pid: 7103, processName: 'PID:7103' })]
+    })
+    await expect(manager.scanWindows(false)).resolves.toMatchObject({
+      success: true,
+      data: [expect.objectContaining({ hwnd: 6003, pid: 7103, processName: 'PID:7103' })]
+    })
+
+    expect(nativeEnumerator.enumerateVisibleWindows).toHaveBeenCalledTimes(2)
+    expect(execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('commits the visible-window cache atomically after process names resolve', async () => {
+    let resolveProcessNames!: (value: string) => void
+    const execute = vi.fn(() => new Promise<string>(resolve => {
+      resolveProcessNames = resolve
+    }))
+    const nativeEnumerator: Win32WindowEnumeratorLike = {
+      enumerateVisibleWindows: vi.fn(async () => ({
+        success: true,
+        data: [{
+          hwnd: 6004,
+          title: 'DevHub - current',
+          className: 'Chrome_WidgetWin_1',
+          pid: 7104,
+          x: 100,
+          y: 120,
+          width: 900,
+          height: 700,
+          isMinimized: false
+        }]
+      }))
+    }
+    const manager = new WindowManager({ execute } as never, nativeEnumerator)
+    const previous = createWindow({ hwnd: 5001, pid: 7001 })
+    ;(manager as unknown as { windows: Map<number, WindowInfo> }).windows.set(previous.hwnd, previous)
+
+    const scan = manager.scanWindows(false)
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce())
+    expect(manager.getCachedWindows().map(window => window.hwnd)).toEqual([previous.hwnd])
+
+    resolveProcessNames('"Id","ProcessName"\n"7104","electron"')
+    await expect(scan).resolves.toMatchObject({ success: true })
+    expect(manager.getCachedWindows()).toEqual([
+      expect.objectContaining({ hwnd: 6004, processName: 'electron' })
+    ])
+  })
+
+  it('keeps system windows in the authoritative cache while filtering the default response', async () => {
+    const execute = vi.fn().mockResolvedValue([
+      '"Id","ProcessName"',
+      '"7105","electron"',
+      '"7106","explorer"'
+    ].join('\n'))
+    const nativeEnumerator: Win32WindowEnumeratorLike = {
+      enumerateVisibleWindows: vi.fn(async () => ({
+        success: true,
+        data: [
+          {
+            hwnd: 6005,
+            title: 'DevHub',
+            className: 'Chrome_WidgetWin_1',
+            pid: 7105,
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 700,
+            isMinimized: false
+          },
+          {
+            hwnd: 6006,
+            title: 'Program Manager',
+            className: 'Progman',
+            pid: 7106,
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 800,
+            isMinimized: false
+          }
+        ]
+      }))
+    }
+    const manager = new WindowManager({ execute } as never, nativeEnumerator)
+
+    const result = await manager.scanWindows(false)
+
+    expect(result.data?.map(window => window.hwnd)).toEqual([6005])
+    expect(manager.getCachedWindows()).toEqual([
+      expect.objectContaining({ hwnd: 6005, isSystemWindow: false }),
+      expect.objectContaining({ hwnd: 6006, isSystemWindow: true })
+    ])
+  })
+
+  it('coalesces concurrent full scans while preserving each caller response filter', async () => {
+    let release!: () => void
+    const enumerateVisibleWindows = vi.fn(() => new Promise<Awaited<ReturnType<Win32WindowEnumeratorLike['enumerateVisibleWindows']>>>(resolve => {
+      release = () => resolve({
+        success: true,
+        data: [
+          {
+            hwnd: 6010,
+            title: 'DevHub',
+            className: 'Chrome_WidgetWin_1',
+            pid: 7110,
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 700,
+            isMinimized: false
+          },
+          {
+            hwnd: 6011,
+            title: 'Program Manager',
+            className: 'Progman',
+            pid: 7111,
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 800,
+            isMinimized: false
+          }
+        ]
+      })
+    }))
+    const execute = vi.fn().mockResolvedValue([
+      '"Id","ProcessName"',
+      '"7110","devhub"',
+      '"7111","explorer"'
+    ].join('\n'))
+    const manager = new WindowManager({ execute } as never, { enumerateVisibleWindows })
+
+    const defaultScan = manager.scanWindows(false)
+    const fullScan = manager.scanWindows(true)
+    expect(enumerateVisibleWindows).toHaveBeenCalledTimes(1)
+    release()
+
+    await expect(defaultScan).resolves.toMatchObject({
+      success: true,
+      data: [expect.objectContaining({ hwnd: 6010 })]
+    })
+    await expect(fullScan).resolves.toMatchObject({
+      success: true,
+      data: [
+        expect.objectContaining({ hwnd: 6010 }),
+        expect.objectContaining({ hwnd: 6011 })
+      ]
+    })
+    expect(enumerateVisibleWindows).toHaveBeenCalledTimes(1)
+    expect(execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('enumerates hidden titled HWNDs only for explicit recall without PowerShell or cache mutation', async () => {
+    const execute = vi.fn()
+    const enumerateVisibleWindows = vi.fn()
+    const enumerateTopLevelWindows = vi.fn(async () => ({
+      success: true,
+      data: [{
+        hwnd: 460_460,
+        title: '⠇ CREATOR FOUR',
+        className: 'CASCADIA_HOSTING_WINDOW_CLASS',
+        pid: 25_560,
+        x: 145,
+        y: 152,
+        width: 1168,
+        height: 704,
+        isMinimized: false,
+        isVisible: false
+      }]
+    }))
+    const manager = new WindowManager(
+      { execute } as never,
+      { enumerateVisibleWindows, enumerateTopLevelWindows }
+    )
+
+    const result = await manager.scanWindowsForExplicitRecall()
+
+    expect(result).toEqual({
+      success: true,
+      data: [expect.objectContaining({
+        hwnd: 460_460,
+        title: '⠇ CREATOR FOUR',
+        className: 'CASCADIA_HOSTING_WINDOW_CLASS',
+        isVisible: false,
+        isMinimized: false
+      })]
+    })
+    expect(enumerateTopLevelWindows).toHaveBeenCalledOnce()
+    expect(enumerateVisibleWindows).not.toHaveBeenCalled()
+    expect(execute).not.toHaveBeenCalled()
+    expect(manager.getCachedWindows()).toEqual([])
   })
 
   it('normalizes native Win32 window coordinates into Electron DIP coordinates', async () => {
@@ -411,12 +1077,114 @@ describe('WindowManager group persistence', () => {
     expect(scanWindows).toHaveBeenCalledTimes(3)
   })
 
-  it('persists favorite window records by fingerprint and toggles them off', () => {
+  it('fails every layout persistence and mutation path closed when the authoritative scan fails', async () => {
+    const manager = createManager()
+    ;(manager as unknown as { layouts: WindowLayout[] }).layouts = [{
+      id: 'layout-fail-closed',
+      name: 'Fail closed',
+      groups: [{
+        groupId: '__ungrouped__',
+        windows: [{
+          processName: 'node',
+          titlePattern: 'Claude Code',
+          className: 'ConsoleWindowClass',
+          rect: { x: 1, y: 2, width: 700, height: 500 }
+        }]
+      }],
+      createdAt: 1,
+      updatedAt: 1
+    }]
+    vi.spyOn(manager, 'scanWindows').mockResolvedValue({
+      success: false,
+      data: [createWindow({ hwnd: 101 })],
+      error: 'E_SCAN_TIMEOUT'
+    })
+    const moveWindow = vi.spyOn(manager, 'moveWindow')
+
+    await expect(manager.applyLayout({ preset: 'tile-2x2', hwnds: [101] })).resolves.toMatchObject({
+      ok: false,
+      applied: [],
+      failed: [expect.objectContaining({ message: expect.stringContaining('E_SCAN_TIMEOUT') })]
+    })
+    await expect(manager.saveLayout('unsafe')).rejects.toThrow(/E_SCAN_TIMEOUT/)
+    await expect(manager.restoreLayout('layout-fail-closed')).resolves.toEqual({
+      success: false,
+      error: 'E_SCAN_TIMEOUT'
+    })
+    expect(moveWindow).not.toHaveBeenCalled()
+  })
+
+  it('does not persist a replacement window when an exact restore-point target is stale', async () => {
+    const manager = createManager()
+    const target = {
+      kind: 'window' as const,
+      hwnd: 101,
+      ownerPid: 4321,
+      ownerProcessStartedAt: 1_000,
+      fingerprintHash: '0123456789abcdef',
+      windowLeaseId: 7
+    }
+    const replacement = createWindow({
+      hwnd: target.hwnd,
+      pid: target.ownerPid,
+      ownerProcessStartedAt: 2_000,
+      fingerprintHash: 'fedcba9876543210',
+      windowLeaseId: 8
+    })
+    vi.spyOn(manager, 'scanWindows').mockResolvedValue({ success: true, data: [replacement] })
+    const verifyExactWindowTarget = vi.spyOn(manager, 'verifyExactWindowTarget').mockResolvedValue({
+      success: false,
+      error: 'E_STALE:window incarnation changed'
+    })
+
+    await expect(manager.saveSnapshot('restore point', undefined, [target] as never)).resolves.toEqual({
+      success: false,
+      error: 'E_STALE:window incarnation changed'
+    })
+    expect(verifyExactWindowTarget).toHaveBeenCalledExactlyOnceWith(target)
+    expect(manager.listSnapshots()).toEqual([])
+  })
+
+  it('preflights missing layout targets and stops after the first failed move', async () => {
+    const manager = createManager()
+    const first = createWindow({ hwnd: 101 })
+    const second = createWindow({ hwnd: 102, pid: first.pid + 1, title: 'Second window' })
+    vi.spyOn(manager, 'scanWindows').mockResolvedValue({ success: true, data: [first, second] })
+    const moveWindow = vi.spyOn(manager, 'moveWindow')
+      .mockResolvedValueOnce({ success: false, error: 'E_MOVE_DENIED' })
+      .mockResolvedValue({ success: true })
+
+    await expect(manager.applyLayout({
+      customRects: [
+        { hwnd: first.hwnd, rect: first.rect },
+        { hwnd: 999, rect: second.rect }
+      ]
+    })).resolves.toMatchObject({
+      ok: false,
+      applied: [],
+      failed: [{ hwnd: 999, error: 'WINDOW_NOT_FOUND' }]
+    })
+    expect(moveWindow).not.toHaveBeenCalled()
+
+    await expect(manager.applyLayout({
+      customRects: [
+        { hwnd: first.hwnd, rect: first.rect },
+        { hwnd: second.hwnd, rect: second.rect }
+      ]
+    })).resolves.toMatchObject({
+      ok: false,
+      applied: [],
+      failed: [{ hwnd: first.hwnd, error: 'WIN32_SETPOS_FAILED', message: 'E_MOVE_DENIED' }]
+    })
+    expect(moveWindow).toHaveBeenCalledTimes(1)
+  })
+
+  it('persists favorite window records by fingerprint and toggles them off', async () => {
     const manager = createManager()
     const targetWindow = createWindow({ hwnd: 707, title: 'DevHub - Window Ops', processName: 'DevHub.exe', pid: 7707 })
     ;(manager as unknown as { windows: Map<number, WindowInfo> }).windows.set(targetWindow.hwnd, targetWindow)
 
-    const added = manager.toggleFavorite(targetWindow.hwnd)
+    const added = await manager.toggleFavorite(targetWindow.hwnd)
 
     expect(added.success).toBe(true)
     expect(added.data?.favorite).toBe(true)
@@ -427,7 +1195,7 @@ describe('WindowManager group persistence', () => {
     expect(restoredManager.getFavorites()).toHaveLength(1)
 
     ;(restoredManager as unknown as { windows: Map<number, WindowInfo> }).windows.set(targetWindow.hwnd, targetWindow)
-    const removed = restoredManager.toggleFavorite(targetWindow.hwnd)
+    const removed = await restoredManager.toggleFavorite(targetWindow.hwnd)
 
     expect(removed.success).toBe(true)
     expect(removed.data?.favorite).toBe(false)
@@ -448,6 +1216,302 @@ describe('WindowManager group persistence', () => {
     expect(script).toContain('CopyFromScreen(11, 22, 0, 0')
     expect(script).toContain('ImageFormat]::Png')
     expect(options.label).toBe('window-manager:screenshot-window')
+  })
+
+  it('does not let a late title helper rewrite a replacement window cache row', async () => {
+    let finishExecute!: (value: string) => void
+    const execute = vi.fn(() => new Promise<string>(resolve => { finishExecute = resolve }))
+    const manager = new WindowManager({ execute } as never, createDisabledWin32Enumerator())
+    const original = createWindow({ hwnd: 808, title: 'Original' })
+    const replacement = createWindow({ hwnd: 808, title: 'Replacement' })
+    const windows = (manager as unknown as { windows: Map<number, WindowInfo> }).windows
+    windows.set(original.hwnd, original)
+
+    const pending = manager.setWindowTitle(original.hwnd, 'Renamed')
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce())
+    windows.set(replacement.hwnd, replacement)
+    finishExecute('')
+
+    await expect(pending).resolves.toEqual({ success: true })
+    expect(windows.get(replacement.hwnd)?.title).toBe('Replacement')
+  })
+
+  it('uses a live exact-target rect for screenshots instead of a stale cached rect', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const targetWindow = createWindow({ hwnd: 808, rect: { x: 11, y: 22, width: 333, height: 222 } })
+    const liveSnapshot = {
+      hwnd: 808,
+      title: targetWindow.title,
+      className: targetWindow.className,
+      processName: targetWindow.processName,
+      pid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7,
+      x: 44,
+      y: 55,
+      width: 444,
+      height: 333,
+      isMinimized: false,
+      isVisible: true
+    }
+    const manager = new WindowManager({ execute } as never, {
+      getWindowLeasePropertyName: () => 'DevHub.WindowLease.test',
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [] })),
+      getWindowSnapshot: vi.fn(async () => ({ success: true, data: liveSnapshot }))
+    } as never)
+    ;(manager as unknown as { windows: Map<number, WindowInfo> }).windows.set(targetWindow.hwnd, targetWindow)
+
+    const result = await manager.screenshotWindow(targetWindow.hwnd, {
+      hwnd: targetWindow.hwnd,
+      ownerPid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'd801fe7b8ae1d717',
+      windowLeaseId: 7
+    } as never)
+
+    expect(result.success).toBe(true)
+    expect(result.data).toMatchObject({ width: 444, height: 333 })
+    expect(execute.mock.calls[0]?.[0]).toContain('CopyFromScreen(44, 55, 0, 0')
+    expect(execute.mock.calls[0]?.[0]).toContain('$actualStartedAt')
+    expect(execute.mock.calls[0]?.[0]).toContain('[Int64]1700000000000')
+  })
+
+  it('deletes a screenshot and returns typed stale when the HWND fingerprint changes after capture', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const targetWindow = createWindow({ hwnd: 808 })
+    const snapshot = {
+      hwnd: targetWindow.hwnd,
+      title: targetWindow.title,
+      className: targetWindow.className,
+      processName: targetWindow.processName,
+      pid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7,
+      x: targetWindow.rect.x,
+      y: targetWindow.rect.y,
+      width: targetWindow.rect.width,
+      height: targetWindow.rect.height,
+      isMinimized: false,
+      isVisible: true
+    }
+    const getWindowSnapshot = vi.fn()
+      .mockResolvedValueOnce({ success: true, data: snapshot })
+      .mockResolvedValueOnce({ success: true, data: { ...snapshot, title: 'Replacement window' } })
+    const manager = new WindowManager({ execute } as never, {
+      getWindowLeasePropertyName: () => 'DevHub.WindowLease.test',
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [] })),
+      getWindowSnapshot
+    } as never)
+    ;(manager as unknown as { removeScreenshotFile: typeof fsPromisesMock.unlink }).removeScreenshotFile = fsPromisesMock.unlink
+    ;(manager as unknown as { windows: Map<number, WindowInfo> }).windows.set(targetWindow.hwnd, targetWindow)
+
+    await expect(manager.screenshotWindow(targetWindow.hwnd, {
+      kind: 'window',
+      hwnd: targetWindow.hwnd,
+      ownerPid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'd801fe7b8ae1d717',
+      windowLeaseId: 7
+    } as never)).resolves.toEqual({
+      success: false,
+      error: 'E_STALE:window fingerprint changed after screenshot'
+    })
+    expect(fsPromisesMock.unlink).toHaveBeenCalledOnce()
+  })
+
+  it('deletes a screenshot when the exact HWND is destroyed after capture', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const targetWindow = createWindow({ hwnd: 808 })
+    const snapshot = {
+      hwnd: targetWindow.hwnd,
+      title: targetWindow.title,
+      className: targetWindow.className,
+      processName: targetWindow.processName,
+      pid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7,
+      x: targetWindow.rect.x,
+      y: targetWindow.rect.y,
+      width: targetWindow.rect.width,
+      height: targetWindow.rect.height,
+      isMinimized: false,
+      isVisible: true
+    }
+    const manager = new WindowManager({ execute } as never, {
+      getWindowLeasePropertyName: () => 'DevHub.WindowLease.test',
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [] })),
+      getWindowSnapshot: vi.fn()
+        .mockResolvedValueOnce({ success: true, data: snapshot })
+        .mockResolvedValueOnce({ success: false, error: 'WINDOW_NOT_FOUND' })
+    } as never)
+    ;(manager as unknown as { removeScreenshotFile: typeof fsPromisesMock.unlink }).removeScreenshotFile = fsPromisesMock.unlink
+
+    await expect(manager.screenshotWindow(targetWindow.hwnd, {
+      kind: 'window',
+      hwnd: targetWindow.hwnd,
+      ownerPid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'd801fe7b8ae1d717',
+      windowLeaseId: 7
+    } as never)).resolves.toEqual({
+      success: false,
+      error: 'E_STALE:window fingerprint changed after screenshot'
+    })
+    expect(fsPromisesMock.unlink).toHaveBeenCalledOnce()
+  })
+
+  it('does not title-match a sibling BrowserWindow for an exact screenshot', async () => {
+    const execute = vi.fn().mockResolvedValue('')
+    const targetWindow = createWindow({ hwnd: 808 })
+    const nativeHandle = Buffer.alloc(8)
+    nativeHandle.writeBigUInt64LE(999n, 0)
+    const capturePage = vi.fn()
+    vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([{
+      isDestroyed: () => false,
+      getNativeWindowHandle: () => nativeHandle,
+      getTitle: () => targetWindow.title,
+      webContents: { capturePage }
+    } as never])
+    const liveSnapshot = {
+      hwnd: targetWindow.hwnd,
+      title: targetWindow.title,
+      className: targetWindow.className,
+      processName: targetWindow.processName,
+      pid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      windowLeaseId: 7,
+      x: targetWindow.rect.x,
+      y: targetWindow.rect.y,
+      width: targetWindow.rect.width,
+      height: targetWindow.rect.height,
+      isMinimized: false,
+      isVisible: true
+    }
+    const manager = new WindowManager({ execute } as never, {
+      getWindowLeasePropertyName: () => 'DevHub.WindowLease.test',
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [] })),
+      getWindowSnapshot: vi.fn(async () => ({ success: true, data: liveSnapshot }))
+    } as never)
+
+    await expect(manager.screenshotWindow(targetWindow.hwnd, {
+      kind: 'window',
+      hwnd: targetWindow.hwnd,
+      ownerPid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'd801fe7b8ae1d717',
+      windowLeaseId: 7
+    } as never)).resolves.toMatchObject({
+      success: true,
+      data: { source: 'win32-copy-from-screen' }
+    })
+    expect(capturePage).not.toHaveBeenCalled()
+    expect(execute).toHaveBeenCalledOnce()
+  })
+
+  it('rejects same-process same-generation HWND reuse when live fingerprint evidence changes', async () => {
+    const targetWindow = createWindow({ hwnd: 808 })
+    const manager = new WindowManager({ execute: vi.fn() } as never, {
+      getWindowLeasePropertyName: () => 'DevHub.WindowLease.test',
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [] })),
+      getWindowSnapshot: vi.fn(async () => ({
+        success: true,
+        data: {
+          hwnd: targetWindow.hwnd,
+          title: 'Replacement window',
+          className: targetWindow.className,
+          processName: targetWindow.processName,
+          pid: targetWindow.pid,
+          ownerProcessStartedAt: 1_700_000_000_000,
+          windowLeaseId: 7,
+          x: 1,
+          y: 2,
+          width: 640,
+          height: 480,
+          isMinimized: false,
+          isVisible: true
+        }
+      }))
+    } as never)
+
+    const verifyExactWindowTarget = (manager as unknown as {
+      verifyExactWindowTarget: (target: unknown) => Promise<ServiceResult<unknown>>
+    }).verifyExactWindowTarget.bind(manager)
+    await expect(verifyExactWindowTarget({
+      kind: 'window',
+      hwnd: targetWindow.hwnd,
+      ownerPid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'd801fe7b8ae1d717',
+      windowLeaseId: 7
+    })).resolves.toEqual({ success: false, error: 'E_STALE:window fingerprint changed' })
+  })
+
+  it('rejects a reused PID and HWND when the live owner generation changes', async () => {
+    const targetWindow = createWindow({ hwnd: 808 })
+    const manager = new WindowManager({ execute: vi.fn() } as never, {
+      getWindowLeasePropertyName: () => 'DevHub.WindowLease.test',
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [] })),
+      getWindowSnapshot: vi.fn(async () => ({
+        success: true,
+        data: {
+          hwnd: targetWindow.hwnd,
+          title: targetWindow.title,
+          className: targetWindow.className,
+          processName: targetWindow.processName,
+          pid: targetWindow.pid,
+          ownerProcessStartedAt: 1_700_000_000_001,
+          windowLeaseId: 7,
+          x: targetWindow.rect.x,
+          y: targetWindow.rect.y,
+          width: targetWindow.rect.width,
+          height: targetWindow.rect.height,
+          isMinimized: false,
+          isVisible: true
+        }
+      }))
+    } as never)
+
+    await expect(manager.verifyExactWindowTarget({
+      hwnd: targetWindow.hwnd,
+      ownerPid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'd801fe7b8ae1d717',
+      windowLeaseId: 7
+    })).resolves.toEqual({ success: false, error: 'E_STALE:window owner generation changed' })
+  })
+
+  it('rejects same-owner identical-fingerprint HWND reuse when the incarnation lease changes', async () => {
+    const targetWindow = createWindow({ hwnd: 808 })
+    const manager = new WindowManager({ execute: vi.fn() } as never, {
+      getWindowLeasePropertyName: () => 'DevHub.WindowLease.test',
+      enumerateVisibleWindows: vi.fn(async () => ({ success: true, data: [] })),
+      getWindowSnapshot: vi.fn(async () => ({
+        success: true,
+        data: {
+          hwnd: targetWindow.hwnd,
+          title: targetWindow.title,
+          className: targetWindow.className,
+          processName: targetWindow.processName,
+          pid: targetWindow.pid,
+          ownerProcessStartedAt: 1_700_000_000_000,
+          windowLeaseId: 8,
+          x: targetWindow.rect.x,
+          y: targetWindow.rect.y,
+          width: targetWindow.rect.width,
+          height: targetWindow.rect.height,
+          isMinimized: false,
+          isVisible: true
+        }
+      }))
+    } as never)
+
+    await expect(manager.verifyExactWindowTarget({
+      hwnd: targetWindow.hwnd,
+      ownerPid: targetWindow.pid,
+      ownerProcessStartedAt: 1_700_000_000_000,
+      fingerprintHash: 'd801fe7b8ae1d717',
+      windowLeaseId: 7
+    })).resolves.toEqual({ success: false, error: 'E_STALE:window incarnation changed' })
   })
 
   it('opens the process executable directory for a window', async () => {

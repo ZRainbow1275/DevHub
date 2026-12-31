@@ -5,7 +5,6 @@ interface AggregationBucket {
   firstTs: number
   lastTs: number
   count: number
-  baseBody: string
   notification: DevhubNotification
 }
 
@@ -29,6 +28,10 @@ export class NotificationAggregator {
     return { windowMs: this.config.windowMs, perLevel: this.config.perLevel ? { ...this.config.perLevel } : undefined }
   }
 
+  reset(): void {
+    this.buckets.clear()
+  }
+
   evaluate(notification: DevhubNotification): AggregationResult {
     if (notification.level === 'FATAL') {
       this.buckets.delete(notification.aggregationKey)
@@ -43,7 +46,7 @@ export class NotificationAggregator {
       existing.notification = notificationSchema.parse({
         ...existing.notification,
         ts: notification.ts,
-        body: this.renderAggregatedBody(existing.baseBody, notification.body, existing.count, windowMs),
+        body: notification.body,
         channels: Array.from(new Set([...existing.notification.channels, ...notification.channels])),
         signalContributions: notification.signalContributions ?? existing.notification.signalContributions,
         actions: notification.actions.length > 0 ? notification.actions : existing.notification.actions,
@@ -56,19 +59,11 @@ export class NotificationAggregator {
       firstTs: notification.ts,
       lastTs: notification.ts,
       count: 1,
-      baseBody: notification.body,
       notification
     }
     this.buckets.set(notification.aggregationKey, nextBucket)
     this.prune(notification.ts)
     return { notification, aggregated: false, isNew: true }
-  }
-
-  private renderAggregatedBody(firstBody: string, latestBody: string, count: number, windowMs: number): string {
-    const text = `${firstBody}
-
-${count} occurrences within ${Math.round(windowMs / 1000)}s window. Latest: ${latestBody}`
-    return text.length > 2000 ? `${text.slice(0, 1997)}...` : text
   }
 
   private prune(now: number): void {

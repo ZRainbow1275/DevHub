@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useSyncExternalStore } from 'react'
 import { ICON_LIMITS } from '@shared/icon-library'
 import { DEFAULT_THEME_STATE, type ThemeState } from '../../theme/theme-language'
 import { resolveRendererIcon, type RendererIconResolution } from './IconResolver'
@@ -52,6 +52,40 @@ function readCurrentThemeAxes(): IconThemeAxes {
   return readThemeAxesFromDocument(document)
 }
 
+const DEFAULT_THEME_AXES_KEY = [
+  DEFAULT_THEME_STATE.density,
+  DEFAULT_THEME_STATE.radiusFamily,
+  DEFAULT_THEME_STATE.motionLevel,
+].join('|')
+const themeAxesListeners = new Set<() => void>()
+let themeAxesObserver: MutationObserver | null = null
+
+function getThemeAxesKey(): string {
+  const themeAxes = readCurrentThemeAxes()
+  return [themeAxes.density, themeAxes.radiusFamily, themeAxes.motionLevel].join('|')
+}
+
+function subscribeThemeAxes(listener: () => void): () => void {
+  themeAxesListeners.add(listener)
+  if (!themeAxesObserver && typeof document !== 'undefined') {
+    themeAxesObserver = new MutationObserver(() => {
+      for (const notify of themeAxesListeners) notify()
+    })
+    themeAxesObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-density', 'data-radius-family', 'data-motion-level'],
+    })
+  }
+
+  return () => {
+    themeAxesListeners.delete(listener)
+    if (themeAxesListeners.size === 0) {
+      themeAxesObserver?.disconnect()
+      themeAxesObserver = null
+    }
+  }
+}
+
 export function resolveIconDefaultsForTheme(themeAxes: IconThemeAxes): IconDefaults {
   return {
     density: themeAxes.density,
@@ -68,18 +102,6 @@ export function useIcon(token: string): RendererIconResolution {
 }
 
 export function useIconDefaults(): IconDefaults {
-  const [themeAxes, setThemeAxes] = useState<IconThemeAxes>(() => readCurrentThemeAxes())
-
-  useEffect(() => {
-    const root = document.documentElement
-    const observer = new MutationObserver(() => setThemeAxes(readThemeAxesFromDocument(document)))
-    observer.observe(root, {
-      attributes: true,
-      attributeFilter: ['data-density', 'data-radius-family', 'data-motion-level'],
-    })
-    setThemeAxes(readThemeAxesFromDocument(document))
-    return () => observer.disconnect()
-  }, [])
-
-  return useMemo(() => resolveIconDefaultsForTheme(themeAxes), [themeAxes])
+  useSyncExternalStore(subscribeThemeAxes, getThemeAxesKey, () => DEFAULT_THEME_AXES_KEY)
+  return resolveIconDefaultsForTheme(readCurrentThemeAxes())
 }

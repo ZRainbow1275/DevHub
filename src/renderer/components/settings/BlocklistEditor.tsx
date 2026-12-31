@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { DEFAULT_SUSPICIOUS_PORTS, SECURITY_TIER_LIMITS } from '@shared/port-security'
 import { PlusIcon, RefreshIcon, TrashIcon } from '../icons'
 import { useBlocklist } from '../../hooks/useBlocklist'
+import { useT } from '../../hooks/useT'
 
 function parsePortInput(value: string): number | null {
   const port = Number(value.trim())
@@ -10,6 +11,7 @@ function parsePortInput(value: string): number | null {
 }
 
 export function BlocklistEditor() {
+  const { t } = useT()
   const { entries, isLoading, error, addEntry, removeEntry, resetDefaults } = useBlocklist(true)
   const [portText, setPortText] = useState('')
   const [reason, setReason] = useState('')
@@ -22,7 +24,7 @@ export function BlocklistEditor() {
   const handleAdd = async () => {
     const port = parsePortInput(portText)
     if (port === null) {
-      setFormError('请输入 1-65535 之间的端口号')
+      setFormError(t('settings.blocklist.invalidPort'))
       return
     }
     setIsSaving(true)
@@ -54,9 +56,11 @@ export function BlocklistEditor() {
   return (
     <section data-testid="settings-blocklist" className="space-y-3">
       <div>
-        <div className="text-sm font-bold text-text-primary">端口安全黑名单</div>
+        <div className="text-sm font-bold text-text-primary">{t('settings.blocklist.title')}</div>
         <div className="text-xs text-text-muted">
-          默认 {defaultCount || DEFAULT_SUSPICIOUS_PORTS.length} 个可疑端口，用户最多 {SECURITY_TIER_LIMITS.USER_BLOCKLIST_MAX} 条。
+          {t('settings.blocklist.summary')
+            .replace('{{defaultCount}}', String(defaultCount || DEFAULT_SUSPICIOUS_PORTS.length))
+            .replace('{{maxCount}}', String(SECURITY_TIER_LIMITS.USER_BLOCKLIST_MAX))}
         </div>
       </div>
 
@@ -68,7 +72,7 @@ export function BlocklistEditor() {
           max={65535}
           value={portText}
           onChange={event => setPortText(event.target.value)}
-          placeholder="端口"
+          placeholder={t('settings.blocklist.portPlaceholder')}
           className="input-sm min-w-0"
         />
         <input
@@ -77,7 +81,7 @@ export function BlocklistEditor() {
           maxLength={200}
           value={reason}
           onChange={event => setReason(event.target.value)}
-          placeholder="原因"
+          placeholder={t('settings.blocklist.reasonPlaceholder')}
           className="input-sm min-w-0"
         />
         <button
@@ -88,7 +92,7 @@ export function BlocklistEditor() {
           className="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
         >
           <PlusIcon size={14} />
-          添加
+          {t('settings.blocklist.add')}
         </button>
       </div>
 
@@ -100,21 +104,21 @@ export function BlocklistEditor() {
 
       <div className="max-h-40 space-y-2 overflow-y-auto border border-surface-700 bg-surface-900 p-2 radius-sm">
         {isLoading ? (
-          <div className="text-xs text-text-muted">正在加载端口黑名单...</div>
+          <div className="text-xs text-text-muted">{t('settings.blocklist.loading')}</div>
         ) : userEntries.length === 0 ? (
-          <div className="text-xs text-text-muted">暂无用户自定义端口。</div>
+          <div className="text-xs text-text-muted">{t('settings.blocklist.empty')}</div>
         ) : (
           userEntries.map(entry => (
             <div key={entry.id} className="flex items-center justify-between gap-3 bg-surface-800 px-2 py-1.5 radius-sm">
               <div className="min-w-0 flex-1">
                 <div className="font-mono text-xs text-text-primary">{entry.port ? `:${entry.port}` : entry.ip}</div>
-                <div className="truncate text-[10px] text-text-muted">{entry.reason || 'user'}</div>
+                <div className="truncate text-[10px] text-text-muted">{entry.reason || t('settings.blocklist.userReason')}</div>
               </div>
               <button
                 type="button"
                 onClick={() => removeEntry({ id: entry.id, confirmedBy: 'settings-blocklist' })}
                 className="btn-icon-sm text-error/70 hover:text-error flex-shrink-0"
-                title="删除用户黑名单项"
+                title={t('settings.blocklist.deleteTitle')}
               >
                 <TrashIcon size={13} />
               </button>
@@ -124,7 +128,7 @@ export function BlocklistEditor() {
       </div>
 
       <div className="flex items-center justify-between gap-3">
-        <div className="text-[10px] text-text-muted">重启后通过 electron-store 自动恢复用户条目。</div>
+        <div className="text-[10px] text-text-muted">{t('settings.blocklist.persistence')}</div>
         {!showResetConfirm ? (
           <button
             type="button"
@@ -133,12 +137,12 @@ export function BlocklistEditor() {
             className="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
           >
             <RefreshIcon size={13} />
-            重置用户项
+            {t('settings.blocklist.reset')}
           </button>
         ) : (
           <div className="flex items-center gap-2">
-            <button type="button" onClick={handleReset} className="px-3 py-1.5 bg-error text-white text-xs radius-sm">确认重置</button>
-            <button type="button" onClick={() => setShowResetConfirm(false)} className="px-3 py-1.5 bg-surface-700 text-text-secondary text-xs radius-sm">取消</button>
+            <button type="button" onClick={handleReset} className="px-3 py-1.5 bg-error text-white text-xs radius-sm">{t('settings.blocklist.confirmReset')}</button>
+            <button type="button" onClick={() => setShowResetConfirm(false)} className="px-3 py-1.5 bg-surface-700 text-text-secondary text-xs radius-sm">{t('settings.blocklist.cancel')}</button>
           </div>
         )}
       </div>

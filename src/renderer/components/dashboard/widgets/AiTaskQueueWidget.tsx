@@ -1,10 +1,12 @@
 import { useMemo } from 'react'
+import { useT } from '../../../hooks/useT'
 import { useScannerStore } from '../../../stores/scannerStore'
 import { EmptyWidgetState, MetricValue } from '../WidgetFrame'
 import type { DashboardWidgetProps } from '../WidgetRegistry'
 import { dashboardConfigNumber, parseDashboardWidgetConfig } from '../dashboard-widget-config'
 
 export default function AiTaskQueueWidget({ item }: DashboardWidgetProps) {
+  const { t } = useT()
   const config = parseDashboardWidgetConfig(item.widgetId, item.config)
   const maxRows = dashboardConfigNumber(config, 'maxRows', 4)
   const aiTasks = useScannerStore(state => state.aiTasks)
@@ -20,12 +22,12 @@ export default function AiTaskQueueWidget({ item }: DashboardWidgetProps) {
   }, [aiTasks, maxRows])
 
   return (
-    <div className="grid h-full grid-cols-2 gap-3">
-      <MetricValue label="AI 工具" value={summary.aiToolCount || byTool.length} />
-      <MetricValue label="活跃任务" tone="text-accent" value={activeTasks.length} />
-      <div className="col-span-2 min-h-0 overflow-hidden rounded-md border border-surface-700 bg-surface-950/50">
+    <div className="grid grid-cols-2 gap-3">
+      <MetricValue label={t('dashboard.metrics.aiTools')} value={summary.aiToolCount || byTool.length} />
+      <MetricValue label={t('dashboard.metrics.activeTasks')} tone="text-accent" value={activeTasks.length} />
+      <div className="col-span-2 rounded-md border border-surface-700 bg-surface-950/50">
         {byTool.length === 0 ? (
-          <EmptyWidgetState message="暂无实时 AI 任务数据" />
+          <EmptyWidgetState message={t('dashboard.empty.aiTasks')} />
         ) : (
           <ul className="divide-y divide-surface-800 text-xs">
             {byTool.map(([tool, count]) => (

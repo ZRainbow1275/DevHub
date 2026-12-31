@@ -1,26 +1,28 @@
 import { useEffect, useState, useCallback, memo, useMemo } from 'react'
 import { TimelineEntry, AITaskState, AIMonitorState } from '@shared/types-extended'
 import { formatDuration } from '../../utils/formatDuration'
+import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
 
 type TimelineDisplayState = AITaskState | AIMonitorState
 
-const STATUS_CONFIG: Record<TimelineDisplayState, { label: string; color: string; bgColor: string }> = {
-  initializing: { label: '初始化', color: '#38bdf8', bgColor: 'bg-sky-500/20' },
-  idle:      { label: '空闲',     color: '#6b7280', bgColor: 'bg-gray-500/20' },
-  thinking:  { label: '思考中',   color: '#3b82f6', bgColor: 'bg-blue-500/20' },
-  'receiving-input': { label: '接收输入', color: '#60a5fa', bgColor: 'bg-blue-500/20' },
-  coding:    { label: '编码中',   color: '#22c55e', bgColor: 'bg-green-500/20' },
-  compiling: { label: '编译中',   color: '#f97316', bgColor: 'bg-orange-500/20' },
-  running:   { label: '运行中',   color: '#10b981', bgColor: 'bg-emerald-500/20' },
-  waiting:   { label: '等待输入', color: '#eab308', bgColor: 'bg-yellow-500/20' },
-  validating: { label: '确认中',   color: '#38bdf8', bgColor: 'bg-sky-500/20' },
-  'waiting-input': { label: '等待输入', color: '#eab308', bgColor: 'bg-yellow-500/20' },
-  'awaiting-human': { label: '等待人工', color: '#facc15', bgColor: 'bg-yellow-500/20' },
-  stuck: { label: '疑似卡死', color: '#f97316', bgColor: 'bg-orange-500/20' },
-  completed: { label: '已完成',   color: '#06b6d4', bgColor: 'bg-cyan-500/20' },
-  error:     { label: '错误',     color: '#ef4444', bgColor: 'bg-red-500/20' },
+const STATUS_CONFIG: Record<TimelineDisplayState, { labelKey: TranslationKey; fallback: string; color: string; bgColor: string }> = {
+  initializing: { labelKey: 'monitor.aiTask.state.initializing', fallback: 'Initializing', color: '#38bdf8', bgColor: 'bg-sky-500/20' },
+  idle: { labelKey: 'monitor.aiTask.state.idle', fallback: 'Idle', color: '#6b7280', bgColor: 'bg-gray-500/20' },
+  thinking: { labelKey: 'monitor.aiTask.state.thinking', fallback: 'Thinking', color: '#3b82f6', bgColor: 'bg-blue-500/20' },
+  'receiving-input': { labelKey: 'monitor.aiTask.state.receivingInput', fallback: 'Receiving input', color: '#60a5fa', bgColor: 'bg-blue-500/20' },
+  coding: { labelKey: 'monitor.aiTask.state.coding', fallback: 'Coding', color: '#22c55e', bgColor: 'bg-green-500/20' },
+  compiling: { labelKey: 'monitor.aiTask.state.compiling', fallback: 'Compiling', color: '#f97316', bgColor: 'bg-orange-500/20' },
+  running: { labelKey: 'monitor.aiTask.state.running', fallback: 'Running', color: '#10b981', bgColor: 'bg-emerald-500/20' },
+  waiting: { labelKey: 'monitor.aiTask.state.waitingInput', fallback: 'Waiting for input', color: '#eab308', bgColor: 'bg-yellow-500/20' },
+  validating: { labelKey: 'monitor.aiTask.state.validating', fallback: 'Validating', color: '#38bdf8', bgColor: 'bg-sky-500/20' },
+  'waiting-input': { labelKey: 'monitor.aiTask.state.waitingInput', fallback: 'Waiting for input', color: '#eab308', bgColor: 'bg-yellow-500/20' },
+  'awaiting-human': { labelKey: 'monitor.aiTask.state.awaitingHuman', fallback: 'Awaiting human', color: '#facc15', bgColor: 'bg-yellow-500/20' },
+  stuck: { labelKey: 'monitor.aiTask.state.stuck', fallback: 'Possibly stalled', color: '#f97316', bgColor: 'bg-orange-500/20' },
+  completed: { labelKey: 'monitor.aiTask.state.completed', fallback: 'Completed', color: '#06b6d4', bgColor: 'bg-cyan-500/20' },
+  error: { labelKey: 'monitor.aiTask.state.error', fallback: 'Error', color: '#ef4444', bgColor: 'bg-red-500/20' },
 }
 
 // ============ Mini Sparkline Chart ============
@@ -93,6 +95,7 @@ interface PhaseBarProps {
 }
 
 const PhaseBar = memo(function PhaseBar({ timeline }: PhaseBarProps) {
+  const { t } = useT()
   if (timeline.length === 0) return null
 
   const totalDuration = timeline.reduce((sum, e) => sum + Math.max(e.duration, 0.1), 0)
@@ -118,7 +121,7 @@ const PhaseBar = memo(function PhaseBar({ timeline }: PhaseBarProps) {
               opacity: 0.7,
               minWidth: '2px',
             }}
-            title={`${config.label}: ${formatDuration(entry.duration * 1000)}`}
+            title={`${t(config.labelKey, config.fallback)}: ${formatDuration(entry.duration * 1000)}`}
           />
         )
       })}
@@ -134,11 +137,14 @@ interface TimelineItemProps {
 }
 
 const TimelineItem = memo(function TimelineItem({ entry, isLast }: TimelineItemProps) {
+  const { t, locale } = useT()
   const displayState = entry.monitorState ?? entry.status
   const config = STATUS_CONFIG[displayState] ?? STATUS_CONFIG.running
   const time = new Date(entry.timestamp)
-  const timeStr = time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-  const durationStr = entry.duration > 0 ? formatDuration(entry.duration * 1000) : (isLast ? '进行中' : '<1s')
+  const timeStr = time.toLocaleTimeString(locale === 'zh-CN' ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  const durationStr = entry.duration > 0
+    ? formatDuration(entry.duration * 1000)
+    : (isLast ? t('monitor.aiTask.timelineView.ongoing', 'In progress') : '<1s')
 
   return (
     <div className="flex items-start gap-3 group">
@@ -165,7 +171,7 @@ const TimelineItem = memo(function TimelineItem({ entry, isLast }: TimelineItemP
             className="text-xs font-medium px-1.5 py-0.5"
             style={{ color: config.color, backgroundColor: `${config.color}15`, borderRadius: '2px' }}
           >
-            {config.label}
+            {t(config.labelKey, config.fallback)}
           </span>
           <span className="text-xs text-text-tertiary font-mono">[{durationStr}]</span>
         </div>
@@ -196,6 +202,7 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
   cpuHistory = [],
   writeRateHistory = [],
 }: AIProgressTimelineProps) {
+  const { t } = useT()
   const [timeline, setTimeline] = useState<TimelineEntry[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [elapsedSec, setElapsedSec] = useState(0)
@@ -248,7 +255,7 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
   if (isLoading) {
     return (
       <div className="p-4 text-center text-xs text-text-muted animate-pulse">
-        加载时间线...
+        {t('monitor.aiTask.timelineView.loading', 'Loading timeline...')}
       </div>
     )
   }
@@ -256,7 +263,7 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
   if (timeline.length === 0) {
     return (
       <div className="p-4 text-center text-xs text-text-muted">
-        暂无时间线数据
+        {t('monitor.aiTask.timelineView.empty', 'No timeline data')}
       </div>
     )
   }
@@ -273,13 +280,13 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
           className="text-xs font-semibold text-text-secondary uppercase tracking-wider"
           style={{ fontFamily: 'var(--font-display)' }}
         >
-          {taskAlias ? `[${taskAlias}] ` : ''}进度时间线
+          {taskAlias ? `[${taskAlias}] ` : ''}{t('monitor.aiTask.progressTimeline', 'Progress Timeline')}
         </h4>
         <button
           onClick={fetchTimeline}
           className="text-xs text-text-muted hover:text-text-secondary transition-colors"
         >
-          刷新
+          {t('monitor.aiTask.timelineView.refresh', 'Refresh')}
         </button>
       </div>
 
@@ -294,7 +301,7 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
             return (
               <div key={key} className="flex items-center gap-1">
                 <span className="w-2 h-2" style={{ backgroundColor: cfg.color, borderRadius: '2px' }} />
-                <span className="text-[9px] text-text-muted">{cfg.label}</span>
+                <span className="text-[9px] text-text-muted">{t(cfg.labelKey, cfg.fallback)}</span>
               </div>
             )
           })}
@@ -308,11 +315,12 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
           style={{ borderColor: currentConfig.color, backgroundColor: `${currentConfig.color}10` }}
         >
           <span
-            className="w-2 h-2 animate-pulse"
+            className="h-2 w-2"
             style={{ backgroundColor: currentConfig.color, borderRadius: '50%' }}
           />
           <span className="text-xs font-medium" style={{ color: currentConfig.color }}>
-            当前: {currentConfig.label}
+            {t('monitor.aiTask.timelineView.current', 'Current: {{phase}}')
+              .replace('{{phase}}', t(currentConfig.labelKey, currentConfig.fallback))}
           </span>
           <span className="text-xs font-mono text-text-muted ml-auto">
             {formatDuration(elapsedSec * 1000)}
@@ -336,7 +344,7 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
             <Sparkline
               data={writeRateHistory}
               color="#22c55e"
-              label="写入"
+              label={t('monitor.aiTask.timelineView.write', 'Write')}
               unit="B/s"
             />
           )}
@@ -358,26 +366,26 @@ export const AIProgressTimeline = memo(function AIProgressTimeline({
       {stats.total > 0 && (
         <div className="mt-3 pt-3 border-t border-surface-700 flex items-center gap-4 flex-wrap text-xs text-text-muted">
           <span>
-            总计: <span className="font-mono text-text-secondary">{formatDuration(stats.total * 1000)}</span>
+            {t('monitor.aiTask.timelineView.total', 'Total')}: <span className="font-mono text-text-secondary">{formatDuration(stats.total * 1000)}</span>
           </span>
           {stats.thinking > 0 && (
             <span>
-              思考: <span className="font-mono text-blue-400">{formatDuration(stats.thinking * 1000)}</span>
+              {t('monitor.aiTask.timelineView.thinking', 'Thinking')}: <span className="font-mono text-blue-400">{formatDuration(stats.thinking * 1000)}</span>
             </span>
           )}
           {stats.coding > 0 && (
             <span>
-              编码: <span className="font-mono text-green-400">{formatDuration(stats.coding * 1000)}</span>
+              {t('monitor.aiTask.timelineView.coding', 'Coding')}: <span className="font-mono text-green-400">{formatDuration(stats.coding * 1000)}</span>
             </span>
           )}
           {stats.compiling > 0 && (
             <span>
-              编译: <span className="font-mono text-orange-400">{formatDuration(stats.compiling * 1000)}</span>
+              {t('monitor.aiTask.timelineView.compiling', 'Compiling')}: <span className="font-mono text-orange-400">{formatDuration(stats.compiling * 1000)}</span>
             </span>
           )}
           {stats.waiting > 0 && (
             <span>
-              等待: <span className="font-mono text-yellow-400">{formatDuration(stats.waiting * 1000)}</span>
+              {t('monitor.aiTask.timelineView.waiting', 'Waiting')}: <span className="font-mono text-yellow-400">{formatDuration(stats.waiting * 1000)}</span>
             </span>
           )}
         </div>

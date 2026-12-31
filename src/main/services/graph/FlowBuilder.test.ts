@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest'
 import { FlowBuilder, type FlowBuildSources } from './FlowBuilder'
 import { FlowEventCollector } from './FlowEventCollector'
 import type { FlowNode } from '@shared/schemas/flow'
+import type { AuditEntry } from '../AuditLogger'
+import { createPortTopologyScopeTargetId } from '@shared/topology/scope'
+import type { PortDetailTarget } from '@shared/schemas/r8-runtime'
 
 function buildOverflowSources(count: number): FlowBuildSources {
   const startedAt = 1_713_830_400_000
@@ -78,5 +81,60 @@ describe('FlowBuilder spec-26 window overflow', () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('matches an exact port flow target without mixing same-number ports', () => {
+    const builder = new FlowBuilder()
+    const now = 1_713_830_400_000
+    const target: PortDetailTarget = {
+      kind: 'port',
+      port: 5173,
+      protocol: 'UDP',
+      localAddress: '0.0.0.0:5173',
+      owner: { kind: 'process', pid: 4321, processStartedAt: 2_000 }
+    }
+    const auditEntries: AuditEntry[] = [
+      { timestamp: new Date(now - 2).toISOString(), ts: now - 2, action: 'port:release', op: 'port:release', target: { ...target, protocol: 'TCP', owner: { kind: 'process', pid: 1234, processStartedAt: 1_000 } }, result: 'success', outcome: 'success' },
+      { timestamp: new Date(now - 1).toISOString(), ts: now - 1, action: 'port:inspect', op: 'port:inspect', target, result: 'success', outcome: 'success' }
+    ]
+
+    const snapshot = builder.build({
+      scope: 'port',
+      targetId: createPortTopologyScopeTargetId(target),
+      windowMs: 60_000,
+      toTs: now,
+      speed: 1,
+      filter: {}
+    }, { tasks: [], csvSessions: [], auditEntries })
+
+    expect(snapshot.nodes).toHaveLength(1)
+    expect(snapshot.nodes[0]?.label).toBe('port:inspect')
+  })
+
+  it('returns an empty explicit flow scope instead of unrelated global events', () => {
+    const builder = new FlowBuilder()
+    const now = 1_713_830_400_000
+    const target: PortDetailTarget = {
+      kind: 'port',
+      port: 5173,
+      protocol: 'UDP',
+      localAddress: '0.0.0.0:5173',
+      owner: { kind: 'process', pid: 4321, processStartedAt: 2_000 }
+    }
+
+    const snapshot = builder.build({
+      scope: 'port',
+      targetId: createPortTopologyScopeTargetId(target),
+      windowMs: 60_000,
+      toTs: now,
+      speed: 1,
+      filter: {}
+    }, {
+      tasks: [{ runId: 'run-1', taskId: 'unrelated', row: { id: 'unrelated', tool: 'codex' }, status: 'succeeded', attempts: 0, queuedAt: now - 1, startedAt: now - 1, endedAt: now }],
+      csvSessions: []
+    })
+
+    expect(snapshot.nodes).toEqual([])
+    expect(snapshot.stats.totalEvents).toBe(0)
   })
 })

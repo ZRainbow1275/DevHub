@@ -12,6 +12,7 @@ function instance(overrides: Partial<WatchdogInstance> = {}): WatchdogInstance {
   return {
     instanceId: 'collector-instance',
     pid: 4242,
+    processStartedAt: 1_700_000_000_000,
     alias: 'collector-alias',
     tool: 'codex',
     mode: 'lenient',
@@ -66,7 +67,26 @@ describe('WatchdogHeartbeatCollector', () => {
     const port = await listen(server)
     try {
       const now = Date.now()
-      const collector = new WatchdogHeartbeatCollector()
+      const collector = new WatchdogHeartbeatCollector({
+        processSource: {
+          async listProcesses(): Promise<ServiceResult<ProcessInfo[]>> {
+            return { success: true, data: [{
+              pid: 4242,
+              name: 'codex.exe',
+              command: 'codex',
+              cpu: 0,
+              memory: 0,
+              status: 'running',
+              startTime: 1_700_000_000_000,
+              startTimeReal: 1_700_000_000_000,
+              type: 'ai-tool'
+            }] }
+          },
+          async listNetworkPorts(): Promise<ServiceResult<PortInfo[]>> {
+            return { success: true, data: [] }
+          }
+        }
+      })
       const result = await collector.collect({
         now,
         instances: [instance({ enabledSources: ['marker-file', 'fs-activity', 'stdout', 'http-health'] })],
@@ -84,6 +104,7 @@ describe('WatchdogHeartbeatCollector', () => {
 
       expect(result.failures).toEqual([])
       expect(result.beats.map(beat => beat.source).sort()).toEqual(['fs-activity', 'http-health', 'marker-file', 'stdout'])
+      expect(result.beats.every(beat => beat.processStartedAt === 1_700_000_000_000)).toBe(true)
       expect(result.sourceCountByInstance['collector-instance']).toBe(4)
       expect(result.beats.find(beat => beat.source === 'http-health')?.detail).toMatchObject({ status: 204 })
     } finally {
@@ -105,6 +126,7 @@ describe('WatchdogHeartbeatCollector', () => {
             memory: 96,
             status: 'running',
             startTime: 1700000000000,
+            startTimeReal: 1700000000000,
             type: 'ai-tool'
           }]
         }
@@ -186,5 +208,79 @@ describe('WatchdogHeartbeatCollector', () => {
     expect(result.beats).toEqual([])
     expect(result.failures.map(failure => failure.source).sort()).toEqual(['cpu-pulse', 'etw', 'hung-window', 'network', 'window-title'])
     expect(result.failures.every(failure => failure.instanceId === 'collector-instance')).toBe(true)
+  })
+
+  it('rejects every heartbeat source when a reused PID has a different generation', async () => {
+    const processSource: WatchdogProcessSource = {
+      async listProcesses(): Promise<ServiceResult<ProcessInfo[]>> {
+        return { success: true, data: [{
+          pid: 4242,
+          name: 'replacement.exe',
+          command: 'replacement',
+          cpu: 50,
+          memory: 64,
+          status: 'running',
+          startTime: 1_800_000_000_000,
+          startTimeReal: 1_800_000_000_000,
+          type: 'other'
+        }] }
+      },
+      async listNetworkPorts(): Promise<ServiceResult<PortInfo[]>> {
+        return { success: true, data: [] }
+      }
+    }
+    const collector = new WatchdogHeartbeatCollector({ processSource })
+    const result = await collector.collect({
+      now: 1_900_000_000_000,
+      instances: [instance({ enabledSources: ['stdout'], processStartedAt: 1_700_000_000_000 })],
+      sourceConfigByInstanceId: {
+        'collector-instance': { lastStdoutAt: 1_900_000_000_000 }
+      }
+    })
+
+    expect(result.beats).toEqual([])
+    expect(result.sourceCountByInstance['collector-instance']).toBe(0)
+    expect(result.failures).toContainEqual(expect.objectContaining({ errorCode: 'E_STALE' }))
+  })
+
+  it('cross-checks a trusted cache verdict against the fresh process source generation', async () => {
+    const processSource: WatchdogProcessSource = {
+      async listProcesses(): Promise<ServiceResult<ProcessInfo[]>> {
+        return { success: true, data: [{
+          pid: 4242,
+          name: 'replacement.exe',
+          command: 'replacement',
+          cpu: 50,
+          memory: 64,
+          status: 'running',
+          startTime: 1_800_000_000_000,
+          startTimeReal: 1_800_000_000_000,
+          type: 'other'
+        }] }
+      },
+      async listNetworkPorts(): Promise<ServiceResult<PortInfo[]>> {
+        return { success: true, data: [] }
+      }
+    }
+    const collector = new WatchdogHeartbeatCollector({
+      processSource,
+      validateProcessIdentity: () => 'alive'
+    })
+
+    const result = await collector.collect({
+      now: 1_900_000_000_000,
+      instances: [instance({ enabledSources: ['stdout'] })],
+      sourceConfigByInstanceId: {
+        'collector-instance': { lastStdoutAt: 1_900_000_000_000 }
+      }
+    })
+
+    expect(result.beats).toEqual([])
+    expect(result.sourceCountByInstance['collector-instance']).toBe(0)
+    expect(result.failures).toContainEqual(expect.objectContaining({
+      instanceId: 'collector-instance',
+      processStartedAt: 1_700_000_000_000,
+      errorCode: 'E_STALE'
+    }))
   })
 })

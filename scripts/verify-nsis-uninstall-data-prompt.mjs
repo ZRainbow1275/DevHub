@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url'
 
 const projectRoot = dirname(dirname(fileURLToPath(import.meta.url)))
 const packageJsonPath = join(projectRoot, 'package.json')
-const installerPath = join(projectRoot, 'build', 'installer.nsh')
-const expectedIncludePath = 'build/installer.nsh'
+const installerPath = join(projectRoot, 'resources', 'installer.nsh')
+const expectedIncludePath = 'resources/installer.nsh'
 const expectedProductName = 'DevHub'
 
 function assertCondition(condition, message) {

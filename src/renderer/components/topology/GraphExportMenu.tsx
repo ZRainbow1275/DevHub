@@ -1,4 +1,5 @@
 import type { GraphExportFormat } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 
 interface GraphExportMenuProps {
   disabled: boolean
@@ -8,8 +9,9 @@ interface GraphExportMenuProps {
 const FORMATS: GraphExportFormat[] = ['mermaid', 'dot', 'svg', 'png']
 
 export function GraphExportMenu({ disabled, onExport }: GraphExportMenuProps) {
+  const { t } = useT()
   return (
-    <div className="flex flex-wrap items-center gap-1" aria-label="graph export menu">
+    <div className="flex flex-wrap items-center gap-1" aria-label={t('topology.exportMenu', 'Graph export menu')}>
       {FORMATS.map(format => (
         <button
           key={format}

@@ -32,8 +32,14 @@ function eventType(record: JsonRecord): CliOutputEvent['eventType'] {
 
 function payloadFrom(record: JsonRecord): CliOutputEvent['payload'] {
   const payload: Record<string, unknown> = {}
-  if (typeof record.step === 'number') payload.step = record.step
-  if (typeof record.total === 'number') payload.total = record.total
+  // source: 0602 code-review finding #4 — cliEventPayloadSchema.total is z.number().int().positive(), so
+  // copying a non-positive or non-integer `total` (e.g. an NDJSON frame `{"type":"progress","step":0,
+  // "total":0}`) made cliOutputEventSchema.parse THROW; parseLine's catch degraded that one line to a raw
+  // unknown event, losing the real frame. Mirror the LineBasedStrategy fix: only emit `total` when it is a
+  // positive integer; otherwise omit it (progressFrom already returns null when total<=0). `step` is
+  // schema-nonnegative so 0 is valid for it.
+  if (typeof record.step === 'number' && Number.isInteger(record.step) && record.step >= 0) payload.step = record.step
+  if (typeof record.total === 'number' && Number.isInteger(record.total) && record.total > 0) payload.total = record.total
   const rawType = record.type ?? record.event ?? record.kind
   if (typeof rawType === 'string' && rawType.trim()) payload.rawType = rawType
   return Object.keys(payload).length > 0 ? payload : undefined
@@ -44,7 +50,11 @@ function progressFrom(record: JsonRecord): number | null {
   if (typeof progress === 'number') return progress > 1 ? Math.min(progress / 100, 1) : Math.max(progress, 0)
   const step = record.step
   const total = record.total
-  if (typeof step === 'number' && typeof total === 'number' && total > 0) return Math.max(0, Math.min(step / total, 1))
+  // source: 0602 code-review finding #4 — only derive step/total progress when total is a positive
+  // integer (matches cliEventPayloadSchema.total); a 0 / negative / fractional total yields null.
+  if (typeof step === 'number' && typeof total === 'number' && Number.isInteger(total) && total > 0) {
+    return Math.max(0, Math.min(step / total, 1))
+  }
   return null
 }
 

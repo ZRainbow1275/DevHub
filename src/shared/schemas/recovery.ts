@@ -7,7 +7,10 @@ export const dirtyKindSchema = z.enum([
   'unsaved-store',
   'truncated-audit-log',
   'inconsistent-state-machine',
-  'sqlite-integrity-fail'
+  'sqlite-integrity-fail',
+  // source: 05-spec §5.5 / §8 ASSERT_TAB_CRASH_RECOVERY — after an unclean exit with TabSessions still
+  // in {launching,running}, startup actively offers to restore N sessions. Additive kind (R7-NO-DELETE).
+  'dirty-tab-sessions'
 ])
 
 export const dirtySeveritySchema = z.enum(['low', 'medium', 'high', 'critical'])

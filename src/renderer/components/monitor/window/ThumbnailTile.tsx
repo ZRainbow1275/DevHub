@@ -20,6 +20,8 @@ interface ThumbnailTileProps {
   height: number
   isSelected: boolean
   isChecked: boolean
+  exactTargetAvailable: boolean
+  exactActionUnavailableReason: string
   onSelectWindow: (hwnd: number) => void
   onToggleWindowSelection: (hwnd: number, gesture?: WindowSelectionGesture) => void
   onRunOperation: (kind: WindowOperationKind, windowInfo: WindowInfo) => void
@@ -35,6 +37,8 @@ export const ThumbnailTile = memo(function ThumbnailTile({
   height,
   isSelected,
   isChecked,
+  exactTargetAvailable,
+  exactActionUnavailableReason,
   onSelectWindow,
   onToggleWindowSelection,
   onRunOperation,
@@ -142,7 +146,7 @@ export const ThumbnailTile = memo(function ThumbnailTile({
           hwnd={entry.hwnd}
           desktopId={entry.desktopId}
           monitorId={entry.monitorId}
-          isOnCurrentDesktop={entry.desktopId === null}
+          isOnCurrentDesktop={entry.isOnCurrentDesktop}
         />
       </div>
       <div className="flex flex-1 flex-col gap-2 p-2">
@@ -178,7 +182,15 @@ export const ThumbnailTile = memo(function ThumbnailTile({
           <button type="button" className="btn-icon-sm" title="窗口截图" onClick={() => runOperation('screenshot')}>
             <DownloadIcon size={13} />
           </button>
-          <button type="button" className="btn-icon-sm text-error" title="关闭窗口" onClick={() => runOperation('close')}>
+          <button
+            type="button"
+            className="btn-icon-sm text-error disabled:cursor-not-allowed disabled:opacity-45"
+            title={exactTargetAvailable ? '关闭窗口' : exactActionUnavailableReason}
+            disabled={!exactTargetAvailable}
+            data-testid={`thumbnail-close-${entry.hwnd}`}
+            data-exact-action-state={exactTargetAvailable ? 'available' : 'unavailable'}
+            onClick={() => runOperation('close')}
+          >
             <CloseIcon size={13} />
           </button>
         </div>

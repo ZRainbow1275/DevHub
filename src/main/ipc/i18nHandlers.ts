@@ -11,6 +11,10 @@ import { LocaleStore } from '../services/LocaleStore'
 
 let localeStore: LocaleStore | null = null
 
+export function getCurrentLocale(): 'zh-CN' | 'en-US' {
+  return localeStore?.getLocale() ?? 'zh-CN'
+}
+
 export function setupI18nHandlers(store: LocaleStore = new LocaleStore()): void {
   cleanupI18nHandlers()
   localeStore = store

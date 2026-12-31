@@ -1,10 +1,12 @@
 import { useMemo } from 'react'
+import { useT } from '../../../hooks/useT'
 import { useScannerStore } from '../../../stores/scannerStore'
 import { EmptyWidgetState, MetricValue } from '../WidgetFrame'
 import type { DashboardWidgetProps } from '../WidgetRegistry'
 import { dashboardConfigBoolean, dashboardConfigNumber, parseDashboardWidgetConfig } from '../dashboard-widget-config'
 
 export default function WindowSummaryWidget({ item }: DashboardWidgetProps) {
+  const { t } = useT()
   const config = parseDashboardWidgetConfig(item.widgetId, item.config)
   const maxRows = dashboardConfigNumber(config, 'maxRows', 3)
   const visibleOnly = dashboardConfigBoolean(config, 'visibleOnly', true)
@@ -18,12 +20,12 @@ export default function WindowSummaryWidget({ item }: DashboardWidgetProps) {
   )
 
   return (
-    <div className="grid h-full grid-cols-2 gap-3">
-      <MetricValue label="窗口" value={summary.windowCount || windows.length} />
-      <MetricValue label="可见" tone="text-accent" value={visibleCount} />
-      <div className="col-span-2 min-h-0 overflow-hidden rounded-md border border-surface-700 bg-surface-950/50">
+    <div className="grid grid-cols-2 gap-3">
+      <MetricValue label={t('dashboard.metrics.windows')} value={summary.windowCount || windows.length} />
+      <MetricValue label={t('dashboard.metrics.visible')} tone="text-accent" value={visibleCount} />
+      <div className="col-span-2 rounded-md border border-surface-700 bg-surface-950/50">
         {topWindows.length === 0 ? (
-          <EmptyWidgetState message={`暂无可见窗口，最小化 ${minimizedCount}`} />
+          <EmptyWidgetState message={t('dashboard.empty.windows').replace('{{count}}', String(minimizedCount))} />
         ) : (
           <ul className="divide-y divide-surface-800 text-xs">
             {topWindows.map(windowInfo => (

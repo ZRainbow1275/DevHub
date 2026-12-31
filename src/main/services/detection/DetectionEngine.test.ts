@@ -89,7 +89,6 @@ describe('P4.2-b detection modules', () => {
     expect(deriveTaskState({
       task,
       completionScore: 0.85,
-      isCompilingAction: false,
       config: { completionThreshold: 0.8, idleThresholdMs: 5000 }
     })).toEqual({ state: 'running', markActivity: false })
   })
@@ -103,7 +102,9 @@ describe('P4.2-b detection modules', () => {
       isComplete: false,
       hasPrompt: false,
       isError: false,
-      isCompilingAction: false
+      isCompilingAction: false,
+      hasStrongActiveEvidence: true,
+      activePhase: 'thinking'
     })).toBe('initializing')
 
     expect(deriveMonitorState({
@@ -167,7 +168,71 @@ describe('P4.2-b detection modules', () => {
       hasPrompt: false,
       isError: false,
       isCompilingAction: false
-    })).not.toBe('stuck')
+    })).toBe('idle')
+  })
+
+  it('never classifies CPU-only activity as working', () => {
+    const now = Date.now()
+    const cpuOnlyTask = makeTask({
+      startTime: now - 60_000,
+      status: { state: 'running', lastActivity: now - 60_000 },
+      metrics: {
+        cpuHistory: [35, 42, 38, 41, 40],
+        outputLineCount: 0,
+        lastOutputTime: now - 60_000,
+        idleDuration: 60_000,
+        outputRate: 0
+      }
+    })
+
+    expect(deriveMonitorState({
+      task: cpuOnlyTask,
+      isComplete: false,
+      hasPrompt: false,
+      isError: false,
+      isCompilingAction: false,
+      hasStrongActiveEvidence: false
+    })).toBe('idle')
+
+    expect(deriveTaskState({
+      task: cpuOnlyTask,
+      completionScore: 0.2,
+      config: { completionThreshold: 0.8, idleThresholdMs: 5000 }
+    })).toEqual({ state: 'idle', markActivity: false })
+  })
+
+  it('classifies fresh parser or terminal-output evidence as working without requiring CPU', () => {
+    const now = Date.now()
+    const lowCpuTask = makeTask({
+      startTime: now - 60_000,
+      metrics: {
+        cpuHistory: [0, 0, 0, 0, 0],
+        outputLineCount: 4,
+        lastOutputTime: now,
+        idleDuration: 0,
+        outputRate: 200
+      }
+    })
+
+    expect(deriveMonitorState({
+      task: lowCpuTask,
+      isComplete: false,
+      hasPrompt: false,
+      isError: false,
+      isCompilingAction: false,
+      hasStrongActiveEvidence: true,
+      activePhase: 'thinking'
+    })).toBe('thinking')
+
+    expect(deriveMonitorState({
+      task: lowCpuTask,
+      isComplete: false,
+      hasPrompt: false,
+      isError: false,
+      isCompilingAction: false,
+      hasStrongActiveEvidence: true,
+      activePhase: 'working'
+    })).toBe('coding')
   })
 
   it('cancels confirmation when real activity resumes', () => {

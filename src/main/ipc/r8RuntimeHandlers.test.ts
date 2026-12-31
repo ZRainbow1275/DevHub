@@ -1,12 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 import { R8_IPC_CHANNELS } from '@shared/schemas/r8-runtime'
-import { resetRateLimits } from '../utils/rateLimiter'
+import { DEFAULT_SETTINGS } from '@shared/types'
+import { ENVIRONMENT_UPDATE_CHANNELS } from '@shared/schemas/environment-update'
+import { setupEnvironmentUpdateHandlers, cleanupEnvironmentUpdateHandlers } from './environmentUpdateHandlers'
+import { listRateLimitChannelRegistrations, resetRateLimits } from '../utils/rateLimiter'
 
-const { ipcMainMock } = vi.hoisted(() => ({
+const { ipcMainMock, pdhSessionConstructorMock } = vi.hoisted(() => ({
   ipcMainMock: {
     handle: vi.fn(),
     removeHandler: vi.fn()
-  }
+  },
+  pdhSessionConstructorMock: vi.fn()
 }))
 
 vi.mock('electron', () => ({
@@ -41,6 +46,42 @@ vi.mock('electron-store', () => {
 
   return { default: MemoryStore }
 })
+
+vi.mock('../services/monitor/PdhSession', () => ({
+  PdhSession: class {
+    constructor(options: unknown) {
+      pdhSessionConstructorMock(options)
+    }
+
+    start(): void {}
+    dispose(): void {}
+    requestSystemCpuTotal(): boolean { return false }
+    getSystemCpuTotal(): { available: boolean } { return { available: false } }
+    getSystemRates(): { availability: { disk: boolean; network: boolean; gpu: boolean } } {
+      return { availability: { disk: false, network: false, gpu: false } }
+    }
+  }
+}))
+
+vi.mock('../services/SystemProcessScanner', () => ({
+  SystemProcessScanner: class {
+    onUpdate(): void {}
+    onZombieDetected(): void {}
+    startAutoRefresh(): void {}
+    stopAutoRefresh(): void {}
+    setRefreshInterval(): void {}
+    setZombieThreshold(): void {}
+    setProcessNamePolicies(): void {}
+    setHistoryRetentionDays(): void {}
+    setScanMode(): void {}
+    getScanMode(): 'dev' { return 'dev' }
+    setDeepRowFields(): void {}
+    setPerProcRates(): void {}
+    setRateProvider(): void {}
+    getRateDegraded(): never[] { return [] }
+    getProcessHistoryBatch(): never[] { return [] }
+  }
+}))
 
 import { cleanupA11yHandlers, setupA11yHandlers } from './a11yHandlers'
 import { cleanupProcessHandlers, setupProcessHandlers } from './processHandlers'
@@ -83,7 +124,28 @@ function makeProcessScanner() {
   return {
     onUpdate: vi.fn(),
     onZombieDetected: vi.fn(),
-    stopAutoRefresh: vi.fn()
+    startAutoRefresh: vi.fn(),
+    stopAutoRefresh: vi.fn(),
+    setRefreshInterval: vi.fn(),
+    setZombieThreshold: vi.fn(),
+    setProcessNamePolicies: vi.fn(),
+    setHistoryRetentionDays: vi.fn(),
+    // source: 02-spec §5 — F2 scan-mode + deep-field + per-proc-rate setters on the real scanner.
+    setScanMode: vi.fn(),
+    getScanMode: vi.fn(() => 'dev'),
+    setDeepRowFields: vi.fn(),
+    setPerProcRates: vi.fn(),
+    // source: 02-spec §5.4/§5.5 — resident PDH rate provider wiring + degraded report.
+    setRateProvider: vi.fn(),
+    getRateDegraded: vi.fn(() => []),
+    getProcessHistoryBatch: vi.fn(() => [])
+  }
+}
+
+function makeAppStore() {
+  return {
+    getProjects: vi.fn(() => []),
+    getSettings: vi.fn(() => DEFAULT_SETTINGS)
   }
 }
 
@@ -116,18 +178,20 @@ function registerAllR8IpcOwners(): void {
   setupA11yHandlers(makeA11yService() as never)
   setupProcessHandlers(
     { webContents: { send: vi.fn() } } as never,
-    { getProjects: vi.fn(() => []) } as never,
+    makeAppStore() as never,
     { processScanner: makeProcessScanner(), portScanner: {} } as never
   )
   setupWindowHandlers(makeMainWindow() as never, makeWindowRuntime() as never)
+  setupEnvironmentUpdateHandlers({} as never, { authorizeSender: () => true })
 }
 
 describe('r8RuntimeHandlers', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    cleanupEnvironmentUpdateHandlers()
     cleanupA11yHandlers()
     cleanupProcessHandlers()
     cleanupWindowHandlers()
-    cleanupR8RuntimeHandlers()
+    await cleanupR8RuntimeHandlers()
     vi.clearAllMocks()
     resetRateLimits()
   })
@@ -147,6 +211,259 @@ describe('r8RuntimeHandlers', () => {
     expect(missing).toEqual([])
     expect(duplicates).toEqual([])
     expect(r8Registrations).toHaveLength(expected.length)
+  })
+
+  it('registers console IPC without eagerly starting the console bridge', async () => {
+    const startConsoleBridge = vi.fn()
+    const result = { available: true, koffiLoaded: true, bridgeMode: 'resident', checkedAt: 1 }
+    const consoleProbe = vi.fn(() => Promise.resolve(result))
+    setupR8RuntimeHandlers({ ...makeContractOnlyService(), startConsoleBridge, consoleProbe } as never)
+
+    expect(startConsoleBridge).not.toHaveBeenCalled()
+    expect(consoleProbe).not.toHaveBeenCalled()
+    const handler = ipcMainMock.handle.mock.calls.find(([channel]) => channel === 'console:probe')?.[1]
+    if (typeof handler !== 'function') throw new Error('Missing console:probe handler')
+
+    await expect(handler({})).resolves.toEqual(result)
+    expect(consoleProbe).toHaveBeenCalledOnce()
+  })
+
+  it('does not register or remove another module owned update handler in the R8 lifecycle', async () => {
+    setupR8RuntimeHandlers(makeContractOnlyService() as never)
+    const registered = ipcMainMock.handle.mock.calls.map(([name]) => name)
+    expect(registered).not.toEqual(expect.arrayContaining(Object.values(ENVIRONMENT_UPDATE_CHANNELS)))
+    expect(Object.values(ENVIRONMENT_UPDATE_CHANNELS).some(name => registered.includes(name))).toBe(false)
+    ipcMainMock.removeHandler.mockClear()
+    await cleanupR8RuntimeHandlers()
+    expect(Object.values(ENVIRONMENT_UPDATE_CHANNELS).some(name => ipcMainMock.removeHandler.mock.calls.some(([removed]) => removed === name))).toBe(false)
+  })
+
+  it('retries a synchronous runtime cleanup failure inside the production shutdown call', async () => {
+    const dispose = vi.fn()
+      .mockImplementationOnce(() => { throw new Error('E_MANAGED_TERMINAL_DISPOSE_UNRESOLVED') })
+      .mockResolvedValue(undefined)
+    setupR8RuntimeHandlers({
+      ...makeContractOnlyService(),
+      dispose
+    } as never)
+
+    await expect(cleanupR8RuntimeHandlers()).resolves.toBeUndefined()
+    expect(dispose).toHaveBeenCalledTimes(2)
+  })
+
+  it('bounds runtime cleanup retries and retains an unresolved service for a later shutdown pass', async () => {
+    const dispose = vi.fn()
+      .mockRejectedValueOnce(new Error('E_MANAGED_TERMINAL_DISPOSE_UNRESOLVED'))
+      .mockRejectedValueOnce(new Error('E_MANAGED_TERMINAL_DISPOSE_UNRESOLVED'))
+      .mockResolvedValue(undefined)
+    setupR8RuntimeHandlers({
+      ...makeContractOnlyService(),
+      dispose
+    } as never)
+
+    await expect(cleanupR8RuntimeHandlers()).rejects.toThrow('E_MANAGED_TERMINAL_DISPOSE_UNRESOLVED')
+    expect(dispose).toHaveBeenCalledTimes(2)
+    await expect(cleanupR8RuntimeHandlers()).resolves.toBeUndefined()
+    expect(dispose).toHaveBeenCalledTimes(3)
+  })
+
+  it('normalizes renderer identity pairs to persisted history hashes in one batch handler call', async () => {
+    const scanner = makeProcessScanner()
+    setupProcessHandlers(
+      makeMainWindow() as never,
+      makeAppStore() as never,
+      { processScanner: scanner, portScanner: {} } as never
+    )
+    const handler = ipcMainMock.handle.mock.calls
+      .find(([channel]) => channel === 'process:history-batch')?.[1]
+    expect(handler).toBeTypeOf('function')
+
+    await handler({}, {
+      keys: ['node.exe|d:/repo', 'A'.repeat(64)]
+    })
+
+    expect(scanner.getProcessHistoryBatch).toHaveBeenCalledWith([
+      createHash('sha256').update('node.exe|d:/repo').digest('hex'),
+      'a'.repeat(64)
+    ], [
+      'node.exe|d:/repo',
+      'A'.repeat(64)
+    ])
+  })
+
+  // Regression for finding #24: tab:recover was registered as an explicit handler but absent
+  // from the R8_IPC_CHANNELS contract, so cleanup never removed it and a re-init would throw a
+  // duplicate-registration error. Assert handler->contract coverage (no R8 handler escapes the
+  // contract) so the asymmetry is caught.
+  it('keeps every explicitly-registered tab handler inside the R8 IPC contract (handler->contract)', () => {
+    setupR8RuntimeHandlers(makeContractOnlyService() as never)
+
+    const contractChannels = new Set(R8_IPC_CHANNELS.map(definition => definition.channel))
+    const registeredTabChannels = ipcMainMock.handle.mock.calls
+      .map(([channel]) => String(channel))
+      .filter(channel => channel.startsWith('tab:'))
+    const escaped = registeredTabChannels.filter(channel => !contractChannels.has(channel))
+
+    expect(registeredTabChannels).toContain('tab:recover')
+    expect(escaped).toEqual([])
+  })
+
+  // Regression for finding #24: a re-init (setupR8RuntimeHandlers called twice) must NOT leave a
+  // stale tab:recover handler behind. Use a throw-on-double-register ipcMain to surface the real
+  // Electron 'Attempted to register a second handler' crash the production mock masks.
+  it('does not throw on tab:recover when handlers are torn down and re-registered', () => {
+    const live = new Map<string, unknown>()
+    ipcMainMock.handle.mockImplementation((channel: string, handler: unknown) => {
+      if (live.has(channel)) {
+        throw new Error(`Attempted to register a second handler for '${channel}'`)
+      }
+      live.set(channel, handler)
+    })
+    ipcMainMock.removeHandler.mockImplementation((channel: string) => {
+      live.delete(channel)
+    })
+
+    expect(() => {
+      setupR8RuntimeHandlers(makeContractOnlyService() as never)
+      setupR8RuntimeHandlers(makeContractOnlyService() as never)
+    }).not.toThrow()
+
+    expect(live.has('tab:recover')).toBe(true)
+  })
+
+  // U6 single-ownership of process:* lifecycle. The four F2 process channels live in the R8 contract
+  // list (so the preload contract + feature-flags whitelist recognise them) and in
+  // SPECIFIC_R8_RUNTIME_CHANNELS (so registerContractOnlyHandlers skips them), but their handler is owned
+  // by processHandlers. cleanupR8RuntimeHandlers must NOT removeHandler them; cleanupProcessHandlers must.
+  // Assert each is removed EXACTLY ONCE (by processHandlers) when both cleanups run.
+  it('removes process:* F2 channels exactly once (owned by processHandlers, not r8 cleanup)', () => {
+    const processOwned = ['process:set-mode', 'process:get-system-metrics', 'process:get-unified', 'process:load-deep']
+    registerAllR8IpcOwners()
+    ipcMainMock.removeHandler.mockClear()
+
+    // Both cleanups run during teardown order; r8 must not touch the process channels.
+    cleanupR8RuntimeHandlers()
+    const removedByR8 = ipcMainMock.removeHandler.mock.calls.map(([channel]) => String(channel))
+    for (const channel of processOwned) {
+      expect(removedByR8).not.toContain(channel)
+    }
+
+    cleanupProcessHandlers()
+    const allRemoved = ipcMainMock.removeHandler.mock.calls.map(([channel]) => String(channel))
+    for (const channel of processOwned) {
+      // removed exactly once across the full teardown (by processHandlers only).
+      expect(allRemoved.filter(c => c === channel)).toHaveLength(1)
+    }
+  })
+
+  it('isolates system-metrics polling by renderer sender', () => {
+    registerAllR8IpcOwners()
+
+    expect(listRateLimitChannelRegistrations().find(
+      registration => registration.channel === 'process:get-system-metrics'
+    )).toMatchObject({
+      rateClass: 'medium_query',
+      perSenderBucket: true
+    })
+  })
+
+  it('isolates popout bridge heartbeats by renderer sender', () => {
+    setupR8RuntimeHandlers(makeContractOnlyService() as never)
+
+    expect(listRateLimitChannelRegistrations().find(
+      registration => registration.channel === 'popout:bridge-message'
+    )).toMatchObject({
+      rateClass: 'high_freq_scan',
+      perSenderBucket: true
+    })
+  })
+
+  it('keeps managed terminal unsubscribe outside the shared burst quota', async () => {
+    const unsubscribeManagedTerminal = vi.fn(() => ({ ok: true }))
+    setupR8RuntimeHandlers({ unsubscribeManagedTerminal } as never)
+    const handler = ipcMainMock.handle.mock.calls.find(
+      ([channel]) => channel === 'terminal:managed-unsubscribe'
+    )?.[1]
+    const event = { sender: { id: 1703 } }
+    const input = { sessionId: '11111111-1111-4111-8111-111111111111' }
+
+    for (let index = 0; index < 10; index += 1) {
+      await handler?.(event, input)
+    }
+
+    expect(unsubscribeManagedTerminal).toHaveBeenCalledTimes(10)
+  })
+
+  it.skipIf(process.platform !== 'win32')('starts an owned PDH wildcard loop only when per-process rates are enabled', () => {
+    const setupOwnedScanner = (enabled: boolean): void => {
+      setupProcessHandlers(
+        makeMainWindow() as never,
+        makeAppStore() as never,
+        undefined,
+        {
+          getFeatureFlag: vi.fn((flag: string) => flag === 'R9.F2.perProcDiskNetGpu' ? enabled : true)
+        } as never
+      )
+    }
+
+    setupOwnedScanner(false)
+    expect(pdhSessionConstructorMock).not.toHaveBeenCalled()
+
+    cleanupProcessHandlers()
+    setupOwnedScanner(true)
+    expect(pdhSessionConstructorMock).toHaveBeenLastCalledWith({ sampleIntervalMs: 2000 })
+
+    cleanupProcessHandlers()
+    pdhSessionConstructorMock.mockClear()
+    setupProcessHandlers(
+      makeMainWindow() as never,
+      makeAppStore() as never,
+      { processScanner: makeProcessScanner(), portScanner: {} } as never,
+      {
+        getFeatureFlag: vi.fn((flag: string) => flag === 'R9.F2.perProcDiskNetGpu')
+      } as never
+    )
+    expect(pdhSessionConstructorMock).not.toHaveBeenCalled()
+  })
+
+  // U6 re-init safety: a throw-on-double-register ipcMain proves the single-ownership cleanup leaves the
+  // process channels registered by processHandlers cleanly removable and re-registrable without the
+  // Electron "second handler" crash, across a full r8 + process teardown/re-init cycle.
+  it('does not throw on process:* channels across r8 + process teardown and re-init', () => {
+    const live = new Map<string, unknown>()
+    ipcMainMock.handle.mockImplementation((channel: string, handler: unknown) => {
+      if (live.has(channel)) {
+        throw new Error(`Attempted to register a second handler for '${channel}'`)
+      }
+      live.set(channel, handler)
+    })
+    ipcMainMock.removeHandler.mockImplementation((channel: string) => {
+      live.delete(channel)
+    })
+
+    // Scope to the relevant ownership pair (r8 + process). Before the U6 fix, cleanupR8RuntimeHandlers
+    // removed the process:* channels then cleanupProcessHandlers removed them again (harmless), but the
+    // real risk is the inverse — if r8 ever registered them they would double-register. This asserts the
+    // clean teardown/re-init cycle for the process channels never throws.
+    const setupPair = (): void => {
+      setupR8RuntimeHandlers(makeContractOnlyService() as never)
+      setupProcessHandlers(
+        { webContents: { send: vi.fn() } } as never,
+        makeAppStore() as never,
+        { processScanner: makeProcessScanner(), portScanner: {} } as never
+      )
+    }
+
+    expect(() => {
+      setupPair()
+      cleanupR8RuntimeHandlers()
+      cleanupProcessHandlers()
+      setupPair()
+    }).not.toThrow()
+
+    // the process channels are alive again after re-init (processHandlers re-registered them).
+    expect(live.has('process:set-mode')).toBe(true)
+    expect(live.has('process:get-unified')).toBe(true)
   })
 
   it('routes contract-only fallback channels through the runtime service', () => {
@@ -282,18 +599,31 @@ describe('r8RuntimeHandlers', () => {
     const listDrawerLayouts = vi.fn(() => [])
     const morphDrawerToPopout = vi.fn(async () => ({ popoutId: 'popout-drawer' }))
     const morphPopoutToDrawer = vi.fn(() => ({ drawerState: { slot: 'bottom', open: true, contentId: 'observability', updatedAt: 1 } }))
-    const service = { getDrawerState, setDrawerState, saveDrawerLayout, loadDrawerLayout, listDrawerLayouts, morphDrawerToPopout, morphPopoutToDrawer } as never
+    const isTrustedRendererSender = vi.fn(() => true)
+    const isPopoutMutationSender = vi.fn(() => true)
+    const service = {
+      getDrawerState,
+      setDrawerState,
+      saveDrawerLayout,
+      loadDrawerLayout,
+      listDrawerLayouts,
+      morphDrawerToPopout,
+      morphPopoutToDrawer,
+      isTrustedRendererSender,
+      isPopoutMutationSender
+    } as never
 
     setupR8RuntimeHandlers(service)
 
     const handler = (channel: string) => ipcMainMock.handle.mock.calls.find(([registered]) => registered === channel)?.[1]
-    handler('drawer:get-state')?.({})
-    handler('drawer:set-state')?.({}, { slot: 'right', open: true })
-    handler('drawer:save-layout')?.({}, { name: 'debug' })
-    handler('drawer:load-layout')?.({}, { name: 'debug' })
-    handler('drawer:list-layouts')?.({})
-    await handler('drawer:morph-to-popout')?.({}, { slot: 'right', contentId: 'monitor.port-detail' })
-    handler('drawer:morph-from-popout')?.({}, { popoutId: 'popout-drawer', slot: 'bottom' })
+    const event = { sender: { id: 1701 } }
+    handler('drawer:get-state')?.(event)
+    handler('drawer:set-state')?.(event, { slot: 'right', open: true })
+    handler('drawer:save-layout')?.(event, { name: 'debug' })
+    handler('drawer:load-layout')?.(event, { name: 'debug' })
+    handler('drawer:list-layouts')?.(event)
+    await handler('drawer:morph-to-popout')?.(event, { slot: 'right', contentId: 'monitor.port-detail' })
+    handler('drawer:morph-from-popout')?.(event, { popoutId: 'popout-drawer', slot: 'bottom' })
 
     expect(getDrawerState).toHaveBeenCalledTimes(1)
     expect(setDrawerState).toHaveBeenCalledWith({ slot: 'right', open: true })
@@ -302,6 +632,52 @@ describe('r8RuntimeHandlers', () => {
     expect(listDrawerLayouts).toHaveBeenCalledTimes(1)
     expect(morphDrawerToPopout).toHaveBeenCalledWith({ slot: 'right', contentId: 'monitor.port-detail' })
     expect(morphPopoutToDrawer).toHaveBeenCalledWith({ popoutId: 'popout-drawer', slot: 'bottom' })
+    expect(isTrustedRendererSender).toHaveBeenCalledWith(1701)
+    expect(isPopoutMutationSender).toHaveBeenCalledWith('popout-drawer', 1701)
+  })
+
+  it('rejects exact drawer detail handoff from a foreign popout before mutation', () => {
+    const morphDrawerToPopout = vi.fn()
+    setupR8RuntimeHandlers({ isTrustedRendererSender: () => true, isMainRendererSender: () => false, morphDrawerToPopout } as never)
+    const handler = ipcMainMock.handle.mock.calls.find(([registered]) => registered === 'drawer:morph-to-popout')?.[1]
+    expect(() => handler({ sender: { id: 1705 } }, {
+      slot: 'right', contentId: 'monitor.process-detail', detailSelection: { target: { kind: 'process', pid: 4242, processStartedAt: 1_000 }, selectionRevision: 10 }
+    })).toThrow('E_FORBIDDEN')
+    expect(morphDrawerToPopout).not.toHaveBeenCalled()
+  })
+
+  it('rejects legacy port popout resolution from a non-main renderer', () => {
+    const openPortPopout = vi.fn()
+    setupR8RuntimeHandlers({
+      isTrustedRendererSender: vi.fn(() => true),
+      isMainRendererSender: vi.fn(() => false),
+      openPortPopout
+    } as never)
+    const handler = ipcMainMock.handle.mock.calls.find(([registered]) => registered === 'port:popout-open')?.[1]
+
+    expect(() => handler?.(
+      { sender: { id: 1705 } },
+      { port: 3000, pid: 1234, trigger: 'click', mode: 'floating' }
+    )).toThrow('E_FORBIDDEN:port popout sender')
+    expect(openPortPopout).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    'E_VALIDATION:drawer popout is missing canonical handoff state',
+    'E_VALIDATION:drawer slot does not match original handoff slot',
+    'E_VALIDATION:drawer target does not match canonical handoff content'
+  ])('propagates drawer return trust-boundary rejection without a fallback mutation: %s', async expectedError => {
+    const morphPopoutToDrawer = vi.fn().mockRejectedValue(new Error(expectedError))
+    const isPopoutMutationSender = vi.fn(() => true)
+    setupR8RuntimeHandlers({ morphPopoutToDrawer, isPopoutMutationSender } as never)
+    const handler = ipcMainMock.handle.mock.calls.find(([registered]) => registered === 'drawer:morph-from-popout')?.[1]
+    const input = { popoutId: 'popout-drawer', slot: 'bottom' }
+
+    await expect(handler({ sender: { id: 1701 } }, input)).rejects.toThrow(expectedError)
+
+    expect(isPopoutMutationSender).toHaveBeenCalledWith(input.popoutId, 1701)
+    expect(morphPopoutToDrawer).toHaveBeenCalledOnce()
+    expect(morphPopoutToDrawer).toHaveBeenCalledWith(input)
   })
 
   it('routes command URI resolution through an executable handler', () => {
@@ -608,25 +984,29 @@ describe('r8RuntimeHandlers', () => {
   it('routes CSV launch runner and session controls through executable handlers', async () => {
     const getCsvRunnerInfo = vi.fn(() => ({ available: true, version: '1.0.0', details: {} }))
     const launchCsv = vi.fn(() => ({ success: true }))
-    const pauseCsvSession = vi.fn(() => ({ success: true }))
-    const resumeCsvSession = vi.fn(() => ({ success: true }))
-    const abortCsvSession = vi.fn(() => ({ success: true }))
-    const service = { getCsvRunnerInfo, launchCsv, pauseCsvSession, resumeCsvSession, abortCsvSession } as never
+    const pauseCsvSessionForSender = vi.fn(() => ({ success: true }))
+    const resumeCsvSessionForSender = vi.fn(() => ({ success: true }))
+    const abortCsvSessionForSender = vi.fn(() => ({ success: true }))
+    const listCsvSessionsForSender = vi.fn(() => [])
+    const service = { getCsvRunnerInfo, launchCsv, pauseCsvSessionForSender, resumeCsvSessionForSender, abortCsvSessionForSender, listCsvSessionsForSender } as never
 
     setupR8RuntimeHandlers(service)
 
     const handler = (channel: string) => ipcMainMock.handle.mock.calls.find(([registered]) => registered === channel)?.[1]
+    const event = { sender: { id: 1701 } }
     await handler('csv:get-runner-info')?.({}, { kind: 'python' })
     await handler('csv:launch')?.({}, { csvPath: 'tasks.csv', runner: 'devhub', confirmedBy: 'vitest' })
-    await handler('csv:pause')?.({}, { sessionId: 'session-1', confirmedBy: 'vitest' })
-    await handler('csv:resume')?.({}, { sessionId: 'session-1', confirmedBy: 'vitest' })
-    await handler('csv:abort')?.({}, { sessionId: 'session-1', confirmedBy: 'vitest' })
+    await handler('csv:pause')?.(event, { sessionId: 'session-1', confirmedBy: 'vitest' })
+    await handler('csv:resume')?.(event, { sessionId: 'session-1', confirmedBy: 'vitest' })
+    await handler('csv:abort')?.(event, { sessionId: 'session-1', confirmedBy: 'vitest' })
+    await handler('csv:list-sessions')?.(event)
 
     expect(getCsvRunnerInfo).toHaveBeenCalledWith({ kind: 'python' })
     expect(launchCsv).toHaveBeenCalledWith({ csvPath: 'tasks.csv', runner: 'devhub', confirmedBy: 'vitest' })
-    expect(pauseCsvSession).toHaveBeenCalledWith({ sessionId: 'session-1', confirmedBy: 'vitest' })
-    expect(resumeCsvSession).toHaveBeenCalledWith({ sessionId: 'session-1', confirmedBy: 'vitest' })
-    expect(abortCsvSession).toHaveBeenCalledWith({ sessionId: 'session-1', confirmedBy: 'vitest' })
+    expect(pauseCsvSessionForSender).toHaveBeenCalledWith(1701, { sessionId: 'session-1', confirmedBy: 'vitest' })
+    expect(resumeCsvSessionForSender).toHaveBeenCalledWith(1701, { sessionId: 'session-1', confirmedBy: 'vitest' })
+    expect(abortCsvSessionForSender).toHaveBeenCalledWith(1701, { sessionId: 'session-1', confirmedBy: 'vitest' })
+    expect(listCsvSessionsForSender).toHaveBeenCalledWith(1701)
   })
 
   it('routes Gemini parser stat and rule reload channels through executable handlers', () => {
@@ -672,6 +1052,8 @@ describe('r8RuntimeHandlers', () => {
     const listMonitorPopouts = vi.fn(() => [])
     const returnMonitorPopoutToMain = vi.fn(() => ({ success: true }))
     const setMonitorPopoutLayoutPreference = vi.fn(() => ({ success: true }))
+    const isTrustedRendererSender = vi.fn(() => true)
+    const isPopoutMutationSender = vi.fn(() => true)
     const service = {
       openMonitorWindow,
       closeMonitorWindow,
@@ -682,22 +1064,25 @@ describe('r8RuntimeHandlers', () => {
       closeMonitorPopout,
       listMonitorPopouts,
       returnMonitorPopoutToMain,
-      setMonitorPopoutLayoutPreference
+      setMonitorPopoutLayoutPreference,
+      isTrustedRendererSender,
+      isPopoutMutationSender
     } as never
 
     setupR8RuntimeHandlers(service)
 
     const handler = (channel: string) => ipcMainMock.handle.mock.calls.find(([registered]) => registered === channel)?.[1]
-    await handler('monitor:open')?.({})
+    const trustedEvent = { sender: { id: 7 } }
+    await handler('monitor:open')?.(trustedEvent)
     handler('monitor:snapshot')?.({})
-    handler('monitor:set-window-prefs')?.({}, { alwaysOnTop: true, opacity: 0.7, bounds: { x: 1, y: 2, w: 320, h: 220 }, confirmedBy: 'vitest' })
-    handler('monitor:focus-instance')?.({}, { tool: 'claude', instanceId: 'claude-ipc' })
-    await handler('monitor:popout-open')?.({}, { tool: 'claude', layout: 'compact' })
-    handler('monitor:popout-close')?.({}, { popoutId: 'popout-1' })
+    handler('monitor:set-window-prefs')?.(trustedEvent, { alwaysOnTop: true, opacity: 0.7, bounds: { x: 1, y: 2, w: 320, h: 220 }, confirmedBy: 'vitest' })
+    handler('monitor:focus-instance')?.(trustedEvent, { tool: 'claude', instanceId: 'claude-ipc' })
+    await handler('monitor:popout-open')?.(trustedEvent, { tool: 'claude', layout: 'compact' })
+    handler('monitor:popout-close')?.(trustedEvent, { popoutId: 'popout-1' })
     handler('monitor:popout-list')?.({})
-    handler('monitor:popout-return-to-main')?.({}, { popoutId: 'popout-1' })
-    handler('monitor:popout-set-layout')?.({}, { popoutId: 'popout-1', layout: 'events-only' })
-    handler('monitor:close')?.({})
+    handler('monitor:popout-return-to-main')?.(trustedEvent, { popoutId: 'popout-1' })
+    handler('monitor:popout-set-layout')?.(trustedEvent, { popoutId: 'popout-1', layout: 'events-only' })
+    handler('monitor:close')?.(trustedEvent)
 
     expect(openMonitorWindow).toHaveBeenCalledTimes(1)
     expect(monitorSnapshot).toHaveBeenCalledTimes(1)
@@ -708,89 +1093,489 @@ describe('r8RuntimeHandlers', () => {
     expect(listMonitorPopouts).toHaveBeenCalledTimes(1)
     expect(returnMonitorPopoutToMain).toHaveBeenCalledWith({ popoutId: 'popout-1' })
     expect(setMonitorPopoutLayoutPreference).toHaveBeenCalledWith({ popoutId: 'popout-1', layout: 'events-only' })
+    expect(isPopoutMutationSender).toHaveBeenCalledTimes(3)
+    expect(isPopoutMutationSender).toHaveBeenNthCalledWith(1, 'popout-1', 7)
+    expect(isTrustedRendererSender).toHaveBeenCalledTimes(5)
+    expect(isTrustedRendererSender).toHaveBeenCalledWith(7)
     expect(closeMonitorWindow).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects untrusted renderer monitor window mutations before invoking runtime actions', () => {
+    const service = {
+      isTrustedRendererSender: vi.fn(() => false),
+      openMonitorWindow: vi.fn(),
+      closeMonitorWindow: vi.fn(),
+      setMonitorWindowPrefs: vi.fn(),
+      focusMonitorInstance: vi.fn(),
+      openMonitorPopout: vi.fn()
+    }
+    setupR8RuntimeHandlers(service as never)
+    const handler = (channel: string) => ipcMainMock.handle.mock.calls.find(([registered]) => registered === channel)?.[1]
+    const foreignEvent = { sender: { id: 88 } }
+    const cases = [
+      ['monitor:open', undefined],
+      ['monitor:close', undefined],
+      ['monitor:set-window-prefs', { alwaysOnTop: true, confirmedBy: 'vitest' }],
+      ['monitor:focus-instance', { tool: 'codex', instanceId: 'codex-1' }],
+      ['monitor:popout-open', { tool: 'codex', layout: 'compact' }]
+    ] as const
+
+    for (const [channel, input] of cases) {
+      expect(() => handler(channel)?.(foreignEvent, input)).toThrow('E_FORBIDDEN:popout renderer sender')
+    }
+    expect(service.openMonitorWindow).not.toHaveBeenCalled()
+    expect(service.closeMonitorWindow).not.toHaveBeenCalled()
+    expect(service.setMonitorWindowPrefs).not.toHaveBeenCalled()
+    expect(service.focusMonitorInstance).not.toHaveBeenCalled()
+    expect(service.openMonitorPopout).not.toHaveBeenCalled()
+  })
+
+  it('rejects sibling monitor popout mutation senders before invoking the target action', () => {
+    const closeMonitorPopout = vi.fn()
+    const returnMonitorPopoutToMain = vi.fn()
+    const setMonitorPopoutLayoutPreference = vi.fn()
+    const service = {
+      isPopoutMutationSender: vi.fn(() => false),
+      closeMonitorPopout,
+      returnMonitorPopoutToMain,
+      setMonitorPopoutLayoutPreference
+    } as never
+    setupR8RuntimeHandlers(service)
+    const handler = (channel: string) => ipcMainMock.handle.mock.calls.find(([registered]) => registered === channel)?.[1]
+
+    expect(() => handler('monitor:popout-close')?.({ sender: { id: 88 } }, { popoutId: 'popout-victim' }))
+      .toThrow('E_FORBIDDEN:popout mutation sender')
+    expect(() => handler('monitor:popout-return-to-main')?.({ sender: { id: 88 } }, { popoutId: 'popout-victim' }))
+      .toThrow('E_FORBIDDEN:popout mutation sender')
+    expect(() => handler('monitor:popout-set-layout')?.({ sender: { id: 88 } }, { popoutId: 'popout-victim', layout: 'events-only' }))
+      .toThrow('E_FORBIDDEN:popout mutation sender')
+    expect(closeMonitorPopout).not.toHaveBeenCalled()
+    expect(returnMonitorPopoutToMain).not.toHaveBeenCalled()
+    expect(setMonitorPopoutLayoutPreference).not.toHaveBeenCalled()
   })
 
   it('routes BrowserWindow popout lifecycle channels through executable handlers', async () => {
     const createPopout = vi.fn(async () => ({ windowId: 'popout-1' }))
     const closePopout = vi.fn(() => ({ success: true }))
-    const listPopouts = vi.fn(() => [])
+    const listPopoutsForSender = vi.fn(() => [])
+    const getPopoutSelfContext = vi.fn((senderId: number) => ({ windowId: 'popout-1', senderId }))
     const openPortPopout = vi.fn(async () => ({ success: true, popoutId: 'popout-port-1' }))
     const closePortPopout = vi.fn(() => ({ success: true, popoutId: 'popout-port-1' }))
-    const listPortPopouts = vi.fn(() => ({ success: true, popouts: [] }))
+    const listPortPopoutsForSender = vi.fn(() => ({ success: true, popouts: [] }))
     const getPortPopoutPosition = vi.fn(() => ({ success: true, port: 3000, position: { x: 24, y: 48 }, size: { width: 320, height: 240 }, updatedAt: 1 }))
     const savePortPopoutPosition = vi.fn(() => ({ success: true, port: 3000, position: { x: 24, y: 48 }, size: { width: 320, height: 240 }, updatedAt: 1 }))
     const pinPortPopout = vi.fn(() => ({ success: true, popoutId: 'popout-port-1', pinned: true }))
     const batchPortPopouts = vi.fn(() => ({ success: true, results: [] }))
     const syncPortPopout = vi.fn(() => ({ success: true, popoutId: 'popout-port-1', key: 'selection', sentWindowIds: [] }))
-    const demotePortPopout = vi.fn(async () => ({ success: true, popoutId: 'popout-port-1', floatingId: 'popout-port-floating' }))
     const pinPopout = vi.fn(() => ({ windowId: 'popout-1', pinned: true }))
+    const controlPopoutWindow = vi.fn(() => ({ success: true, windowId: 'popout-1', action: 'minimize', maximized: false }))
+    const isTrustedRendererSender = vi.fn(() => true)
+    const isMainRendererSender = vi.fn(() => true)
+    const isPopoutMutationSender = vi.fn(() => true)
+    const isPopoutBridgeSender = vi.fn(() => true)
+    const isPopoutContentReadySender = vi.fn(() => true)
     const handlePopoutBridgeMessage = vi.fn(() => ({ success: true, windowId: 'popout-1', heartbeatAt: 1000, bridgeState: 'connected' }))
     const savePopoutBounds = vi.fn(() => ({ success: true }))
     const movePopoutToMonitor = vi.fn(() => ({ success: true }))
-    const promotePopoutFromFloating = vi.fn(async () => ({ success: true, browserPopoutId: 'popout-2' }))
-    const demotePopout = vi.fn(async () => ({ success: true, floatingId: 'popout-3' }))
     const service = {
       createPopout,
       closePopout,
-      listPopouts,
+      listPopoutsForSender,
+      getPopoutSelfContext,
       openPortPopout,
       closePortPopout,
-      listPortPopouts,
+      listPortPopoutsForSender,
       getPortPopoutPosition,
       savePortPopoutPosition,
       pinPortPopout,
       batchPortPopouts,
       syncPortPopout,
-      demotePortPopout,
+      isTrustedRendererSender,
+      isMainRendererSender,
+      isPopoutMutationSender,
+      isPopoutBridgeSender,
+      isPopoutContentReadySender,
       handlePopoutBridgeMessage,
+      controlPopoutWindow,
       pinPopout,
       savePopoutBounds,
-      movePopoutToMonitor,
-      promotePopoutFromFloating,
-      demotePopout
+      movePopoutToMonitor
     } as never
 
     setupR8RuntimeHandlers(service)
 
     const handler = (channel: string) => ipcMainMock.handle.mock.calls.find(([registered]) => registered === channel)?.[1]
-    await handler('popout:create')?.({}, { surface: 'port', targetId: 3000, mode: 'browserwindow' })
-    handler('popout:close')?.({}, { windowId: 'popout-1' })
-    handler('popout:list')?.({})
-    await handler('port:popout-open')?.({}, { port: 3000, pid: 1234, trigger: 'click', mode: 'browserwindow' })
-    handler('port:popout-close')?.({}, { popoutId: 'popout-port-1', reason: 'user' })
-    handler('port:popout-list')?.({})
+    const event = { sender: { id: 1701 } }
+    await handler('popout:create')?.(event, { surface: 'port', targetId: 3000, mode: 'browserwindow' })
+    handler('popout:close')?.(event, { windowId: 'popout-1' })
+    handler('popout:window-control')?.(event, { windowId: 'popout-1', action: 'minimize' })
+    handler('popout:list')?.(event)
+    handler('popout:get-self-context')?.(event, { popoutId: 'untrusted-sibling-id' })
+    await handler('port:popout-open')?.(event, { port: 3000, pid: 1234, trigger: 'click', mode: 'browserwindow' })
+    handler('port:popout-close')?.(event, { popoutId: 'popout-port-1', reason: 'user' })
+    handler('port:popout-list')?.(event)
     handler('port:popout-position-get')?.({}, { port: 3000 })
-    handler('port:popout-position-save')?.({}, { port: 3000, position: { x: 24, y: 48 }, size: { width: 320, height: 240 } })
-    handler('port:popout-pin')?.({}, { popoutId: 'popout-port-1', pinned: true })
-    handler('port:popout-batch')?.({}, { confirmedBy: 'vitest', operations: [{ popoutId: 'popout-port-1', action: 'pin' }] })
-    handler('port:popout-sync')?.({}, { popoutId: 'popout-port-1', key: 'selection', value: { port: 3000 } })
-    await handler('port:popout-demote')?.({}, { popoutId: 'popout-port-1' })
-    handler('popout:bridge-message')?.({}, { windowId: 'popout-1', type: 'heartbeat', at: 1000 })
-    handler('popout:pin')?.({}, { windowId: 'popout-1', pinned: true })
-    handler('popout:save-bounds')?.({}, { windowId: 'popout-1', bounds: { x: 1, y: 2, width: 320, height: 240 } })
-    handler('popout:move-to-monitor')?.({}, { windowId: 'popout-1', monitorIndex: 1 })
-    await handler('popout:promote-from-floating')?.({}, { floatingId: 'floating-1', alwaysOnTop: true })
-    await handler('popout:demote')?.({}, { windowId: 'popout-2' })
+    handler('port:popout-position-save')?.(event, { port: 3000, position: { x: 24, y: 48 }, size: { width: 320, height: 240 } })
+    handler('port:popout-pin')?.(event, { popoutId: 'popout-port-1', pinned: true })
+    handler('port:popout-batch')?.(event, { confirmedBy: 'vitest', operations: [{ popoutId: 'popout-port-1', action: 'pin' }] })
+    handler('port:popout-sync')?.(event, { popoutId: 'popout-port-1', key: 'selection', value: { port: 3000 } })
+    handler('popout:bridge-message')?.(event, { windowId: 'popout-1', type: 'heartbeat', at: 1000 })
+    handler('popout:pin')?.(event, { windowId: 'popout-1', pinned: true })
+    handler('popout:save-bounds')?.(event, { windowId: 'popout-1', bounds: { x: 1, y: 2, width: 320, height: 240 } })
+    handler('popout:move-to-monitor')?.(event, { windowId: 'popout-1', monitorIndex: 1 })
 
-    expect(createPopout).toHaveBeenCalledWith({ surface: 'port', targetId: 3000, mode: 'browserwindow' })
+    expect(createPopout).toHaveBeenCalledWith({
+      surface: 'port',
+      targetId: 3000,
+      mode: 'browserwindow',
+      route: '/monitor',
+      awaitContentReady: false
+    }, 1701, true)
     expect(closePopout).toHaveBeenCalledWith({ windowId: 'popout-1' })
-    expect(listPopouts).toHaveBeenCalledTimes(1)
+    expect(controlPopoutWindow).toHaveBeenCalledWith({ windowId: 'popout-1', action: 'minimize' })
+    expect(listPopoutsForSender).toHaveBeenCalledWith(1701)
+    expect(getPopoutSelfContext).toHaveBeenCalledWith(1701)
     expect(openPortPopout).toHaveBeenCalledWith({ port: 3000, pid: 1234, trigger: 'click', mode: 'browserwindow' })
     expect(closePortPopout).toHaveBeenCalledWith({ popoutId: 'popout-port-1', reason: 'user' })
-    expect(listPortPopouts).toHaveBeenCalledTimes(1)
+    expect(listPortPopoutsForSender).toHaveBeenCalledWith(1701)
     expect(getPortPopoutPosition).toHaveBeenCalledWith({ port: 3000 })
     expect(savePortPopoutPosition).toHaveBeenCalledWith({ port: 3000, position: { x: 24, y: 48 }, size: { width: 320, height: 240 } })
     expect(pinPortPopout).toHaveBeenCalledWith({ popoutId: 'popout-port-1', pinned: true })
     expect(batchPortPopouts).toHaveBeenCalledWith({ confirmedBy: 'vitest', operations: [{ popoutId: 'popout-port-1', action: 'pin' }] })
     expect(syncPortPopout).toHaveBeenCalledWith({ popoutId: 'popout-port-1', key: 'selection', value: { port: 3000 } })
-    expect(demotePortPopout).toHaveBeenCalledWith({ popoutId: 'popout-port-1' })
-    expect(handlePopoutBridgeMessage).toHaveBeenCalledWith({ windowId: 'popout-1', type: 'heartbeat', at: 1000 })
+    expect(isTrustedRendererSender).toHaveBeenCalledWith(1701)
+    expect(isMainRendererSender).toHaveBeenCalledWith(1701)
+    expect(isPopoutMutationSender).toHaveBeenCalledWith('popout-1', 1701)
+    expect(isPopoutBridgeSender).toHaveBeenCalledWith('popout-1', 1701)
+    expect(handlePopoutBridgeMessage).toHaveBeenCalledWith({ windowId: 'popout-1', type: 'heartbeat', at: 1000 }, 1701)
     expect(pinPopout).toHaveBeenCalledWith({ windowId: 'popout-1', pinned: true })
     expect(savePopoutBounds).toHaveBeenCalledWith({ windowId: 'popout-1', bounds: { x: 1, y: 2, width: 320, height: 240 } })
     expect(movePopoutToMonitor).toHaveBeenCalledWith({ windowId: 'popout-1', monitorIndex: 1 })
-    expect(promotePopoutFromFloating).toHaveBeenCalledWith({ floatingId: 'floating-1', alwaysOnTop: true })
-    expect(demotePopout).toHaveBeenCalledWith({ windowId: 'popout-2' })
+  })
+
+  it('rejects retired local floating requests and does not register demotion channels', () => {
+    const createPopout = vi.fn()
+    const openPortPopout = vi.fn()
+    const setDrawerState = vi.fn()
+    setupR8RuntimeHandlers({
+      createPopout,
+      openPortPopout,
+      setDrawerState,
+      isTrustedRendererSender: vi.fn(() => true),
+      isMainRendererSender: vi.fn(() => true)
+    } as never)
+    const handler = (channel: string) => ipcMainMock.handle.mock.calls
+      .find(([registered]) => registered === channel)?.[1]
+    const event = { sender: { id: 1701 } }
+
+    expect(() => handler('popout:create')?.(event, {
+      surface: 'port',
+      targetId: 3000,
+      mode: 'floating'
+    })).toThrow('E_FEATURE_RETIRED:local floating popouts')
+    expect(() => handler('port:popout-open')?.(event, {
+      port: 3000,
+      pid: 1234,
+      trigger: 'api',
+      mode: 'floating'
+    })).toThrow('E_FEATURE_RETIRED:local floating popouts')
+    expect(() => handler('popout:create')?.(event, {
+      surface: 'port',
+      targetId: 'port:3000',
+      target: {
+        kind: 'port',
+        protocol: 'TCP',
+        localAddress: '127.0.0.1',
+        port: 3000,
+        owner: { kind: 'ownerless' }
+      },
+      mode: 'browserwindow',
+      handoffState: {
+        schemaVersion: 1,
+        kind: 'port-floating',
+        trigger: 'api',
+        minimized: false,
+        themeIsolated: false,
+        syncPolicy: { direction: 'both' }
+      }
+    })).toThrow('port-floating handoff is retired')
+    expect(() => handler('drawer:set-state')?.(event, {
+      slot: 'floating',
+      open: true,
+      contentId: 'monitor.port-detail'
+    })).toThrow('E_FEATURE_RETIRED:floating drawer slot')
+
+    expect(createPopout).not.toHaveBeenCalled()
+    expect(openPortPopout).not.toHaveBeenCalled()
+    expect(setDrawerState).not.toHaveBeenCalled()
+    expect(handler('port:popout-demote')).toBeUndefined()
+    expect(handler('popout:promote-from-floating')).toBeUndefined()
+    expect(handler('popout:demote')).toBeUndefined()
+  })
+
+  it.each([
+    { label: 'heartbeat', message: { windowId: 'popout-1', type: 'heartbeat', at: 1000 } },
+    {
+      label: 'content-ready',
+      message: {
+        windowId: 'popout-1',
+        type: 'content-ready',
+        transactionId: '11111111-1111-4111-8111-111111111111',
+        nonce: '22222222-2222-4222-8222-222222222222',
+        handoffRevision: 1,
+        handoffHash: 'a'.repeat(64),
+        paintedAt: 1000
+      }
+    }
+  ])('rejects a foreign popout $label from a different renderer sender', ({ message }) => {
+    const isPopoutBridgeSender = vi.fn(() => false)
+    const isPopoutContentReadySender = vi.fn(() => false)
+    const handlePopoutBridgeMessage = vi.fn()
+    setupR8RuntimeHandlers({ isPopoutBridgeSender, isPopoutContentReadySender, handlePopoutBridgeMessage } as never)
+
+    const handler = ipcMainMock.handle.mock.calls.find(([registered]) => registered === 'popout:bridge-message')?.[1]
+
+    expect(() => handler({ sender: { id: 1702 } }, message))
+      .toThrow('E_FORBIDDEN:popout bridge sender')
+    if (message.type === 'content-ready') {
+      expect(isPopoutContentReadySender).toHaveBeenCalledWith('popout-1', 1702)
+      expect(isPopoutBridgeSender).not.toHaveBeenCalled()
+    } else {
+      expect(isPopoutBridgeSender).toHaveBeenCalledWith('popout-1', 1702)
+      expect(isPopoutContentReadySender).not.toHaveBeenCalled()
+    }
+    expect(handlePopoutBridgeMessage).not.toHaveBeenCalled()
+  })
+
+  it('rejects main-only handoff coordination messages from every renderer sender', () => {
+    const handlePopoutBridgeMessage = vi.fn()
+    setupR8RuntimeHandlers({ handlePopoutBridgeMessage } as never)
+    const handler = ipcMainMock.handle.mock.calls.find(([registered]) => registered === 'popout:bridge-message')?.[1]
+    const base = {
+      windowId: 'popout-1',
+      transactionId: '11111111-1111-4111-8111-111111111111',
+      nonce: '22222222-2222-4222-8222-222222222222',
+      handoffRevision: 1,
+      handoffHash: 'a'.repeat(64)
+    }
+
+    for (const message of [
+      { ...base, type: 'handoff-rollback' },
+      { ...base, type: 'handoff-commit' },
+      {
+        ...base,
+        type: 'handoff-prepare',
+        target: {
+          kind: 'port',
+          protocol: 'TCP',
+          localAddress: '127.0.0.1',
+          port: 3000,
+          owner: { kind: 'ownerless' }
+        },
+        handoffState: {
+          schemaVersion: 1,
+          kind: 'port-floating',
+          trigger: 'api',
+          minimized: false,
+          themeIsolated: false,
+          syncPolicy: { direction: 'both' }
+        },
+        bounds: null,
+        pinned: false
+      }
+    ]) {
+      expect(() => handler({ sender: { id: 1702 } }, message))
+        .toThrow('E_FORBIDDEN:main-only popout bridge message')
+    }
+    expect(handlePopoutBridgeMessage).not.toHaveBeenCalled()
+  })
+
+  it('rejects foreign renderer mutations before any popout or drawer state changes', () => {
+    const isTrustedRendererSender = vi.fn(() => false)
+    const isMainRendererSender = vi.fn(() => false)
+    const isPopoutMutationSender = vi.fn(() => false)
+    const isPopoutBridgeSender = vi.fn(() => false)
+    const closePopout = vi.fn()
+    const controlPopoutWindow = vi.fn()
+    const pinPopout = vi.fn()
+    const savePopoutBounds = vi.fn()
+    const movePopoutToMonitor = vi.fn()
+    const morphPopoutToDrawer = vi.fn()
+    const handlePopoutBridgeMessage = vi.fn()
+    const createPopout = vi.fn()
+    setupR8RuntimeHandlers({
+      isTrustedRendererSender,
+      isMainRendererSender,
+      isPopoutMutationSender,
+      isPopoutBridgeSender,
+      closePopout,
+      controlPopoutWindow,
+      pinPopout,
+      savePopoutBounds,
+      movePopoutToMonitor,
+      morphPopoutToDrawer,
+      handlePopoutBridgeMessage,
+      createPopout
+    } as never)
+    const handler = (channel: string) => ipcMainMock.handle.mock.calls
+      .find(([registered]) => registered === channel)?.[1]
+    const foreignEvent = { sender: { id: 1702 } }
+
+    expect(() => handler('popout:create')?.(foreignEvent, {
+      surface: 'monitor',
+      targetId: 'r8-monitor',
+      mode: 'browserwindow'
+    })).toThrow('E_FORBIDDEN:popout renderer sender')
+
+    const mutationCases = [
+      ['popout:close', { windowId: 'popout-1' }],
+      ['popout:window-control', { windowId: 'popout-1', action: 'minimize' }],
+      ['popout:save-bounds', { windowId: 'popout-1', bounds: { x: 1, y: 2, width: 320, height: 240 } }],
+      ['popout:move-to-monitor', { windowId: 'popout-1', monitorIndex: 0 }],
+      ['drawer:morph-from-popout', { popoutId: 'popout-1', slot: 'right' }]
+    ] as const
+    for (const [channel, input] of mutationCases) {
+      expect(() => handler(channel)?.(foreignEvent, input))
+        .toThrow('E_FORBIDDEN:popout mutation sender')
+    }
+
+    for (const [channel, input] of [
+      ['popout:pin', { windowId: 'popout-1', pinned: true }],
+      ['popout:bridge-message', { windowId: 'popout-1', type: 'close-request' }]
+    ] as const) {
+      expect(() => handler(channel)?.(foreignEvent, input))
+        .toThrow('E_FORBIDDEN:popout owner sender')
+    }
+
+    expect(createPopout).not.toHaveBeenCalled()
+    expect(closePopout).not.toHaveBeenCalled()
+    expect(controlPopoutWindow).not.toHaveBeenCalled()
+    expect(pinPopout).not.toHaveBeenCalled()
+    expect(savePopoutBounds).not.toHaveBeenCalled()
+    expect(movePopoutToMonitor).not.toHaveBeenCalled()
+    expect(morphPopoutToDrawer).not.toHaveBeenCalled()
+    expect(handlePopoutBridgeMessage).not.toHaveBeenCalled()
+  })
+
+  it('rejects state-bearing mutations from a trusted sibling popout', () => {
+    const isTrustedRendererSender = vi.fn(() => true)
+    const isMainRendererSender = vi.fn(() => false)
+    const isPopoutMutationSender = vi.fn(() => true)
+    const isPopoutBridgeSender = vi.fn(() => false)
+    const batchPortPopouts = vi.fn()
+    const pinPortPopout = vi.fn()
+    const syncPortPopout = vi.fn()
+    const pinPopout = vi.fn()
+    const handlePopoutBridgeMessage = vi.fn()
+    setupR8RuntimeHandlers({
+      isTrustedRendererSender,
+      isMainRendererSender,
+      isPopoutMutationSender,
+      isPopoutBridgeSender,
+      batchPortPopouts,
+      pinPortPopout,
+      syncPortPopout,
+      pinPopout,
+      handlePopoutBridgeMessage
+    } as never)
+    const handler = (channel: string) => ipcMainMock.handle.mock.calls
+      .find(([registered]) => registered === channel)?.[1]
+    const siblingEvent = { sender: { id: 1704 } }
+
+    expect(() => handler('port:popout-batch')?.(siblingEvent, {
+      confirmedBy: 'vitest',
+      operations: [{ popoutId: 'popout-1', action: 'pin' }]
+    })).toThrow('E_FORBIDDEN:main renderer sender')
+
+    for (const [channel, input] of [
+      ['port:popout-pin', { popoutId: 'popout-1', pinned: true }],
+      ['port:popout-sync', { popoutId: 'popout-1', key: 'selection', value: { port: 3000 } }],
+      ['popout:pin', { windowId: 'popout-1', pinned: true }],
+      ['popout:bridge-message', { windowId: 'popout-1', type: 'sync', key: 'selection', value: { port: 3000 } }]
+    ] as const) {
+      expect(() => handler(channel)?.(siblingEvent, input))
+        .toThrow('E_FORBIDDEN:popout owner sender')
+    }
+
+    expect(batchPortPopouts).not.toHaveBeenCalled()
+    expect(pinPortPopout).not.toHaveBeenCalled()
+    expect(syncPortPopout).not.toHaveBeenCalled()
+    expect(pinPopout).not.toHaveBeenCalled()
+    expect(handlePopoutBridgeMessage).not.toHaveBeenCalled()
+  })
+
+  it('scopes managed terminal list, resume, and session operations to the invoking renderer', async () => {
+    const assertManagedTerminalSender = vi.fn()
+    const listManagedTerminalsForSender = vi.fn(() => ({ sessions: [], listedAt: 1 }))
+    const createManagedTerminalForSender = vi.fn(async () => ({ ok: true, available: true }))
+    const resumeCodexManagedTerminal = vi.fn(async () => ({ ok: true, available: true }))
+    const readManagedTerminal = vi.fn(() => ({ ok: true }))
+    setupR8RuntimeHandlers({
+      assertManagedTerminalSender,
+      listManagedTerminalsForSender,
+      createManagedTerminalForSender,
+      resumeCodexManagedTerminal,
+      readManagedTerminal
+    } as never)
+    const handler = (channel: string) => ipcMainMock.handle.mock.calls
+      .find(([registered]) => registered === channel)?.[1]
+    const event = { sender: { id: 1703 } }
+    const ownerTaskId = 'task-codex-owner'
+    const sessionId = '11111111-1111-4111-8111-111111111111'
+
+    await handler('terminal:managed-list')?.(event)
+    await handler('terminal:managed-create')?.(event, {
+      cwd: 'D:/work',
+      ownerTaskId,
+      toolType: 'codex',
+      shell: 'default',
+      cols: 100,
+      rows: 30,
+      confirmedBy: 'vitest'
+    })
+    await handler('terminal:managed-resume-codex')?.(event, {
+      ownerTaskId,
+      cols: 100,
+      rows: 30,
+      confirmedBy: 'vitest'
+    })
+    await handler('terminal:managed-read')?.(event, { sessionId, maxChars: 1000 })
+
+    expect(listManagedTerminalsForSender).toHaveBeenCalledWith(1703)
+    expect(createManagedTerminalForSender).toHaveBeenCalledWith(1703, expect.objectContaining({
+      ownerTaskId,
+      cwd: 'D:/work'
+    }))
+    expect(assertManagedTerminalSender).toHaveBeenNthCalledWith(1, 1703, { ownerTaskId })
+    expect(assertManagedTerminalSender).toHaveBeenNthCalledWith(2, 1703, { sessionId })
+    expect(resumeCodexManagedTerminal).toHaveBeenCalledWith(expect.objectContaining({ ownerTaskId }))
+    expect(readManagedTerminal).toHaveBeenCalledWith({ sessionId, maxChars: 1000 })
+  })
+
+  it('passes console tail reads through the invoking renderer scope', async () => {
+    const consoleReadTailForSender = vi.fn(async () => ({ ok: true, pid: 4242, text: '' }))
+    setupR8RuntimeHandlers({ consoleReadTailForSender } as never)
+    const handler = ipcMainMock.handle.mock.calls
+      .find(([registered]) => registered === 'console:read-tail')?.[1]
+
+    await handler?.({ sender: { id: 1703 } }, { pid: 4242, lines: 40, maxChars: 10_000 })
+
+    expect(consoleReadTailForSender).toHaveBeenCalledWith(1703, {
+      pid: 4242,
+      lines: 40,
+      maxChars: 10_000
+    })
+  })
+
+  it('passes CLI session reads through the invoking renderer scope', async () => {
+    const listCliSessionsForSender = vi.fn(() => [])
+    setupR8RuntimeHandlers({ listCliSessionsForSender } as never)
+    const handler = ipcMainMock.handle.mock.calls
+      .find(([registered]) => registered === 'cli:get-sessions')?.[1]
+
+    await handler?.({ sender: { id: 1703 } })
+
+    expect(listCliSessionsForSender).toHaveBeenCalledWith(1703)
   })
 
   it('routes skill library, builtin, and editor channels through executable handlers', async () => {

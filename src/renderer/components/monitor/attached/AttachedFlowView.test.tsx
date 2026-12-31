@@ -1,7 +1,13 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { I18nextProvider } from 'react-i18next'
 import type { FlowRequest, FlowSnapshot } from '@shared/schemas/r8-runtime'
+import i18n from '../../../i18n'
 import { AttachedFlowView } from './AttachedFlowView'
+
+vi.mock('../../../integrations', () => {
+  throw new Error('Flow animations must not load the full integrations barrel')
+})
 
 function makeFlowSnapshot(input: Partial<FlowRequest> = {}): FlowSnapshot {
   const toTs = 1713830400000
@@ -82,7 +88,8 @@ describe('AttachedFlowView spec-26 controls', () => {
     return vi.fn()
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en-US')
     attachedFlow.mockClear()
     exportFlow.mockClear()
     subscribeFlowEvents.mockClear()
@@ -95,11 +102,17 @@ describe('AttachedFlowView spec-26 controls', () => {
   })
 
   it('loads default 30min flow, controls speed, and exports mermaid sequence', async () => {
-    render(<AttachedFlowView scope={{ kind: 'process', targetId: 1234, depth: 3 }} />)
+    render(
+      <I18nextProvider i18n={i18n}>
+        <AttachedFlowView scope={{ kind: 'process', targetId: 1234, depth: 3 }} />
+      </I18nextProvider>
+    )
 
     await waitFor(() => expect(attachedFlow).toHaveBeenCalledWith(expect.objectContaining({ windowMs: 1800000, speed: 1 })))
     expect(screen.getByTestId('flow-window-menu').querySelector('[data-active="true"]')).toHaveTextContent('30min')
     expect(screen.getByTestId('flow-stats-badge')).toHaveTextContent('fail 1')
+    expect(screen.getByTestId('flow-time-cursor-control')).toHaveClass('min-w-0')
+    expect(screen.getByTestId('flow-time-cursor')).toHaveClass('min-w-0')
 
     fireEvent.click(screen.getByTestId('flow-speed-4'))
     await waitFor(() => expect(attachedFlow).toHaveBeenLastCalledWith(expect.objectContaining({ speed: 4 })))
@@ -141,7 +154,11 @@ describe('AttachedFlowView spec-26 controls', () => {
     attachedFlow.mockImplementation(async () => makeLargeFlowSnapshot(499, { speed: 0 }))
     const renderStartedAt = performance.now()
 
-    render(<AttachedFlowView scope={{ kind: 'process', targetId: 26026, depth: 3 }} />)
+    render(
+      <I18nextProvider i18n={i18n}>
+        <AttachedFlowView scope={{ kind: 'process', targetId: 26026, depth: 3 }} />
+      </I18nextProvider>
+    )
 
     await waitFor(() => expect(screen.getAllByTestId('flow-event-row')).toHaveLength(499))
     const renderMs = performance.now() - renderStartedAt

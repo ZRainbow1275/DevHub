@@ -30,7 +30,7 @@ let rateLimitObserver: ((channel: string) => void) | null = null
 
 export function withRateLimit<TArgs extends unknown[], TReturn>(
   channel: string,
-  limitOrClass: number | RateLimitClass,
+  limitOrClass: RateLimitSetting,
   handler: (...args: TArgs) => TReturn
 ): (...args: TArgs) => TReturn {
   const setting: RateLimitSetting = limitOrClass

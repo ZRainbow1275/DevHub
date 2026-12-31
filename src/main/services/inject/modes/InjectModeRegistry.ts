@@ -1,5 +1,6 @@
 import type { InjectMode } from '@shared/schemas/inject'
 import { ClipboardPasteMode } from './ClipboardPasteMode'
+import { ConsoleInputMode } from './ConsoleInputMode'
 import type { IInjectMode, InjectModeExecutionContext, InjectModeExecutionResult } from './IInjectMode'
 import { PtyMode } from './PtyMode'
 import { SendInputMode } from './SendInputMode'
@@ -9,7 +10,8 @@ const MODES: IInjectMode[] = [
   new SendInputMode(),
   new PtyMode(),
   new UiaMode(),
-  new ClipboardPasteMode()
+  new ClipboardPasteMode(),
+  new ConsoleInputMode()
 ]
 
 export class InjectModeRegistry {

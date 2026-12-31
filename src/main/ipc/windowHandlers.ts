@@ -1,7 +1,7 @@
 import { BrowserWindow, ipcMain } from 'electron'
-import { IPC_CHANNELS_EXT, WindowInfo, WindowGroup, WindowLayout, ServiceResult, ApplyLayoutIntent, ApplyLayoutResult, WindowLayoutSnapshot, TilePreset, MonitorInfo, WindowFavoriteRecord, WindowFavoriteToggleResult, WindowOpenDirectoryResult, WindowScreenshotResult } from '@shared/types-extended'
+import { randomUUID } from 'node:crypto'
+import { IPC_CHANNELS_EXT, WindowInfo, WindowGroup, WindowLayout, ServiceResult, WindowLayoutSnapshot, TilePreset, MonitorInfo, WindowFavoriteRecord, WindowScanResult } from '@shared/types-extended'
 import { WindowManager } from '../services/WindowManager'
-import { WindowBatchExecutor } from '../services/WindowBatchExecutor'
 import { ThumbnailService } from '../services/ThumbnailService'
 import { MonitorService } from '../services/MonitorService'
 import { VirtualDesktopService } from '../services/VirtualDesktopService'
@@ -9,15 +9,10 @@ import { WindowLayoutPresetStore } from '../services/WindowLayoutPresetStore'
 import { Win32ForegroundEventWatcher } from '../services/integrations/Win32ForegroundEventWatcher'
 import { auditLogger } from '../services/AuditLogger'
 import { ScannerRegistry } from '../services/runtime/ScannerRegistry'
-import { validateHwnd, validateString, validateHwndArray } from '../utils/validation'
+import { validateHwnd, validateString } from '../utils/validation'
 import { withRateLimit, RATE_LIMITS } from '../utils/rateLimiter'
 import { z } from 'zod'
 import {
-  windowBatchCancelResponseSchema,
-  windowBatchJobRequestSchema,
-  windowBatchRequestSchema,
-  windowBatchStartResponseSchema,
-  windowBatchUndoResponseSchema,
   thumbnailBatchRequestSchema,
   thumbnailBatchResponseSchema,
   thumbnailGroupsResponseSchema,
@@ -25,35 +20,31 @@ import {
   thumbnailViewportConfigResponseSchema,
   thumbnailWindowAliasRequestSchema,
   thumbnailWindowAliasResponseSchema,
-  type WindowBatchCancelResponse,
-  type WindowBatchStartResponse,
-  type WindowBatchUndoResponse,
   type ThumbnailBatchResponse,
   type ThumbnailGroupsResponse,
   type ThumbnailViewportConfigResponse,
   type ThumbnailWindowAliasResponse,
-  moveWindowToDesktopRequestSchema,
-  moveWindowToDesktopResponseSchema,
-  moveWindowToMonitorRequestSchema,
-  moveWindowToMonitorResponseSchema,
   r8MonitorsResponseSchema,
   virtualDesktopListResponseSchema,
   windowVdWatchPayloadSchema,
-  windowLayoutApplyRequestSchema,
-  windowLayoutApplyResponseSchema,
   windowLayoutListResponseSchema,
   windowLayoutSaveRequestSchema,
   windowLayoutSaveResponseSchema,
+  windowTargetResolutionRequestSchema,
+  windowTargetResolutionResultSchema,
+  windowExactOperationRequestSchema,
+  windowExactTargetSchema,
   windowVdInfoRequestSchema,
   windowVdInfoResponseSchema,
-  type MoveWindowToDesktopResponse,
-  type MoveWindowToMonitorResponse,
   type R8MonitorsResponse,
   type VirtualDesktopListResponse,
   type WindowVdWatchPayload,
-  type WindowLayoutApplyResponse,
   type WindowLayoutListResponse,
   type WindowLayoutSaveResponse,
+  type WindowTargetResolutionRequest,
+  type WindowTargetResolutionResult,
+  type WindowExactOperationData,
+  type WindowExactOperationRequest,
   type WindowVdInfoResponse
 } from '@shared/schemas/r8-runtime'
 import type { SharedMonitorRuntime } from './runtimeBundle'
@@ -62,15 +53,6 @@ import type { SharedMonitorRuntime } from './runtimeBundle'
 const hwndSchema = z.number().int().positive()
 const stringSchema = z.string().min(1).max(200)
 const hwndArraySchema = z.array(z.number().int().positive()).max(100)
-const opacitySchema = z.number().min(0).max(100)
-const titleSchema = z.string().trim().min(1).max(200)
-const coordinateSchema = z.number().finite()
-const windowRectSchema = z.object({
-  x: coordinateSchema,
-  y: coordinateSchema,
-  width: coordinateSchema,
-  height: coordinateSchema,
-})
 const tilePresetSchema = z.enum([
   'tile-2x2',
   'tile-3x3',
@@ -81,20 +63,12 @@ const tilePresetSchema = z.enum([
   'cascade',
   'stack-center'
 ])
-const applyLayoutIntentSchema = z.object({
-  preset: tilePresetSchema.optional(),
-  snapshotId: stringSchema.optional(),
-  customRects: z.array(z.object({ hwnd: hwndSchema, rect: windowRectSchema })).max(100).optional(),
-  hwnds: hwndArraySchema.optional(),
-  monitorId: z.number().int().optional(),
-  saveRestorePoint: z.boolean().optional(),
-})
 const saveSnapshotSchema = z.object({
   name: stringSchema,
   description: z.string().max(1000).optional(),
-  hwnds: hwndArraySchema,
-  monitorId: z.number().int().optional(),
-})
+  targets: z.array(windowExactTargetSchema).min(1).max(100),
+  monitorId: z.number().int().optional()
+}).strict()
 const updateSnapshotSchema = z.object({
   id: stringSchema,
   name: stringSchema.optional(),
@@ -105,13 +79,8 @@ const previewLayoutSchema = z.object({
   count: z.number().int().positive().max(100),
   monitorId: z.number().int().optional(),
 })
-const tileGroupSchema = z.object({
-  groupId: stringSchema,
-  preset: tilePresetSchema.default('tile-auto'),
-})
 
 let windowManager: WindowManager | null = null
-let windowBatchExecutor: WindowBatchExecutor | null = null
 let thumbnailService: ThumbnailService | null = null
 let monitorService: MonitorService | null = null
 let virtualDesktopService: VirtualDesktopService | null = null
@@ -121,7 +90,47 @@ let foregroundEventWatcher: Win32ForegroundEventWatcher | null = null
 let foregroundDesktopId: string | null = null
 let foregroundVdWatchInFlight = false
 let ownsWindowManager = false
-const topmostWindowState = new Set<number>()
+const topmostWindowState = new Map<number, number>()
+
+interface WindowDetailIdentityResolver {
+  resolveWindowDetailTarget: (
+    input: WindowTargetResolutionRequest
+  ) => WindowTargetResolutionResult | Promise<WindowTargetResolutionResult>
+  isWindowTargetGenerationCurrent?: (input: WindowTargetResolutionRequest) => boolean
+  isWindowDetailSender?: (senderId: number, target: WindowExactOperationRequest['target']) => boolean
+  isWindowInventorySender?: (senderId: number) => boolean
+}
+
+function sameWindowTarget(
+  left: WindowExactOperationRequest['target'],
+  right: WindowExactOperationRequest['target']
+): boolean {
+  return left.hwnd === right.hwnd
+    && left.ownerPid === right.ownerPid
+    && left.ownerProcessStartedAt === right.ownerProcessStartedAt
+    && left.fingerprintHash === right.fingerprintHash
+    && left.windowLeaseId === right.windowLeaseId
+}
+
+function isCurrentTopmostWindow(hwnd: number): boolean {
+  const leaseId = topmostWindowState.get(hwnd)
+  if (leaseId === undefined) return false
+  const currentLeaseId = windowManager?.getCachedWindows().find(window => window.hwnd === hwnd)?.windowLeaseId
+  if (currentLeaseId === leaseId) return true
+  topmostWindowState.delete(hwnd)
+  return false
+}
+
+function assertWindowDetailSender(
+  mainWindow: BrowserWindow,
+  resolver: WindowDetailIdentityResolver | undefined,
+  senderId: number,
+  target: WindowExactOperationRequest['target']
+): void {
+  if (mainWindow.webContents.id === senderId) return
+  if (resolver?.isWindowDetailSender?.(senderId, target)) return
+  throw Object.assign(new Error('E_PERMISSION:sender is not authorized for this window detail target'), { code: 'E_PERMISSION' })
+}
 
 function auditServiceResult<T extends ServiceResult<unknown>>(
   action: string,
@@ -129,16 +138,6 @@ function auditServiceResult<T extends ServiceResult<unknown>>(
   result: T
 ): T {
   auditLogger.log(action, target, result.success ? 'success' : 'error', result.error)
-  return result
-}
-
-function auditApplyLayoutResult<T extends ApplyLayoutResult>(
-  action: string,
-  target: Record<string, unknown>,
-  result: T
-): T {
-  const failure = result.failed[0]
-  auditLogger.log(action, target, result.ok ? 'success' : 'error', failure?.message ?? failure?.error)
   return result
 }
 
@@ -150,14 +149,6 @@ function auditBooleanResult(action: string, target: Record<string, unknown>, res
 function auditNullableResult<T>(action: string, target: Record<string, unknown>, result: T | null, failureReason: string): T | null {
   auditLogger.log(action, target, result ? 'success' : 'error', result ? undefined : failureReason)
   return result
-}
-
-function buildTitleAuditTarget(hwnd: number, title: string): Record<string, unknown> {
-  return {
-    hwnd,
-    newTitleLength: title.length,
-    newTitlePreview: title.slice(0, 80)
-  }
 }
 
 function resolveMonitorIdForWindow(windowInfo: WindowInfo, monitors: R8MonitorsResponse['monitors']): number {
@@ -247,30 +238,15 @@ async function emitForegroundDesktopChange(mainWindow: BrowserWindow, hwnd: numb
   }
 }
 
-export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: SharedMonitorRuntime): void {
+export function setupWindowHandlers(
+  _mainWindow: BrowserWindow,
+  runtime?: SharedMonitorRuntime,
+  windowDetailIdentityResolver?: WindowDetailIdentityResolver
+): void {
   const registeredWindowManager = ScannerRegistry.getInstance('window')
 
   windowManager = runtime?.windowManager ?? registeredWindowManager ?? new WindowManager()
   ownsWindowManager = !runtime?.windowManager && !registeredWindowManager
-  windowBatchExecutor = new WindowBatchExecutor(
-    windowManager,
-    progress => {
-      if (!_mainWindow.isDestroyed()) {
-        _mainWindow.webContents.send('window:batch-progress', progress)
-      }
-    },
-    {
-      aliasManager: runtime?.aliasManager,
-      moveToDesktop: (hwnd, desktopId) => {
-        if (!virtualDesktopService) return Promise.resolve({ success: false, error: 'E_NOT_READY: Virtual desktop service not initialized' })
-        return virtualDesktopService.moveWindowToDesktop({ hwnd, desktopId, confirmedBy: 'window-batch' })
-      },
-      updateTopmostState: (hwnd, topmost) => {
-        if (topmost) topmostWindowState.add(hwnd)
-        else topmostWindowState.delete(hwnd)
-      }
-    }
-  )
   monitorService = new MonitorService()
   virtualDesktopService = new VirtualDesktopService()
   monitorWatchUnsubscribe?.()
@@ -297,84 +273,215 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     virtualDesktopProvider: virtualDesktopService
   })
 
+  const verifyExactRendererTarget = async (
+    senderId: number,
+    target: WindowExactOperationRequest['target']
+  ) => {
+    assertWindowDetailSender(_mainWindow, windowDetailIdentityResolver, senderId, target)
+    const manager = windowManager
+    if (!manager || !windowDetailIdentityResolver) {
+      return { success: false as const, error: 'E_NOT_READY:exact window operation is unavailable' }
+    }
+    const exactVerification = await manager.verifyExactWindowTarget(target)
+    if (!exactVerification.success || !exactVerification.data) {
+      return { success: false as const, error: exactVerification.error ?? 'E_STALE:window identity changed' }
+    }
+    const candidate = exactVerification.data.window
+    const verifiedTarget = exactVerification.data.target
+    const verifyGeneration = (): boolean => {
+      if (windowDetailIdentityResolver.isWindowTargetGenerationCurrent) {
+        return windowDetailIdentityResolver.isWindowTargetGenerationCurrent({
+          window: candidate,
+          requestId: randomUUID(),
+          expectedTarget: target
+        })
+      }
+      const resolution = windowDetailIdentityResolver.resolveWindowDetailTarget({
+        window: candidate,
+        requestId: randomUUID(),
+        expectedTarget: target
+      })
+      if (resolution instanceof Promise) return false
+      return resolution.status === 'resolved' && sameWindowTarget(resolution.target, target)
+    }
+    const liveOwner = await manager.getWindowProcessId(target.hwnd)
+    if (!liveOwner.success || liveOwner.data !== target.ownerPid || !verifyGeneration()) {
+      return { success: false as const, error: 'E_STALE:window owner generation changed' }
+    }
+    return { success: true as const, data: { manager, candidate, verifiedTarget, verifyGeneration } }
+  }
+
   ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_SCAN, withRateLimit(
     IPC_CHANNELS_EXT.WINDOW_SCAN, RATE_LIMITS.SCAN,
-    async (_, includeSystemWindows?: boolean): Promise<ServiceResult<WindowInfo[]>> => {
+    async (_, includeSystemWindows?: boolean): Promise<WindowScanResult> => {
       if (!windowManager) return { success: false, data: [], error: 'Window manager not initialized' }
-      return windowManager.scanWindows(includeSystemWindows ?? false)
+      const result = await windowManager.scanWindows(includeSystemWindows ?? false)
+      if (!result.success || !Array.isArray(result.data) || !runtime?.scannerCache) return result
+      const ordinary = includeSystemWindows ? result.data.filter(row => !row.isSystemWindow) : result.data
+      const { windowRevision } = runtime.scannerCache.updateWindows(ordinary, 'manual')
+      return { ...result, windowRevision }
     }
   ))
 
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_FOCUS, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_FOCUS, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult> => {
-      const parsed = hwndSchema.safeParse(hwnd)
-      if (!parsed.success) return { success: false, error: 'Invalid hwnd: must be a positive integer' }
-      validateHwnd(hwnd)
-      if (!windowManager) return { success: false, error: 'Window manager not initialized' }
-      return windowManager.focusWindow(hwnd)
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_FOCUS_GROUP, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_FOCUS_GROUP, RATE_LIMITS.ACTION,
-    async (_, groupId: string): Promise<ServiceResult> => {
-      validateString(groupId, 'groupId')
-      if (!windowManager) return { success: false, error: 'Window manager not initialized' }
-      return windowManager.focusWindowGroup(groupId)
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_MOVE, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_MOVE, RATE_LIMITS.ACTION,
-    async (_, hwnd: number, x: number, y: number, width: number, height: number): Promise<ServiceResult> => {
-      const moveSchema = z.object({
-        hwnd: hwndSchema,
-        x: coordinateSchema,
-        y: coordinateSchema,
-        width: coordinateSchema,
-        height: coordinateSchema,
-      })
-      const parsed = moveSchema.safeParse({ hwnd, x, y, width, height })
-      if (!parsed.success) {
-        const issue = parsed.error.issues[0]
-        const error = `Invalid ${String(issue?.path[0] ?? 'input')}: must be a finite number`
-        auditLogger.log('window:move', { hwnd }, 'refused', error)
-        return { success: false, error }
+  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_RESOLVE_TARGET, withRateLimit(
+    IPC_CHANNELS_EXT.WINDOW_RESOLVE_TARGET, RATE_LIMITS.QUERY,
+    async (event, input: unknown): Promise<WindowTargetResolutionResult> => {
+      const request = windowTargetResolutionRequestSchema.parse(input)
+      if (event.sender.id !== _mainWindow.webContents.id) {
+        if (!request.expectedTarget) {
+          if (!windowDetailIdentityResolver?.isWindowInventorySender?.(event.sender.id)) {
+            throw Object.assign(new Error('E_PERMISSION:window target resolution requires the owned Window inventory surface'), { code: 'E_PERMISSION' })
+          }
+        } else {
+          assertWindowDetailSender(_mainWindow, windowDetailIdentityResolver, event.sender.id, request.expectedTarget)
+        }
       }
-      if (!windowManager) {
-        return auditServiceResult('window:move', { hwnd, rect: { x, y, width, height } }, { success: false, error: 'Window manager not initialized' })
+      return windowDetailIdentityResolver
+        ? windowDetailIdentityResolver.resolveWindowDetailTarget(request)
+        : windowTargetResolutionResultSchema.parse({
+            requestId: request.requestId,
+            observedAt: Date.now(),
+            status: 'scanner-not-ready',
+            target: null,
+            retryable: true
+          })
+    }
+  ))
+
+  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_EXECUTE_EXACT, withRateLimit(
+    IPC_CHANNELS_EXT.WINDOW_EXECUTE_EXACT, RATE_LIMITS.ACTION,
+    async (event, input: unknown): Promise<ServiceResult<WindowExactOperationData | undefined>> => {
+      let request: WindowExactOperationRequest | null = null
+      try {
+        request = windowExactOperationRequestSchema.parse(input)
+        const result = await (async (): Promise<ServiceResult<WindowExactOperationData | undefined>> => {
+          const authorization = await verifyExactRendererTarget(event.sender.id, request!.target)
+          if (!authorization.success || !authorization.data) return { success: false, error: authorization.error }
+          const { manager, verifiedTarget, verifyGeneration } = authorization.data
+
+          const { hwnd, ownerPid, ownerProcessStartedAt } = request!.target
+          switch (request!.operation) {
+        case 'focus':
+          return manager.focusWindow(hwnd, ownerPid, verifyGeneration, verifiedTarget)
+        case 'minimize':
+          return manager.minimizeWindow(hwnd, verifiedTarget)
+        case 'maximize':
+          return manager.maximizeWindow(hwnd, verifiedTarget)
+        case 'restore':
+          return manager.restoreWindow(hwnd, verifiedTarget)
+        case 'move-resize': {
+          const rect = request.rect!
+          return manager.moveWindow(hwnd, rect.x, rect.y, rect.width, rect.height, verifiedTarget)
+        }
+        case 'toggle-always-on-top': {
+          const result = await manager.setWindowTopmost(hwnd, request.topmost!, verifiedTarget)
+          if (!result.success) return result
+          const finalVerification = await manager.verifyExactWindowTarget(request.target)
+          if (!finalVerification.success || !finalVerification.data || !verifyGeneration()) {
+            return { success: false, error: finalVerification.error ?? 'E_STALE:window identity changed after topmost update' }
+          }
+          if (request.topmost) topmostWindowState.set(hwnd, finalVerification.data.target.windowLeaseId)
+          else if (topmostWindowState.get(hwnd) === request.target.windowLeaseId) topmostWindowState.delete(hwnd)
+          return { success: true, data: { hwnd, topmost: request.topmost } }
+        }
+        case 'set-opacity':
+          return manager.setWindowOpacity(hwnd, request.opacity!, verifiedTarget)
+        case 'screenshot':
+          return manager.screenshotWindow(hwnd, verifiedTarget, verifyGeneration)
+        case 'open-working-dir':
+          return manager.openWorkingDirectory(hwnd, verifiedTarget, verifyGeneration)
+        case 'toggle-favorite':
+          return manager.toggleFavorite(hwnd, verifiedTarget, verifyGeneration)
+        case 'set-title':
+          return manager.setWindowTitle(hwnd, request.title!, verifiedTarget)
+        case 'move-to-desktop':
+          if (!virtualDesktopService) return { success: false, error: 'E_NOT_READY:virtual desktop service unavailable' }
+          return virtualDesktopService.moveWindowToDesktop({
+            hwnd,
+            desktopId: request.desktopId!,
+            confirmedBy: request.confirmedBy
+          }, verifiedTarget)
+        case 'send-safe-keys':
+          return manager.sendKeysToWindow(
+            hwnd,
+            request.keys!,
+            ownerPid,
+            verifyGeneration,
+            ownerProcessStartedAt,
+            verifiedTarget
+          )
+        case 'send-text': {
+          const finalVerification = await manager.verifyExactWindowTarget(request.target)
+          if (!finalVerification.success || !finalVerification.data || !verifyGeneration()) {
+            return { success: false, error: finalVerification.error ?? 'E_STALE:window identity changed before text injection' }
+          }
+          return manager.sendTextToWindow(
+            hwnd,
+            request.text!,
+            ownerPid,
+            verifyGeneration,
+            ownerProcessStartedAt,
+            finalVerification.data.target
+          )
+        }
+        case 'close':
+          return manager.closeWindow(hwnd, ownerPid, ownerProcessStartedAt, verifiedTarget)
+        case 'kill-process': {
+          const processScanner = runtime?.processScanner
+          const exactOwner = processScanner?.getCachedInventorySnapshot()
+            .find(process => process.pid === ownerPid && process.startTimeReal === ownerProcessStartedAt)
+          if (!processScanner || !exactOwner) return { success: false, error: 'E_STALE:window owner generation changed' }
+          const finalVerification = await manager.verifyExactWindowTarget(request.target)
+          if (!finalVerification.success || !finalVerification.data || !verifyGeneration()) {
+            return { success: false, error: finalVerification.error ?? 'E_STALE:window owner generation changed' }
+          }
+          try {
+            const killed = await processScanner.killExactProcess(
+              { pid: ownerPid, processStartedAt: ownerProcessStartedAt! },
+              { force: true }
+            )
+            return killed ? { success: true } : { success: false, error: 'E_PROCESS_KILL_FAILED' }
+          } catch (error) {
+            const code = typeof error === 'object' && error !== null && 'code' in error
+              ? (error as { code?: unknown }).code
+              : undefined
+            if (
+              (error instanceof Error && (
+                error.name === 'ProcessGenerationMismatchError'
+                || error.name === 'ProcessGenerationMissingError'
+              ))
+              || code === 'PROCESS_GENERATION_MISMATCH'
+              || code === 'PROCESS_GENERATION_MISSING'
+            ) {
+              return { success: false, error: 'E_STALE:window owner generation changed' }
+            }
+            throw error
+          }
+        }
+          }
+        })()
+        const resultError = result.success ? null : result.error ?? 'E_WINDOW_ACTION_FAILED'
+        auditLogger.log('window:execute-exact', {
+          senderId: event.sender.id,
+          operation: request.operation,
+          confirmedBy: request.confirmedBy,
+          target: request.target,
+          result: { success: result.success, data: result.data ?? null },
+          error: resultError
+        }, result.success ? 'success' : 'error', resultError ?? undefined)
+        return result
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        auditLogger.log('window:execute-exact', {
+          senderId: event.sender.id,
+          operation: request?.operation ?? null,
+          confirmedBy: request?.confirmedBy ?? null,
+          target: request?.target ?? null,
+          result: null,
+          error: message
+        }, message.includes('E_PERMISSION') ? 'refused' : 'error', message)
+        throw error
       }
-      return auditServiceResult('window:move', { hwnd, rect: { x, y, width, height } }, await windowManager.moveWindow(hwnd, x, y, width, height))
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_MINIMIZE, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_MINIMIZE, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult> => {
-      validateHwnd(hwnd)
-      if (!windowManager) return { success: false, error: 'Window manager not initialized' }
-      return windowManager.minimizeWindow(hwnd)
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_MAXIMIZE, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_MAXIMIZE, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult> => {
-      validateHwnd(hwnd)
-      if (!windowManager) return { success: false, error: 'Window manager not initialized' }
-      return windowManager.maximizeWindow(hwnd)
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_CLOSE, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_CLOSE, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult> => {
-      validateHwnd(hwnd)
-      if (!windowManager) {
-        return auditServiceResult('window:close', { hwnd }, { success: false, error: 'Window manager not initialized' })
-      }
-      return auditServiceResult('window:close', { hwnd }, await windowManager.closeWindow(hwnd))
     }
   ))
 
@@ -444,17 +551,6 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_RESTORE_LAYOUT, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_RESTORE_LAYOUT, RATE_LIMITS.ACTION,
-    async (_, layoutId: string): Promise<ServiceResult> => {
-      validateString(layoutId, 'layoutId')
-      if (!windowManager) {
-        return auditServiceResult('window:restore-layout', { layoutId }, { success: false, error: 'Window manager not initialized' })
-      }
-      return auditServiceResult('window:restore-layout', { layoutId }, await windowManager.restoreLayout(layoutId))
-    }
-  ))
-
   ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_GET_LAYOUTS, withRateLimit(
     IPC_CHANNELS_EXT.WINDOW_GET_LAYOUTS, RATE_LIMITS.QUERY,
     async (): Promise<WindowLayout[]> => {
@@ -472,30 +568,21 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_APPLY_LAYOUT, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_APPLY_LAYOUT, RATE_LIMITS.ACTION,
-    async (_, intent: ApplyLayoutIntent): Promise<ApplyLayoutResult> => {
-      const parsed = applyLayoutIntentSchema.safeParse(intent)
-      const target = {
-        preset: intent?.preset,
-        snapshotId: intent?.snapshotId,
-        hwndCount: intent?.hwnds?.length ?? intent?.customRects?.length ?? 0,
-        monitorId: intent?.monitorId
-      }
-      if (!parsed.success) return auditApplyLayoutResult('window:apply-layout', target, { ok: false, applied: [], failed: [{ hwnd: 0, error: 'PRESET_REQUIRES_HWNDS', message: parsed.error.issues[0]?.message }] })
-      if (!windowManager) return auditApplyLayoutResult('window:apply-layout', target, { ok: false, applied: [], failed: [{ hwnd: 0, error: 'WINDOW_NOT_FOUND', message: 'Window manager not initialized' }] })
-      return auditApplyLayoutResult('window:apply-layout', target, await windowManager.applyLayout(parsed.data))
-    }
-  ))
-
   ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_SAVE_SNAPSHOT, withRateLimit(
     IPC_CHANNELS_EXT.WINDOW_SAVE_SNAPSHOT, RATE_LIMITS.ACTION,
-    async (_, payload: { name: string; description?: string; hwnds: number[]; monitorId?: number }): Promise<ServiceResult<WindowLayoutSnapshot>> => {
+    async (_, payload: unknown): Promise<ServiceResult<WindowLayoutSnapshot>> => {
       const parsed = saveSnapshotSchema.safeParse(payload)
-      const target = { name: payload?.name, hwndCount: Array.isArray(payload?.hwnds) ? payload.hwnds.length : 0, monitorId: payload?.monitorId }
+      const rawPayload = typeof payload === 'object' && payload !== null
+        ? payload as Record<string, unknown>
+        : {}
+      const target = {
+        name: rawPayload.name,
+        targetCount: Array.isArray(rawPayload.targets) ? rawPayload.targets.length : 0,
+        monitorId: rawPayload.monitorId
+      }
       if (!parsed.success) return auditServiceResult('window:save-snapshot', target, { success: false, error: `Validation error: ${parsed.error.issues[0]?.message}` })
       if (!windowManager) return auditServiceResult('window:save-snapshot', target, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:save-snapshot', target, await windowManager.saveSnapshot(parsed.data.name, parsed.data.description, parsed.data.hwnds, parsed.data.monitorId))
+      return auditServiceResult('window:save-snapshot', target, await windowManager.saveSnapshot(parsed.data.name, parsed.data.description, parsed.data.targets, parsed.data.monitorId))
     }
   ))
 
@@ -519,15 +606,6 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_RESTORE_SNAPSHOT, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_RESTORE_SNAPSHOT, RATE_LIMITS.ACTION,
-    async (_, id: string): Promise<ApplyLayoutResult> => {
-      validateString(id, 'snapshotId')
-      if (!windowManager) return auditApplyLayoutResult('window:restore-snapshot', { snapshotId: id }, { ok: false, applied: [], failed: [{ hwnd: 0, error: 'WINDOW_NOT_FOUND', message: 'Window manager not initialized' }] })
-      return auditApplyLayoutResult('window:restore-snapshot', { snapshotId: id }, await windowManager.restoreSnapshot(id))
-    }
-  ))
-
   ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_LIST_SNAPSHOTS, withRateLimit(
     IPC_CHANNELS_EXT.WINDOW_LIST_SNAPSHOTS, RATE_LIMITS.QUERY,
     async (): Promise<WindowLayoutSnapshot[]> => {
@@ -542,15 +620,6 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
       const parsed = previewLayoutSchema.safeParse(payload)
       if (!parsed.success || !windowManager) return []
       return windowManager.previewLayout(parsed.data.preset, parsed.data.count, parsed.data.monitorId)
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_RESTORE_PREVIOUS, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_RESTORE_PREVIOUS, RATE_LIMITS.ACTION,
-    async (_, restorePointId?: string): Promise<ApplyLayoutResult> => {
-      if (restorePointId !== undefined) validateString(restorePointId, 'restorePointId')
-      if (!windowManager) return auditApplyLayoutResult('window:restore-previous', { restorePointId }, { ok: false, applied: [], failed: [{ hwnd: 0, error: 'WINDOW_NOT_FOUND', message: 'Window manager not initialized' }] })
-      return auditApplyLayoutResult('window:restore-previous', { restorePointId }, await windowManager.restorePrevious(restorePointId))
     }
   ))
 
@@ -592,52 +661,6 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle('window:move-to-desktop', withRateLimit(
-    'window:move-to-desktop',
-    'low_freq_op',
-    async (_, input: unknown): Promise<MoveWindowToDesktopResponse> => {
-      const request = moveWindowToDesktopRequestSchema.parse(input)
-      if (!virtualDesktopService) return moveWindowToDesktopResponseSchema.parse({ success: false, error: 'E_NOT_READY: Virtual desktop service not initialized' })
-      const response = moveWindowToDesktopResponseSchema.parse(await virtualDesktopService.moveWindowToDesktop(request))
-      auditLogger.log('window:move-to-desktop', {
-        hwnd: request.hwnd,
-        desktopId: request.desktopId,
-        confirmedBy: request.confirmedBy
-      }, response.success ? 'success' : 'error', response.error)
-      return response
-    }
-  ))
-
-  ipcMain.handle('window:move-to-monitor', withRateLimit(
-    'window:move-to-monitor',
-    'low_freq_op',
-    async (_, input: unknown): Promise<MoveWindowToMonitorResponse> => {
-      const request = moveWindowToMonitorRequestSchema.parse(input)
-      const targetMonitor = monitorService?.findByIdOrIndex(request.monitorId) ?? null
-      if (!windowManager) return moveWindowToMonitorResponseSchema.parse({ success: false, error: 'E_NOT_READY: Window manager not initialized' })
-      if (!targetMonitor) return moveWindowToMonitorResponseSchema.parse({ success: false, error: `E_VALIDATION: monitorId not found: ${request.monitorId}` })
-      const scanResult = await windowManager.scanWindows(false)
-      const targetWindow = scanResult.data?.find(windowInfo => windowInfo.hwnd === request.hwnd)
-      if (!targetWindow) return moveWindowToMonitorResponseSchema.parse({ success: false, error: `E_WINDOW_NOT_FOUND: hwnd ${request.hwnd}` })
-      const rect = {
-        x: targetMonitor.workArea.x,
-        y: targetMonitor.workArea.y,
-        width: Math.min(targetWindow.rect.width, targetMonitor.workArea.width),
-        height: Math.min(targetWindow.rect.height, targetMonitor.workArea.height)
-      }
-      const moveResult = await windowManager.moveWindow(request.hwnd, rect.x, rect.y, rect.width, rect.height)
-      const response = moveWindowToMonitorResponseSchema.parse(moveResult.success
-        ? { success: true, data: { hwnd: request.hwnd, monitorId: targetMonitor.id, rect } }
-        : { success: false, error: moveResult.error ?? 'E_MOVE_FAILED' })
-      auditLogger.log('window:move-to-monitor', {
-        hwnd: request.hwnd,
-        monitorId: request.monitorId,
-        confirmedBy: request.confirmedBy
-      }, response.success ? 'success' : 'error', response.error)
-      return response
-    }
-  ))
-
   ipcMain.handle('window:layout-save', withRateLimit(
     'window:layout-save',
     'low_freq_op',
@@ -659,52 +682,6 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle('window:layout-apply', withRateLimit(
-    'window:layout-apply',
-    'low_freq_op',
-    async (_, input: unknown): Promise<WindowLayoutApplyResponse> => {
-      const request = windowLayoutApplyRequestSchema.parse(input)
-      if (!layoutPresetStore) throw new Error('E_NOT_READY: Window layout preset store not initialized')
-      const response = windowLayoutApplyResponseSchema.parse(await layoutPresetStore.apply(request.name))
-      auditLogger.log('window:layout-apply', {
-        name: request.name,
-        confirmedBy: request.confirmedBy,
-        applied: response.applied.length,
-        failed: response.failed.length
-      }, response.ok ? 'success' : 'error', response.failed[0]?.error)
-      return response
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_TILE_GROUP, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_TILE_GROUP, RATE_LIMITS.ACTION,
-    async (_, payload: { groupId: string; preset?: TilePreset }): Promise<ApplyLayoutResult> => {
-      const parsed = tileGroupSchema.safeParse(payload)
-      const target = { groupId: payload?.groupId, preset: payload?.preset }
-      if (!parsed.success) return auditApplyLayoutResult('window:tile-group', target, { ok: false, applied: [], failed: [{ hwnd: 0, error: 'PRESET_REQUIRES_HWNDS', message: parsed.error.issues[0]?.message }] })
-      if (!windowManager) return auditApplyLayoutResult('window:tile-group', target, { ok: false, applied: [], failed: [{ hwnd: 0, error: 'WINDOW_NOT_FOUND', message: 'Window manager not initialized' }] })
-      return auditApplyLayoutResult('window:tile-group', target, await windowManager.tileGroup(parsed.data.groupId, parsed.data.preset))
-    }
-  ))
-
-  ipcMain.handle('window:minimize-group', withRateLimit(
-    'window:minimize-group', RATE_LIMITS.ACTION,
-    async (_, groupId: string): Promise<ServiceResult> => {
-      validateString(groupId, 'groupId')
-      if (!windowManager) return auditServiceResult('window:minimize-group', { groupId }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:minimize-group', { groupId }, await windowManager.minimizeGroup(groupId))
-    }
-  ))
-
-  ipcMain.handle('window:close-group', withRateLimit(
-    'window:close-group', RATE_LIMITS.ACTION,
-    async (_, groupId: string): Promise<ServiceResult> => {
-      validateString(groupId, 'groupId')
-      if (!windowManager) return auditServiceResult('window:close-group', { groupId }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:close-group', { groupId }, await windowManager.closeGroup(groupId))
-    }
-  ))
-
   ipcMain.handle('window:filter-dev', withRateLimit(
     'window:filter-dev', RATE_LIMITS.SCAN,
     async (): Promise<ServiceResult<WindowInfo[]>> => {
@@ -717,136 +694,26 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
 
   // ==================== New Window Operations ====================
 
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_RESTORE, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_RESTORE, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult> => {
-      validateHwnd(hwnd)
-      if (!windowManager) return { success: false, error: 'Window manager not initialized' }
-      return windowManager.restoreWindow(hwnd)
-    }
-  ))
-
-  const setWindowAlwaysOnTop = async (action: string, hwnd: number, topmost: boolean): Promise<ServiceResult<{ hwnd: number; topmost: boolean }>> => {
-    const topmostSchema = z.object({ hwnd: hwndSchema, topmost: z.boolean() })
-    const parsed = topmostSchema.safeParse({ hwnd, topmost })
-    if (!parsed.success) {
-      return auditServiceResult(action, { hwnd, topmost }, { success: false, error: `Validation error: ${parsed.error.issues[0]?.message}` })
-    }
-    if (!windowManager) return auditServiceResult(action, { hwnd, topmost }, { success: false, error: 'Window manager not initialized' })
-
-    const result = await windowManager.setWindowTopmost(hwnd, topmost)
-    if (result.success) {
-      if (topmost) topmostWindowState.add(hwnd)
-      else topmostWindowState.delete(hwnd)
-      return auditServiceResult(action, { hwnd, topmost }, { success: true, data: { hwnd, topmost } })
-    }
-    return auditServiceResult(action, { hwnd, topmost }, { success: false, error: result.error ?? 'WINDOW_TOPMOST_FAILED' })
-  }
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_SET_TOPMOST, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_SET_TOPMOST, RATE_LIMITS.ACTION,
-    async (_, hwnd: number, topmost: boolean): Promise<ServiceResult<{ hwnd: number; topmost: boolean }>> =>
-      setWindowAlwaysOnTop('window:set-topmost', hwnd, topmost)
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_ALWAYS_ON_TOP, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_ALWAYS_ON_TOP, RATE_LIMITS.ACTION,
-    async (_, hwnd: number, topmost: boolean): Promise<ServiceResult<{ hwnd: number; topmost: boolean }>> =>
-      setWindowAlwaysOnTop('window:always-on-top', hwnd, topmost)
-  ))
-
   ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_GET_TOPMOST, withRateLimit(
     IPC_CHANNELS_EXT.WINDOW_GET_TOPMOST, RATE_LIMITS.QUERY,
     async (_, hwnd: number): Promise<ServiceResult<{ hwnd: number; topmost: boolean }>> => {
       const parsed = hwndSchema.safeParse(hwnd)
       if (!parsed.success) return { success: false, error: `Validation error: ${parsed.error.issues[0]?.message}` }
-      return { success: true, data: { hwnd, topmost: topmostWindowState.has(hwnd) } }
+      return { success: true, data: { hwnd, topmost: isCurrentTopmostWindow(hwnd) } }
     }
   ))
 
   ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_LIST_TOPMOST, withRateLimit(
     IPC_CHANNELS_EXT.WINDOW_LIST_TOPMOST, RATE_LIMITS.QUERY,
-    async (): Promise<ServiceResult<{ hwnds: number[] }>> => ({ success: true, data: { hwnds: Array.from(topmostWindowState) } })
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_SET_OPACITY, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_SET_OPACITY, RATE_LIMITS.ACTION,
-    async (_, hwnd: number, opacity: number): Promise<ServiceResult> => {
-      const opacityInputSchema = z.object({ hwnd: hwndSchema, opacity: opacitySchema })
-      const parsed = opacityInputSchema.safeParse({ hwnd, opacity })
-      if (!parsed.success) {
-        return auditServiceResult('window:set-opacity', { hwnd, opacity }, { success: false, error: `Validation error: ${parsed.error.issues[0]?.message}` })
+    async (): Promise<ServiceResult<{ hwnds: number[]; leases: Array<{ hwnd: number; windowLeaseId: number }> }>> => {
+      const hwnds = Array.from(topmostWindowState.keys()).filter(isCurrentTopmostWindow)
+      return {
+        success: true,
+        data: {
+          hwnds,
+          leases: hwnds.map(hwnd => ({ hwnd, windowLeaseId: topmostWindowState.get(hwnd)! }))
+        }
       }
-      if (!windowManager) return auditServiceResult('window:set-opacity', { hwnd, opacity }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:set-opacity', { hwnd, opacity }, await windowManager.setWindowOpacity(hwnd, opacity))
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_SET_TITLE, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_SET_TITLE, RATE_LIMITS.ACTION,
-    async (_, hwnd: number, title: string): Promise<ServiceResult> => {
-      const titleInputSchema = z.object({ hwnd: hwndSchema, title: titleSchema })
-      const parsed = titleInputSchema.safeParse({ hwnd, title })
-      const target = typeof title === 'string' ? buildTitleAuditTarget(hwnd, title) : { hwnd }
-      if (!parsed.success) {
-        return auditServiceResult('window:set-title', target, { success: false, error: `Validation error: ${parsed.error.issues[0]?.message}` })
-      }
-      if (!windowManager) return auditServiceResult('window:set-title', target, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:set-title', target, await windowManager.setWindowTitle(parsed.data.hwnd, parsed.data.title))
-    }
-  ))
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_SEND_KEYS, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_SEND_KEYS, RATE_LIMITS.ACTION,
-    async (_, hwnd: number, keys: string): Promise<ServiceResult> => {
-      const keysSchema = z.object({ hwnd: hwndSchema, keys: z.string().min(1).max(50) })
-      const parsed = keysSchema.safeParse({ hwnd, keys })
-      const target = { hwnd, keyCount: typeof keys === 'string' ? keys.length : 0 }
-      if (!parsed.success) return auditServiceResult('window:send-keys', target, { success: false, error: `Validation error: ${parsed.error.issues[0]?.message}` })
-      if (!windowManager) return auditServiceResult('window:send-keys', target, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:send-keys', target, await windowManager.sendKeysToWindow(hwnd, keys))
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_TILE_LAYOUT, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_TILE_LAYOUT, RATE_LIMITS.ACTION,
-    async (_, hwnds: number[]): Promise<ServiceResult> => {
-      validateHwndArray(hwnds)
-      if (!windowManager) return auditServiceResult('window:tile-layout', { hwndCount: hwnds.length }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:tile-layout', { hwndCount: hwnds.length }, await windowManager.tileWindows(hwnds))
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_CASCADE_LAYOUT, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_CASCADE_LAYOUT, RATE_LIMITS.ACTION,
-    async (_, hwnds: number[]): Promise<ServiceResult> => {
-      validateHwndArray(hwnds)
-      if (!windowManager) return auditServiceResult('window:cascade-layout', { hwndCount: hwnds.length }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:cascade-layout', { hwndCount: hwnds.length }, await windowManager.cascadeWindows(hwnds))
-    }
-  ))
-
-  ipcMain.handle('window:stack-layout', withRateLimit(
-    'window:stack-layout', RATE_LIMITS.ACTION,
-    async (_, hwnds: number[]): Promise<ServiceResult> => {
-      validateHwndArray(hwnds)
-      if (!windowManager) return auditServiceResult('window:stack-layout', { hwndCount: hwnds.length }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:stack-layout', { hwndCount: hwnds.length }, await windowManager.stackWindows(hwnds))
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_MINIMIZE_ALL, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_MINIMIZE_ALL, RATE_LIMITS.ACTION,
-    async (): Promise<ServiceResult> => {
-      if (!windowManager) return auditServiceResult('window:minimize-all', {}, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:minimize-all', {}, await windowManager.minimizeAll())
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_RESTORE_ALL, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_RESTORE_ALL, RATE_LIMITS.ACTION,
-    async (): Promise<ServiceResult> => {
-      if (!windowManager) return auditServiceResult('window:restore-all', {}, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:restore-all', {}, await windowManager.restoreAll())
     }
   ))
 
@@ -860,33 +727,6 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_RESTORE_GROUP, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_RESTORE_GROUP, RATE_LIMITS.ACTION,
-    async (_, groupId: string): Promise<ServiceResult> => {
-      validateString(groupId, 'groupId')
-      if (!windowManager) return auditServiceResult('window:restore-group', { groupId }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:restore-group', { groupId }, await windowManager.restoreGroup(groupId))
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_SCREENSHOT, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_SCREENSHOT, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult<WindowScreenshotResult>> => {
-      validateHwnd(hwnd)
-      if (!windowManager) return auditServiceResult('window:screenshot', { hwnd }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:screenshot', { hwnd }, await windowManager.screenshotWindow(hwnd))
-    }
-  ))
-
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_TOGGLE_FAVORITE, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_TOGGLE_FAVORITE, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult<WindowFavoriteToggleResult>> => {
-      validateHwnd(hwnd)
-      if (!windowManager) return auditServiceResult('window:toggle-favorite', { hwnd }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:toggle-favorite', { hwnd }, await windowManager.toggleFavorite(hwnd))
-    }
-  ))
-
   ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_GET_FAVORITES, withRateLimit(
     IPC_CHANNELS_EXT.WINDOW_GET_FAVORITES, RATE_LIMITS.QUERY,
     async (): Promise<WindowFavoriteRecord[]> => {
@@ -895,22 +735,58 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle(IPC_CHANNELS_EXT.WINDOW_OPEN_WORKING_DIR, withRateLimit(
-    IPC_CHANNELS_EXT.WINDOW_OPEN_WORKING_DIR, RATE_LIMITS.ACTION,
-    async (_, hwnd: number): Promise<ServiceResult<WindowOpenDirectoryResult>> => {
-      validateHwnd(hwnd)
-      if (!windowManager) return auditServiceResult('window:open-working-dir', { hwnd }, { success: false, error: 'Window manager not initialized' })
-      return auditServiceResult('window:open-working-dir', { hwnd }, await windowManager.openWorkingDirectory(hwnd))
-    }
-  ))
-
   ipcMain.handle('window:thumbnails-batch', withRateLimit(
     'window:thumbnails-batch',
     'meta',
-    async (_, input: unknown): Promise<ThumbnailBatchResponse> => {
+    async (event, input: unknown): Promise<ThumbnailBatchResponse> => {
       if (!thumbnailService) throw new Error('E_NOT_READY: Thumbnail service not initialized')
       const request = thumbnailBatchRequestSchema.parse(input)
-      const response = thumbnailBatchResponseSchema.parse(await thumbnailService.captureBatch(request))
+      const verifiedTargets: typeof request.targets = []
+      const verifiedWindows: WindowInfo[] = []
+      const rejectedTargets: typeof request.targets = []
+      let firstRejectedError = 'E_STALE:thumbnail target is unavailable'
+      for (const target of request.targets) {
+        const authorization = await verifyExactRendererTarget(event.sender.id, target)
+        if (!authorization.success || !authorization.data) {
+          rejectedTargets.push(target)
+          firstRejectedError = authorization.error ?? firstRejectedError
+          continue
+        }
+        verifiedTargets.push(target)
+        verifiedWindows.push(authorization.data.candidate)
+      }
+      if (rejectedTargets.length > 0) thumbnailService.invalidateExactTargets(rejectedTargets)
+      if (verifiedTargets.length === 0) throw new Error(firstRejectedError)
+      const verifiedRequest = thumbnailBatchRequestSchema.parse({
+        ...request,
+        hwnds: verifiedTargets.map(target => target.hwnd),
+        targets: verifiedTargets
+      })
+      const capturedResponse = thumbnailBatchResponseSchema.parse(
+        await thumbnailService.captureBatch(verifiedRequest, verifiedWindows)
+      )
+      const lateRejectedTargets: typeof request.targets = []
+      let firstLateError = 'E_STALE:thumbnail target changed during capture'
+      for (const target of verifiedTargets) {
+        const authorization = await verifyExactRendererTarget(event.sender.id, target)
+        if (!authorization.success) {
+          lateRejectedTargets.push(target)
+          firstLateError = authorization.error ?? firstLateError
+        }
+      }
+      if (lateRejectedTargets.length > 0) thumbnailService.invalidateExactTargets(lateRejectedTargets)
+      if (verifiedTargets.length === 1 && lateRejectedTargets.length === 1) throw new Error(firstLateError)
+      const lateRejectedHwnds = new Set(lateRejectedTargets.map(target => target.hwnd))
+      const response = thumbnailBatchResponseSchema.parse({
+        ...capturedResponse,
+        entries: capturedResponse.entries.filter(entry => !lateRejectedHwnds.has(entry.hwnd)),
+        failed: capturedResponse.failed + rejectedTargets.length + lateRejectedTargets.length,
+        unavailableReason: lateRejectedTargets.length > 0
+          ? firstLateError
+          : rejectedTargets.length > 0
+            ? firstRejectedError
+            : capturedResponse.unavailableReason
+      })
       auditLogger.log('window:thumbnails-batch', {
         hwndCount: request.hwnds.length,
         captured: response.captured,
@@ -925,10 +801,23 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
   ipcMain.handle('window:thumbnail-refresh', withRateLimit(
     'window:thumbnail-refresh',
     'meta',
-    async (_, input: unknown): Promise<ServiceResult<unknown>> => {
+    async (event, input: unknown): Promise<ServiceResult<unknown>> => {
       if (!thumbnailService) throw new Error('E_NOT_READY: Thumbnail service not initialized')
       const request = thumbnailRefreshRequestSchema.parse(input)
-      const response = await thumbnailService.refresh(request)
+      const before = await verifyExactRendererTarget(event.sender.id, request.target)
+      if (!before.success || !before.data) return { success: false, error: before.error }
+      const response = await thumbnailService.refresh(request, before.data.candidate)
+      let after
+      try {
+        after = await verifyExactRendererTarget(event.sender.id, request.target)
+      } catch (error) {
+        thumbnailService.invalidateExactTargets([request.target])
+        throw error
+      }
+      if (!after.success) {
+        thumbnailService.invalidateExactTargets([request.target])
+        return { success: false, error: after.error ?? 'E_STALE:thumbnail target changed during capture' }
+      }
       auditLogger.log('window:thumbnail-refresh', { hwnd: request.hwnd }, response.success ? 'success' : 'error', response.error)
       return response
     }
@@ -968,54 +857,6 @@ export function setupWindowHandlers(_mainWindow: BrowserWindow, runtime?: Shared
     }
   ))
 
-  ipcMain.handle('window:batch-op', withRateLimit(
-    'window:batch-op',
-    'low_freq_op',
-    async (_, input: unknown): Promise<WindowBatchStartResponse> => {
-      const request = windowBatchRequestSchema.parse(input)
-      if (!windowBatchExecutor) throw new Error('E_NOT_READY: Window batch executor not initialized')
-      const response = windowBatchStartResponseSchema.parse(windowBatchExecutor.run(request))
-      auditLogger.log('window:batch-op', {
-        action: request.action,
-        hwndCount: request.hwnds.length,
-        jobId: response.jobId,
-        dryRun: request.dryRun
-      }, 'success')
-      return response
-    }
-  ))
-
-  ipcMain.handle('window:batch-cancel', withRateLimit(
-    'window:batch-cancel',
-    'meta',
-    async (_, input: unknown): Promise<WindowBatchCancelResponse> => {
-      const request = windowBatchJobRequestSchema.parse(input)
-      if (!windowBatchExecutor) throw new Error('E_NOT_READY: Window batch executor not initialized')
-      const response = windowBatchCancelResponseSchema.parse(windowBatchExecutor.cancel(request.jobId))
-      auditLogger.log('window:batch-cancel', {
-        jobId: request.jobId,
-        confirmedBy: request.confirmedBy,
-        skipped: response.skipped
-      }, response.cancelled ? 'success' : 'refused')
-      return response
-    }
-  ))
-
-  ipcMain.handle('window:batch-undo', withRateLimit(
-    'window:batch-undo',
-    'meta',
-    async (_, input: unknown): Promise<WindowBatchUndoResponse> => {
-      const request = windowBatchJobRequestSchema.parse(input)
-      if (!windowBatchExecutor) throw new Error('E_NOT_READY: Window batch executor not initialized')
-      const response = windowBatchUndoResponseSchema.parse(await windowBatchExecutor.undo(request.jobId))
-      auditLogger.log('window:batch-undo', {
-        jobId: request.jobId,
-        confirmedBy: request.confirmedBy,
-        undone: response.undone
-      }, response.undone > 0 ? 'success' : 'refused')
-      return response
-    }
-  ))
 }
 
 export function cleanupWindowHandlers(): void {
@@ -1025,8 +866,6 @@ export function cleanupWindowHandlers(): void {
   foregroundEventWatcher = null
   foregroundDesktopId = null
   foregroundVdWatchInFlight = false
-  windowBatchExecutor?.dispose()
-  windowBatchExecutor = null
   thumbnailService?.dispose()
   thumbnailService = null
   monitorService = null
@@ -1037,14 +876,16 @@ export function cleanupWindowHandlers(): void {
   }
   windowManager = null
   ownsWindowManager = false
+  topmostWindowState.clear()
 
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_SCAN)
+  ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_RESOLVE_TARGET)
+  ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_EXECUTE_EXACT)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_FOCUS)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_FOCUS_GROUP)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_MOVE)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_MINIMIZE)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_MAXIMIZE)
-  ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_CLOSE)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_CREATE_GROUP)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_GET_GROUPS)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_REMOVE_GROUP)
@@ -1072,7 +913,6 @@ export function cleanupWindowHandlers(): void {
   ipcMain.removeHandler('window:layout-apply')
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_TILE_GROUP)
   ipcMain.removeHandler('window:minimize-group')
-  ipcMain.removeHandler('window:close-group')
   ipcMain.removeHandler('window:filter-dev')
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_RESTORE)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_SET_TOPMOST)
@@ -1081,7 +921,6 @@ export function cleanupWindowHandlers(): void {
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_LIST_TOPMOST)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_SET_OPACITY)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_SET_TITLE)
-  ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_SEND_KEYS)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_TILE_LAYOUT)
   ipcMain.removeHandler(IPC_CHANNELS_EXT.WINDOW_CASCADE_LAYOUT)
   ipcMain.removeHandler('window:stack-layout')
@@ -1098,11 +937,12 @@ export function cleanupWindowHandlers(): void {
   ipcMain.removeHandler('window:groups')
   ipcMain.removeHandler('window:set-alias')
   ipcMain.removeHandler('window:viewport-config')
-  ipcMain.removeHandler('window:batch-op')
-  ipcMain.removeHandler('window:batch-cancel')
-  ipcMain.removeHandler('window:batch-undo')
 }
 
 export function getWindowManager(): WindowManager | null {
   return windowManager ?? ScannerRegistry.getInstance('window')
+}
+
+export function getThumbnailService(): ThumbnailService | null {
+  return thumbnailService
 }

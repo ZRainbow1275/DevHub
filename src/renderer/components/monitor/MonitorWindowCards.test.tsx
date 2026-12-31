@@ -1,7 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { I18nextProvider } from 'react-i18next'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { monitorSnapshotSchema, type MonitorSnapshot } from '@shared/schemas/r8-runtime'
 import { ConfidenceBadge, MonitorWindowCards } from './MonitorWindowCards'
+import i18n from '../../i18n'
 
 function makeSnapshot(): MonitorSnapshot {
   return monitorSnapshotSchema.parse({
@@ -85,11 +87,21 @@ function makeSnapshot(): MonitorSnapshot {
   })
 }
 
+function renderWithI18n(ui: Parameters<typeof render>[0]) {
+  return render(ui, {
+    wrapper: ({ children }) => <I18nextProvider i18n={i18n}>{children}</I18nextProvider>
+  })
+}
+
 describe('MonitorWindowCards', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN')
+  })
+
   it('renders five tool cards and yellow confidence for 65 percent', () => {
     const focus = vi.fn()
     const openPopout = vi.fn()
-    render(
+    renderWithI18n(
       <MonitorWindowCards
         snapshot={makeSnapshot()}
         prefsDraft={{ alwaysOnTop: true, opacity: 0.8 }}
@@ -111,7 +123,7 @@ describe('MonitorWindowCards', () => {
   })
 
   it('maps confidence thresholds without color-only text loss', () => {
-    const { rerender } = render(<ConfidenceBadge confidence={0.49} />)
+    const { rerender } = renderWithI18n(<ConfidenceBadge confidence={0.49} />)
     expect(screen.getByText('49%')).toHaveClass('text-error')
     rerender(<ConfidenceBadge confidence={0.7} />)
     expect(screen.getByText('70%')).toHaveClass('text-accent')
@@ -121,7 +133,7 @@ describe('MonitorWindowCards', () => {
 
   it('renders single-tool popout mode and returns to main on double click', () => {
     const returnPopout = vi.fn()
-    render(
+    renderWithI18n(
       <MonitorWindowCards
         snapshot={makeSnapshot()}
         prefsDraft={{ alwaysOnTop: true, opacity: 0.8 }}
@@ -136,13 +148,16 @@ describe('MonitorWindowCards', () => {
     expect(screen.getByText('Claude')).toBeInTheDocument()
     expect(screen.queryByText('Codex')).not.toBeInTheDocument()
     expect(screen.getByText('已弹出')).toBeInTheDocument()
+    const contentSentinel = document.querySelector('[data-r8c-monitor-window="true"]')
+    expect(contentSentinel).toHaveAttribute('data-r8-content-surface', 'monitor')
+    expect(contentSentinel).toHaveAttribute('data-r8-content-target', 'claude')
     fireEvent.doubleClick(screen.getByRole('button', { name: /Claude/i }))
     expect(returnPopout).toHaveBeenCalledWith('claude')
   })
 
   it('opens an accessible right-click layout menu for monitor tool popouts', () => {
     const setLayout = vi.fn()
-    const { rerender } = render(
+    const { rerender } = renderWithI18n(
       <MonitorWindowCards
         snapshot={makeSnapshot()}
         prefsDraft={{ alwaysOnTop: true, opacity: 0.8 }}

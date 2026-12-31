@@ -8,6 +8,7 @@ import {
   type ProcessBatchRequest,
   type ProcessBatchResult
 } from '@shared/schemas/r8-runtime'
+import i18n from '../../../i18n'
 
 interface SuccessLike {
   success: boolean
@@ -25,15 +26,6 @@ export interface ProcessBatchRunOptions {
 }
 
 export type ProcessBatchHandler = (pid: number, request: ProcessBatchRequest) => Promise<unknown> | unknown
-
-export const PROCESS_BATCH_ACTION_LABELS: Record<ProcessBatchAction, string> = {
-  kill: '批量终止',
-  focus: '批量聚焦',
-  'inject-text': '批量注入',
-  tag: '批量标签',
-  'add-watchdog': '加入 Watchdog',
-  'export-diag': '导出诊断'
-}
 
 function isSuccessLike(value: unknown): value is SuccessLike {
   return typeof value === 'object'
@@ -88,27 +80,29 @@ export function requiresProcessBatchConfirmation(request: ProcessBatchRequest): 
   if (request.action === 'inject-text') return PROCESS_BATCH_LIMITS.CONFIRM_REQUIRED_FOR_INJECT
   if (request.action === 'add-watchdog') return PROCESS_BATCH_LIMITS.CONFIRM_REQUIRED_FOR_WATCHDOG
   if (request.action !== 'kill') return false
-  return request.pids.length > PROCESS_BATCH_LIMITS.CONFIRM_THRESHOLD_KILL
-    || getBlockedSystemKillPids(request).length > 0
+  return true
 }
 
 export function buildProcessBatchConfirmMessage(request: ProcessBatchRequest): string {
-  const label = PROCESS_BATCH_ACTION_LABELS[request.action]
+  const label = String(i18n.t(`monitor.process.batch.actions.${request.action}`))
   if (request.action === 'kill') {
     const blocked = getBlockedSystemKillPids(request)
     if (blocked.length > 0) {
-      return `系统 PID ${blocked.join(', ')} 不允许批量终止。`
+      return String(i18n.t('monitor.process.batch.blockedSystemPids', { pids: blocked.join(', ') }))
     }
-    return `将终止 ${request.pids.length} 个进程。该操作不可撤销，确认继续？`
+    return String(i18n.t('monitor.process.batch.killConfirm', { count: request.pids.length }))
   }
   if (request.action === 'inject-text') {
     const text = typeof request.args.text === 'string' ? request.args.text : ''
-    return `将向 ${request.pids.length} 个进程注入文本。预览：${text.slice(0, 80)}`
+    return String(i18n.t('monitor.process.batch.injectConfirm', {
+      count: request.pids.length,
+      preview: text.slice(0, 80),
+    }))
   }
   if (request.action === 'add-watchdog') {
-    return `将 ${request.pids.length} 个进程加入 Watchdog 监控，确认继续？`
+    return String(i18n.t('monitor.process.batch.watchdogConfirm', { count: request.pids.length }))
   }
-  return `${label}：${request.pids.length} 个进程，确认继续？`
+  return String(i18n.t('monitor.process.batch.genericConfirm', { label, count: request.pids.length }))
 }
 
 function resultFromOutput(pid: number, output: unknown): ProcessBatchResult {
@@ -166,7 +160,26 @@ export async function runSequentialProcessBatch(
 
 export function summarizeProcessBatchProgress(progress: ProcessBatchProgress, actionLabel: string): string {
   const skipped = progress.results.filter(result => result.status === 'skipped').length
-  if (progress.failed === 0 && skipped === 0) return `${actionLabel}完成：${progress.completed}/${progress.total}`
-  if (progress.failed === 0) return `${actionLabel}完成：成功 ${progress.completed - skipped}/${progress.total}，跳过 ${skipped}`
-  return `${actionLabel}部分失败：成功 ${progress.completed - progress.failed - skipped}/${progress.total}，失败 ${progress.failed}，跳过 ${skipped}`
+  if (progress.failed === 0 && skipped === 0) {
+    return String(i18n.t('monitor.process.batch.progressComplete', {
+      action: actionLabel,
+      completed: progress.completed,
+      total: progress.total,
+    }))
+  }
+  if (progress.failed === 0) {
+    return String(i18n.t('monitor.process.batch.progressSkipped', {
+      action: actionLabel,
+      succeeded: progress.completed - skipped,
+      total: progress.total,
+      skipped,
+    }))
+  }
+  return String(i18n.t('monitor.process.batch.progressPartial', {
+    action: actionLabel,
+    succeeded: progress.completed - progress.failed - skipped,
+    total: progress.total,
+    failed: progress.failed,
+    skipped,
+  }))
 }

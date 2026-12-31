@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { PermissionExpiryStreamPayload } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 
 type PermissionExpiryGrant = PermissionExpiryStreamPayload['grants'][number]
 
@@ -20,6 +21,7 @@ export function isPermissionExpiryCritical(remainingMs: number): boolean {
 }
 
 export function CountdownBadge({ grant }: CountdownBadgeProps) {
+  const { t } = useT()
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -43,7 +45,9 @@ export function CountdownBadge({ grant }: CountdownBadgeProps) {
       }`}
       data-testid={`permission-countdown-${grant.grantId}`}
       data-expiry-critical={critical ? 'true' : 'false'}
-      title={`${grant.op} expires in ${formatPermissionRemainingMs(remainingMs)}`}
+      title={t('common.expiresIn', '{{operation}} expires in {{remaining}}')
+        .replace('{{operation}}', grant.op)
+        .replace('{{remaining}}', formatPermissionRemainingMs(remainingMs))}
     >
       {formatPermissionRemainingMs(remainingMs)}
     </span>

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
+  cliEventPayloadSchema,
   parseSessionSchema,
   type CliOutputEvent,
   type ParseSession,
@@ -11,6 +12,8 @@ import { CopilotTitleParser, CursorTitleParser, GeminiParser } from './parsers'
 import { StreamMultiplexer } from './StreamMultiplexer'
 import type { CliStreamName, CliToolName } from './IParser'
 
+const managedStepProgressSchema = cliEventPayloadSchema.pick({ step: true, total: true }).required()
+
 export interface ParseCliChunkInput {
   chunk: Buffer | string
   tool?: CliToolName
@@ -19,6 +22,7 @@ export interface ParseCliChunkInput {
   sessionId?: string
   strategy?: ParserStrategy
   observedAt?: number
+  exposeLine?: boolean
 }
 
 export class CLIOutputParser {
@@ -32,7 +36,19 @@ export class CLIOutputParser {
     const observedAt = input.observedAt ?? Date.now()
     const session = this.resolveSession(input, observedAt)
     const parser = this.registry.get({ tool: session.tool, strategy: input.strategy ?? session.strategy })
-    const parsed = parser.parseChunk(input.chunk, { session, stream: input.stream ?? 'stdout', observedAt })
+    const rawParsed = parser.parseChunk(input.chunk, { session, stream: input.stream ?? 'stdout', observedAt })
+    const parsed = input.exposeLine === false
+      ? rawParsed.map(event => {
+          const progress = event.rawSource === 'line' && event.eventType === 'progress' && event.progress !== null
+            ? managedStepProgressSchema.safeParse({ step: event.payload?.step, total: event.payload?.total })
+            : undefined
+          return {
+            ...event,
+            line: `[managed-terminal:${event.phase}]`,
+            payload: progress?.success ? progress.data : undefined
+          }
+        })
+      : rawParsed
     const updated = parseSessionSchema.parse({
       ...session,
       strategy: parser.descriptor.strategy,
@@ -45,6 +61,22 @@ export class CLIOutputParser {
     if (this.events.length > 1000) this.events.splice(0, this.events.length - 1000)
     if (parsed.length > 0) this.notifySubscribers(parsed)
     return parsed
+  }
+
+  /**
+   * Parse a bounded read-screen snapshot as evidence only. Unlike a live stdout/stderr chunk, a
+   * snapshot is repeatedly sampled and may contain historical lines, so it must not publish parser
+   * events, refresh a live session, or pollute the progress history.
+   */
+  parseSnapshot(input: ParseCliChunkInput): CliOutputEvent[] {
+    const observedAt = input.observedAt ?? Date.now()
+    const session = this.findSession(input) ?? this.createSession(input, observedAt)
+    const parser = this.registry.get({ tool: session.tool, strategy: input.strategy ?? session.strategy })
+    return parser.parseChunk(input.chunk, {
+      session,
+      stream: input.stream ?? 'stdout',
+      observedAt
+    })
   }
 
   subscribe(listener: (events: readonly CliOutputEvent[]) => void): () => void {
@@ -118,9 +150,15 @@ export class CLIOutputParser {
   private resolveSession(input: ParseCliChunkInput, observedAt: number): ParseSession {
     const existing = this.findSession(input)
     if (existing) return existing
+    const session = this.createSession(input, observedAt)
+    this.sessions.set(session.sessionId, session)
+    return session
+  }
+
+  private createSession(input: ParseCliChunkInput, observedAt: number): ParseSession {
     const tool = input.tool ?? 'unknown'
     const strategy = input.strategy ?? this.registry.get({ tool }).descriptor.strategy
-    const session = parseSessionSchema.parse({
+    return parseSessionSchema.parse({
       sessionId: input.sessionId ?? randomUUID(),
       instanceId: input.instanceId ?? `${tool}-${randomUUID()}`,
       tool,
@@ -130,8 +168,6 @@ export class CLIOutputParser {
       eventsEmitted: 0,
       lastEventAt: null
     })
-    this.sessions.set(session.sessionId, session)
-    return session
   }
 
   private findSession(input: { sessionId?: string; instanceId?: string }): ParseSession | null {

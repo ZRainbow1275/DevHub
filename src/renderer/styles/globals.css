@@ -81,16 +81,31 @@
    Scrollbar - Theme-aware
    ======================================== */
 
-/* Hide scrollbars globally -- modern desktop app pattern.
-   Content still scrolls via mousewheel/trackpad/touch.
-   Specific areas can override with scrollbar-width: thin if needed. */
+/* Keep scroll ownership visible. Detached surfaces, drawers, monitor lists and
+   responsive stacked views all rely on the scrollbar to show which region owns
+   vertical movement; hiding it made lower content look clipped or removed. */
 ::-webkit-scrollbar {
-  width: 0;
-  height: 0;
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--surface-900);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--surface-600);
+  border: 2px solid var(--surface-900);
+  border-radius: var(--radius-sm, 2px);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--surface-500);
 }
 
 * {
-  scrollbar-width: none;
+  scrollbar-color: var(--surface-600) var(--surface-900);
+  scrollbar-width: thin;
 }
 
 /* ========================================
@@ -179,6 +194,18 @@ html[data-a11y-high-contrast="true"] {
 html[data-a11y-reduced-motion="true"] *,
 html[data-a11y-reduced-motion="true"] *::before,
 html[data-a11y-reduced-motion="true"] *::after {
+  animation-duration: 1ms !important;
+  animation-iteration-count: 1 !important;
+  scroll-behavior: auto !important;
+  transition-duration: 1ms !important;
+}
+
+html[data-motion-level="reduced"] *,
+html[data-motion-level="reduced"] *::before,
+html[data-motion-level="reduced"] *::after,
+html[data-motion-reduced="true"] *,
+html[data-motion-reduced="true"] *::before,
+html[data-motion-reduced="true"] *::after {
   animation-duration: 1ms !important;
   animation-iteration-count: 1 !important;
   scroll-behavior: auto !important;
@@ -291,12 +318,16 @@ html[data-a11y-reduced-motion="true"] *::after {
   @apply bg-transparent border border-surface-600 text-text-secondary font-semibold;
   padding: var(--component-btn-padding, 8px 16px);
   transition: all var(--motion-duration-fast, 150ms) var(--motion-easing, linear);
-  @apply hover:bg-surface-700 hover:border-surface-500 hover:text-text-primary;
   border-radius: var(--radius-button, 2px);
 }
 
-.btn-secondary:hover {
+.btn-secondary:where(:not(:disabled)):hover {
+  @apply bg-surface-700 border-surface-500 text-text-primary;
   transform: var(--motion-hover, translateX(2px));
+}
+
+:where(.btn-secondary):disabled {
+  @apply opacity-50 cursor-not-allowed;
 }
 
 .btn-ghost {
@@ -317,6 +348,16 @@ html[data-a11y-reduced-motion="true"] *::after {
 
 .btn-icon:hover {
   transform: var(--motion-hover, scale(1.1));
+}
+
+.btn-icon:has(> span) {
+  width: auto;
+  min-width: 2rem;
+  padding-inline: 0.5rem;
+}
+
+.btn-icon:has(> span):hover {
+  transform: translateY(-1px);
 }
 
 .btn-icon:active {
@@ -477,6 +518,35 @@ html[data-a11y-reduced-motion="true"] *::after {
   border-radius: var(--radius-input, 2px) var(--radius-input, 2px) 0 0;
 }
 
+.port-search-field {
+  position: relative;
+  display: grid;
+  align-items: center;
+}
+
+.port-search-field__input {
+  grid-area: 1 / 1;
+  padding-inline-start: 2.5rem;
+  padding-inline-end: 2.25rem;
+}
+
+.port-search-field__icon,
+.port-search-field__clear {
+  z-index: 1;
+  grid-area: 1 / 1;
+}
+
+.port-search-field__icon {
+  pointer-events: none;
+  justify-self: start;
+  margin-inline-start: 0.75rem;
+}
+
+.port-search-field__clear {
+  justify-self: end;
+  margin-inline-end: 0.5rem;
+}
+
 /* ========================================
    Tag Components - Theme-Aware
    ======================================== */
@@ -609,6 +679,221 @@ select option {
   container-name: monitor;
 }
 
+.monitor-panel-header {
+  container-type: inline-size;
+  container-name: monitor-header;
+}
+
+.terminal-drawer-container {
+  container-type: inline-size;
+  container-name: terminal-drawer;
+}
+
+.terminal-drawer-overflow-menu {
+  width: min(14rem, calc(100cqw - 1rem));
+}
+
+@container terminal-drawer (width < 420px) {
+  .terminal-drawer-primary-action {
+    display: none;
+  }
+}
+
+@container monitor-header (width < 720px) {
+  .monitor-panel-header-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  .monitor-panel-header-title {
+    grid-column: 1;
+    grid-row: 1;
+    max-width: none;
+  }
+
+  .monitor-panel-header-tabs {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+
+  .monitor-panel-header-actions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+@container monitor-header (width < 560px) {
+  .monitor-panel-header-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .monitor-panel-header-title {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .monitor-panel-header-actions {
+    grid-column: 1;
+    grid-row: 2;
+    width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .monitor-panel-header-tabs {
+    grid-column: 1;
+    grid-row: 3;
+  }
+}
+
+/* Process monitor owns an additional container because the same view can render
+   inside the main split pane, a drawer, or a detached window. Keep the page
+   itself width-safe while preserving horizontal scrolling in its table regions. */
+.process-view-container {
+  container-type: inline-size;
+  container-name: process-view;
+}
+
+.process-view-guide-full {
+  display: none;
+}
+
+.process-view-guide-compact {
+  display: flex;
+}
+
+.process-view-header-primary > * {
+  flex-shrink: 0;
+}
+
+@container process-view (width < 800px) {
+  .process-view-header-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 0.75rem;
+    row-gap: 0.75rem;
+  }
+
+  .process-view-header-controls {
+    display: contents;
+  }
+
+  .process-view-header-primary {
+    grid-column: 1;
+    grid-row: 2;
+    width: 100%;
+    flex: 1 1 auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+  }
+
+  .process-view-header-secondary {
+    grid-column: 2;
+    grid-row: 2;
+    margin-left: auto;
+  }
+
+  .process-view-zombie-action {
+    grid-column: 2;
+    grid-row: 1;
+    justify-content: flex-end;
+  }
+
+  .process-view-zombie-action .process-view-header-divider {
+    display: none;
+  }
+}
+
+@container process-view (width < 520px) {
+  .process-view-header-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .process-view-header-controls {
+    display: flex;
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+
+  .process-view-header-primary {
+    order: 1;
+    width: 100%;
+  }
+
+  .process-view-header-secondary {
+    order: 2;
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+
+  .process-view-zombie-action {
+    order: 3;
+    width: 100%;
+  }
+}
+
+@container process-view (width >= 900px) {
+  .process-view-guide-full {
+    display: flex;
+  }
+
+  .process-view-guide-compact {
+    display: none;
+  }
+}
+
+/* AI workspace responds to the actual monitor pane, not the OS window.
+   The main project pane can leave less than half the viewport for monitor
+   content, so viewport media queries make CJK labels collapse vertically. */
+@container monitor (width >= 800px) {
+  .ai-task-connect-label {
+    display: inline;
+  }
+}
+
+@container monitor (width < 700px) {
+  .ai-workspace-navigation {
+    gap: 0.125rem;
+    padding-left: 0.25rem;
+    padding-right: 0.25rem;
+  }
+
+  .ai-workspace-nav-item {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+
+  .ai-task-summary {
+    display: none;
+  }
+
+  .ai-task-card-header {
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .ai-task-card-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    column-gap: 0.5rem;
+    row-gap: 0.25rem;
+  }
+
+  .ai-task-card-action {
+    opacity: 1;
+  }
+}
+
 /* ========================================
    Responsive Auto Grid — Container Query Based
    Uses density-aware gap variables with enforced minimum of 12px.
@@ -663,9 +948,35 @@ select option {
   );
 }
 
+.monitor-card-grid > * {
+  min-width: 0;
+}
+
 @container monitor (width < 600px) {
   .monitor-card-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@container monitor (width < 700px) {
+  .window-view-header-actions {
+    flex-basis: 100%;
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .window-view-tabs-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .window-view-tabs {
+    width: 100%;
+  }
+
+  .window-view-search,
+  .window-view-search-input {
+    width: 100%;
   }
 }
 
@@ -750,8 +1061,18 @@ select option {
 /* Hero Stats responsive grid */
 .hero-stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 112px), 1fr));
   align-items: stretch;
+}
+
+@media (max-height: 720px) {
+  .hero-stats-grid {
+    --hero-stat-value-max-size: 24px;
+  }
+
+  .hero-stat-card {
+    padding: 4px 8px;
+  }
 }
 
 @container panel (width < 200px) {
@@ -816,6 +1137,28 @@ select option {
 
 @container monitor (width < 500px) {
   .stat-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.stat-grid.ai-hero-stat-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+@container monitor (width < 960px) {
+  .stat-grid.ai-hero-stat-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container monitor (width < 640px) {
+  .stat-grid.ai-hero-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container monitor (width < 500px) {
+  .stat-grid.ai-hero-stat-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -909,6 +1252,7 @@ select option {
 
 .stat-card-value {
   font-size: clamp(16px, 3cqi, 24px);
+  white-space: nowrap;
 }
 
 @container monitor (width < 800px) {
@@ -920,6 +1264,69 @@ select option {
 @container monitor (width < 500px) {
   .stat-card-value {
     font-size: clamp(12px, 4cqi, 16px);
+  }
+}
+
+.stat-card-container {
+  container-name: stat-card;
+  container-type: inline-size;
+}
+
+.metric-reading {
+  display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+.metric-reading__prefix,
+.metric-reading__unit {
+  flex: 0 0 auto;
+  font-size: 0.68em;
+  font-family: var(--font-body);
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.metric-reading__value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container stat-card (width < 176px) {
+  .stat-card-layout {
+    gap: 0.375rem;
+  }
+
+  .stat-card-icon {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+
+  .stat-card-value {
+    font-size: clamp(0.875rem, 12cqi, 1.125rem);
+  }
+
+  .stat-card-label {
+    font-size: 0.625rem;
+    letter-spacing: 0.04em;
+  }
+
+  .stat-card-detail,
+  .stat-card-secondary {
+    display: none;
+  }
+}
+
+@container stat-card (width < 128px) {
+  .stat-card-icon {
+    display: none;
+  }
+
+  .stat-card-value {
+    font-size: clamp(0.8125rem, 14cqi, 1rem);
   }
 }
 
@@ -1070,7 +1477,7 @@ select option {
 
 /* ========================================
    Project list density compaction
-   Keeps compact mode at 64px virtual rows so 1366x768 shows 8+ cards.
+   Virtual rows use the estimate only until their real card height is measured.
    ======================================== */
 
 .project-list-scroll {
@@ -1078,13 +1485,55 @@ select option {
 }
 
 .project-list-row {
+  position: relative;
   box-sizing: border-box;
-  height: 100%;
   padding-bottom: var(--project-list-row-gap);
+  overflow: hidden;
 }
 
 .project-list-row .project-card {
-  min-height: calc(100% - var(--project-list-row-gap));
+  box-sizing: border-box;
+  container-name: project-card;
+  container-type: inline-size;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.project-list-virtual-row:hover {
+  z-index: 2;
+}
+
+.project-list-row:hover {
+  overflow: visible;
+}
+
+.project-list-row .project-card.monitor-card:hover {
+  transform: translateY(-4px) scale(1.015);
+}
+
+.project-card-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+}
+
+.project-card .project-card-actions {
+  opacity: 1;
+  transform: none;
+}
+
+@container project-card (width < 440px) {
+  .project-card-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .project-card-actions {
+    grid-row: 2;
+    min-width: 0;
+    justify-content: flex-end;
+    overflow-x: auto;
+  }
 }
 
 [data-density="compact"] .project-list-header {
@@ -1106,14 +1555,11 @@ select option {
 }
 
 [data-density="compact"] .project-list-row .project-card {
-  height: calc(100% - var(--project-list-row-gap));
-  max-height: calc(100% - var(--project-list-row-gap));
-  overflow: hidden;
+  padding: 8px 10px;
 }
 
 [data-density="compact"] .project-card {
-  min-width: var(--project-card-min-width, 220px);
-  padding: 6px 8px;
+  min-width: 0;
 }
 
 [data-density="compact"] .project-card-layout {
@@ -1186,10 +1632,6 @@ select option {
 
 [data-density="standard"] .project-list-scroll {
   --project-list-row-gap: 12px;
-}
-
-[data-density="standard"] .project-card {
-  --project-card-min-width: 240px;
 }
 
 /* ========================================
@@ -1284,6 +1726,96 @@ select option {
   transition: width var(--motion-duration-normal, 250ms) var(--motion-easing, linear),
               min-width var(--motion-duration-normal, 250ms) var(--motion-easing, linear);
   overflow: hidden;
+}
+
+@keyframes content-switch-enter {
+  from {
+    opacity: 0.72;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.content-switch-enter {
+  animation: content-switch-enter var(--motion-duration-normal) cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes resident-switch-cue {
+  from {
+    opacity: 0.18;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(0);
+  }
+}
+
+.resident-switch-cue {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  opacity: 0;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--text-accent) 8%, transparent), transparent 18%);
+  animation: resident-switch-cue var(--motion-duration-normal) cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.content-tab-transition {
+  transition-property: color, background-color, border-color;
+  transition-duration: var(--motion-duration-fast);
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.content-tab-indicator-transition {
+  transition-property: left, width;
+  transition-duration: var(--motion-duration-normal);
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+html[data-motion-level="reduced"] .content-switch-enter {
+  animation: none !important;
+  opacity: 1;
+  transform: none;
+}
+
+html[data-motion-level="reduced"] .resident-switch-cue {
+  animation: none !important;
+}
+
+html[data-a11y-reduced-motion="true"] .content-switch-enter {
+  animation: none !important;
+  opacity: 1;
+  transform: none;
+}
+
+html[data-a11y-reduced-motion="true"] .resident-switch-cue {
+  animation: none !important;
+}
+
+html[data-motion-reduced="true"] .content-switch-enter {
+  animation: none !important;
+  opacity: 1;
+  transform: none;
+}
+
+html[data-motion-reduced="true"] .resident-switch-cue {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .content-switch-enter {
+    animation: none !important;
+    opacity: 1;
+    transform: none;
+  }
+
+
+  .resident-switch-cue {
+    animation: none !important;
+  }
 }
 
 /* rem widths so the rail scales with zoom and matches Sidebar.tsx
@@ -1384,7 +1916,7 @@ select option {
   border: 1px solid rgba(0, 255, 255, 0.1);
 }
 
-/* Cyberpunk scrollbar overrides removed -- scrollbars hidden globally */
+/* Cyberpunk uses the shared visible, theme-token scrollbar above. */
 
 /* --- Swiss: Clean, restrained, functional --- */
 [data-theme="swiss"] .card,
@@ -1438,7 +1970,7 @@ select option {
   display: none;
 }
 
-/* Swiss scrollbar overrides removed -- scrollbars hidden globally */
+/* Swiss uses the shared visible, theme-token scrollbar above. */
 
 /* ========================================
    Cyberpunk Dot-Grid Background Utility
@@ -1517,6 +2049,18 @@ body {
 .responsive-container {
   container-type: inline-size;
   container-name: devhub-panel;
+}
+
+.port-detail-responsive {
+  container-type: inline-size;
+  container-name: port-detail;
+}
+
+@container port-detail (width < 400px) {
+  .port-detail-header-decorative-icon,
+  .port-detail-header-back-label {
+    display: none;
+  }
 }
 
 .responsive-app-shell,

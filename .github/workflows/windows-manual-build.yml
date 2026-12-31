@@ -1,0 +1,128 @@
+name: Windows manual current-source compile
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_manifest_sha256:
+        description: Full SHA-256 printed by the approved local source snapshot export
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Same repository/group only; GitHub pending replacement is not a FIFO queue.
+concurrency:
+  group: devhub-windows-manual-build
+  cancel-in-progress: false
+
+jobs:
+  compile:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      EXPECTED_SOURCE_SHA256: ${{ inputs.expected_manifest_sha256 }}
+      NODE_OPTIONS: --max-old-space-size=3072
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+    steps:
+      - name: Checkout the selected snapshot commit without persistent credentials
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        env:
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+          GIT_CONFIG_KEY_1: core.eol
+          GIT_CONFIG_VALUE_1: lf
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 1
+          lfs: false
+          submodules: false
+
+      - name: Set up Node 24 x64 without a dependency cache
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Verify complete source bytes before any dependency installation
+        id: precheck
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/ci-source-snapshot.mjs verify . "$env:EXPECTED_SOURCE_SHA256" pre
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install, typecheck and compile serially with the exact pnpm pin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script:commands = @()
+          function Invoke-Checked([string]$File, [string[]]$Arguments, [switch]$Capture) {
+            if ($Capture) {
+              $output = & $File @Arguments
+            } else {
+              & $File @Arguments
+            }
+            $code = $LASTEXITCODE
+            $script:commands += [ordered]@{ command = "$File $($Arguments -join ' ')"; exitCode = $code }
+            if ($code -ne 0) { throw "$File failed with exit code $code" }
+            if ($Capture) { return ($output -join "`n") }
+          }
+          try {
+            Invoke-Checked -File node -Arguments @('--version')
+            Invoke-Checked -File corepack.cmd -Arguments @('--version')
+            $pnpm = (Invoke-Checked -File corepack.cmd -Arguments @('pnpm@11.13.1', '--version') -Capture).Trim()
+            if ($pnpm -ne '11.13.1') { throw 'Unexpected pnpm version' }
+            Set-Content ci-artifacts/pnpm-version.txt $pnpm -Encoding utf8
+            Invoke-Checked -File corepack.cmd -Arguments @('pnpm@11.13.1', 'install', '--frozen-lockfile')
+            Invoke-Checked -File corepack.cmd -Arguments @('pnpm@11.13.1', 'run', 'typecheck')
+            Invoke-Checked -File corepack.cmd -Arguments @('pnpm@11.13.1', 'run', 'build')
+          } finally {
+            ConvertTo-Json -InputObject @($script:commands) -Depth 4 | Set-Content ci-artifacts/commands.json -Encoding utf8
+          }
+
+      - name: Reject post-build input mutation even after an earlier command failed
+        if: ${{ always() && steps.precheck.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/ci-source-snapshot.mjs verify . "$env:EXPECTED_SOURCE_SHA256" post
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Bind successful compile outputs to source, command exits and runner provenance
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/ci-source-snapshot.mjs receipt . "$env:EXPECTED_SOURCE_SHA256"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload only compiled trees and their exact receipts (not a runnable package)
+        id: artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: devhub-compile-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: false
+          path: |
+            out/main/**
+            out/preload/**
+            out/renderer/**
+            ci-artifacts/source-manifest.json
+            ci-artifacts/source-precheck.json
+            ci-artifacts/source-postcheck.json
+            ci-artifacts/output-manifest.json
+            ci-artifacts/commands.json
+            ci-artifacts/pnpm-version.txt
+            ci-artifacts/build-receipt.json
+
+      - name: Record the uploaded archive digest separately from its internal receipt
+        env:
+          ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+        run: |
+          @("Artifact ID: $env:ARTIFACT_ID", "Artifact archive SHA-256: $env:ARTIFACT_DIGEST", 'Compile only; no native load, package, UI or acceptance result.') | Add-Content $env:GITHUB_STEP_SUMMARY

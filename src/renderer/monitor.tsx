@@ -2,6 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import ReactDOM from 'react-dom/client'
 import type { MonitorPopout, MonitorPopoutLayout, MonitorSnapshot, MonitorTool, MonitorWindowState } from '@shared/schemas/r8-runtime'
 import { MonitorWindowCards } from './components/monitor/MonitorWindowCards'
+import { useT } from './hooks/useT'
+import i18n from './i18n'
+import { installLegacyDomLocalizer } from './i18n/legacy-dom-localizer'
 import './styles/globals.css'
 
 type MonitorPrefsDraft = Pick<MonitorWindowState, 'alwaysOnTop' | 'opacity'>
@@ -13,6 +16,7 @@ function errorMessage(error: unknown): string {
 }
 
 function MonitorApp(): React.JSX.Element {
+  const { t } = useT()
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null)
   const [popouts, setPopouts] = useState<MonitorPopout[]>([])
   const [prefsDraft, setPrefsDraft] = useState<MonitorPrefsDraft>(FALLBACK_PREFS)
@@ -121,16 +125,16 @@ function MonitorApp(): React.JSX.Element {
     <main className="min-h-screen p-4" data-r8c-monitor-dedicated="true">
       <header className="mb-4 flex items-start justify-between gap-3">
         <div>
-          <div className="text-[10px] font-bold uppercase tracking-[0.2em] text-accent">R8 Monitor</div>
-          <h1 className="text-xl font-bold text-text-primary">AI Monitor Window</h1>
-          <p className="mt-1 text-xs text-text-muted">Dedicated renderer and monitor-only preload.</p>
+          <div className="text-[10px] font-bold uppercase tracking-[0.2em] text-accent">{t('monitor.standalone.eyebrow', 'R8 Monitor')}</div>
+          <h1 className="text-xl font-bold text-text-primary">{t('monitor.standalone.title', 'AI Monitor Window')}</h1>
+          <p className="mt-1 text-xs text-text-muted">{t('monitor.standalone.subtitle', 'Dedicated renderer and monitor-only preload.')}</p>
         </div>
         <button
           type="button"
           className="border border-surface-700 bg-surface-900 px-2 py-1 text-[10px] font-bold text-text-secondary hover:border-accent hover:text-accent radius-sm"
           onClick={() => { void window.devhub.r8.monitor.close().catch(closeError => setError(errorMessage(closeError))) }}
         >
-          Close
+          {t('monitor.standalone.close', 'Close')}
         </button>
       </header>
 
@@ -162,3 +166,6 @@ ReactDOM.createRoot(root).render(
     <MonitorApp />
   </React.StrictMode>
 )
+
+const disposeLegacyDomLocalizer = installLegacyDomLocalizer(i18n)
+window.addEventListener('beforeunload', disposeLegacyDomLocalizer, { once: true })

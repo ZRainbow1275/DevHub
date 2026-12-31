@@ -2,6 +2,7 @@ import { STATUSBAR_LIMITS, statusAggregateSchema, type StatusAggregate } from '@
 
 export interface StatusAggregatorOptions {
   readonly intervalMs?: number
+  readonly shouldPublishPeriodically?: () => boolean
   readonly readAggregate: () => StatusAggregate | Promise<StatusAggregate>
   readonly publish: (aggregate: StatusAggregate) => void
   readonly onError?: (error: unknown) => void
@@ -21,10 +22,11 @@ export class StatusAggregator {
 
   start(): void {
     if (this.interval) return
-    void this.publishNow()
-    this.interval = setInterval(() => {
-      void this.publishNow()
-    }, this.options.intervalMs ?? STATUSBAR_LIMITS.REFRESH_INTERVAL_MS)
+    const tick = (): void => {
+      if (this.options.shouldPublishPeriodically?.() !== false) void this.publishNow()
+    }
+    tick()
+    this.interval = setInterval(tick, this.options.intervalMs ?? STATUSBAR_LIMITS.REFRESH_INTERVAL_MS)
     this.interval.unref?.()
   }
 

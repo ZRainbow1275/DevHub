@@ -2,10 +2,9 @@
 """Local DevHub CSV batch bridge.
 
 The script intentionally uses only Python's standard library. It reads a real
-CSV file, emits JSON-line session/task events, and attempts a Windows named-pipe
-connection when DevHub supplies --pipe. If the pipe is unavailable it falls back
-to stdout so DevHub can still observe the child process without fabricating
-success.
+CSV file and uses separate event/control named-pipe channels when DevHub supplies
+both paths. If either channel is unavailable it falls back to stdout so DevHub
+can still observe the child process without fabricating success.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--csv", required=True, dest="csv_path")
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--pipe", default="")
+    parser.add_argument("--control-pipe", default="")
     parser.add_argument("--concurrent", type=int, default=3)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
@@ -79,36 +79,54 @@ def parse_control_line(raw: bytes) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def start_control_reader(control_path: str, writer: BinaryIO | None, session_id: str, output_lock: threading.Lock | None) -> ControlState:
-    control_reader = open_pipe(control_path) if writer is not None and control_path else None
+def start_control_reader(
+    control_reader: BinaryIO | None,
+    session_id: str,
+) -> ControlState:
     state = ControlState(initially_paused=control_reader is not None, control_reader=control_reader)
-    if writer is None or control_reader is None:
+    if control_reader is None:
         return state
 
     def run() -> None:
+        pending = b""
         try:
             while not state.stop.is_set():
                 try:
-                    control = parse_control_line(control_reader.readline())
+                    chunk = os.read(control_reader.fileno(), 4096)
                 except OSError:
                     return
-                if control is None:
+                if not chunk:
                     return
-                action = control.get("action")
-                if action == "pause":
-                    state.paused.set()
-                elif action == "resume":
-                    state.paused.clear()
-                else:
-                    action = "unknown"
-                state.events.put({"action": action, "sessionId": session_id})
-                emit(writer, "control-ack", {
-                    "sessionId": session_id,
-                    "action": action,
-                    "transport": "named-pipe",
-                }, output_lock)
+                pending += chunk
+                if len(pending) > 65_536:
+                    return
+                while b"\n" in pending:
+                    raw, pending = pending.split(b"\n", 1)
+                    control = parse_control_line(raw.rstrip(b"\r"))
+                    if control is None:
+                        continue
+                    if state.stop.is_set():
+                        return
+                    action = control.get("action")
+                    if action == "pause":
+                        state.paused.set()
+                    elif action == "resume":
+                        state.paused.clear()
+                    else:
+                        action = "unknown"
+                    request_id = control.get("requestId")
+                    event = {"action": action, "sessionId": session_id}
+                    if isinstance(request_id, str):
+                        event["requestId"] = request_id
+                    state.events.put(event)
+                    emit(control_reader, "control-ack", {
+                        "sessionId": session_id,
+                        "action": action,
+                        **({"requestId": request_id} if isinstance(request_id, str) else {}),
+                        "transport": "named-pipe",
+                    })
         finally:
-            control_reader.close()
+            state.stop.set()
 
     threading.Thread(target=run, name=f"devhub-csv-control-{session_id}", daemon=True).start()
     return state
@@ -138,8 +156,16 @@ def main() -> int:
     args = parse_args()
     csv_path = Path(args.csv_path).resolve()
     writer = open_pipe(args.pipe)
+    control_reader = open_pipe(args.control_pipe)
+    if (writer is None) != (control_reader is None):
+        if writer is not None:
+            writer.close()
+        if control_reader is not None:
+            control_reader.close()
+        writer = None
+        control_reader = None
     output_lock = threading.Lock() if writer is not None else None
-    control_state = start_control_reader(args.pipe, writer, args.session_id, output_lock)
+    control_state = start_control_reader(control_reader, args.session_id)
     per_row_delay = row_delay_seconds()
     try:
         rows = read_rows(csv_path)
@@ -186,8 +212,6 @@ def main() -> int:
         return 1
     finally:
         control_state.stop.set()
-        if control_state.control_reader is not None:
-            control_state.control_reader.close()
         if writer is not None:
             writer.close()
 

@@ -1,10 +1,15 @@
 import { create } from 'zustand'
-import { Project, LogEntry } from '@shared/types'
+import type { Project, LogEntry } from '@shared/types'
 import { redactLogEntry } from '@shared/utils/logRedactor'
+
+export type ProjectRefreshState = 'idle' | 'refreshing' | 'updated' | 'ready' | 'degraded'
 
 interface ProjectState {
   projects: Project[]
   selectedProjectId: string | null
+  refreshState: ProjectRefreshState
+  refreshError: string | null
+  refreshRevision: number
   logs: Map<string, LogEntry[]>
   filter: {
     tag: string | null
@@ -14,6 +19,7 @@ interface ProjectState {
 
   // Actions
   setProjects: (projects: Project[]) => void
+  setProjectRefreshState: (refreshState: ProjectRefreshState, refreshError?: string) => void
   addProject: (project: Project) => void
   updateProject: (id: string, updates: Partial<Project>) => void
   removeProject: (id: string) => void
@@ -34,9 +40,32 @@ interface ProjectState {
 
 const MAX_LOGS_PER_PROJECT = 5000
 
+function sameStrings(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+function sameProject(left: Project, right: Project): boolean {
+  return left.id === right.id
+    && left.name === right.name
+    && left.path === right.path
+    && sameStrings(left.scripts, right.scripts)
+    && left.defaultScript === right.defaultScript
+    && left.projectType === right.projectType
+    && sameStrings(left.tags, right.tags)
+    && left.group === right.group
+    && left.status === right.status
+    && left.port === right.port
+    && left.pid === right.pid
+    && left.createdAt === right.createdAt
+    && left.updatedAt === right.updatedAt
+}
+
 export const useProjectStore = create<ProjectState>((set, get) => ({
   projects: [],
   selectedProjectId: null,
+  refreshState: 'idle',
+  refreshError: null,
+  refreshRevision: 0,
   logs: new Map(),
   filter: {
     tag: null,
@@ -44,7 +73,22 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     search: ''
   },
 
-  setProjects: (projects) => set({ projects }),
+  setProjects: (projects) => set((state) => {
+    const previous = new Map(state.projects.map(project => [project.id, project]))
+    const next = projects.map(project => {
+      const current = previous.get(project.id)
+      return current && sameProject(current, project) ? current : project
+    })
+    return next.length === state.projects.length && next.every((project, index) => project === state.projects[index])
+      ? state
+      : { projects: next }
+  }),
+
+  setProjectRefreshState: (refreshState, refreshError) => set((state) => ({
+    refreshState,
+    refreshError: refreshState === 'degraded' ? (refreshError ?? 'Project refresh failed') : null,
+    refreshRevision: state.refreshRevision + 1,
+  })),
 
   addProject: (project) =>
     set((state) => ({
@@ -59,11 +103,15 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     })),
 
   removeProject: (id) =>
-    set((state) => ({
-      projects: state.projects.filter((p) => p.id !== id),
-      selectedProjectId:
-        state.selectedProjectId === id ? null : state.selectedProjectId
-    })),
+    set((state) => {
+      const logs = new Map(state.logs)
+      logs.delete(id)
+      return {
+        projects: state.projects.filter((p) => p.id !== id),
+        selectedProjectId: state.selectedProjectId === id ? null : state.selectedProjectId,
+        logs
+      }
+    }),
 
   selectProject: (id) => set({ selectedProjectId: id }),
 

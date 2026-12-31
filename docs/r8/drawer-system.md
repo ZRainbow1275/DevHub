@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document records the verified R8.B spec-03 implementation for the five-slot drawer system. The implementation provides the real renderer host, state model, executable IPC persistence, layout save/load, Drawer to popout morphing, BrowserWindow popout return-to-Drawer, and benchmark evidence without replacing the existing three-pane monitor IA.
+This document records the current R8.B spec-03 implementation for the four-slot drawer system. The implementation provides the real renderer host, state model, executable IPC persistence, layout save/load, Drawer-to-BrowserWindow morphing, and BrowserWindow return-to-Drawer without replacing the existing three-pane monitor IA.
 
 ## Implemented Runtime Path
 
@@ -16,15 +16,19 @@ This document records the verified R8.B spec-03 implementation for the five-slot
 - IPC registration: `src/main/ipc/r8RuntimeHandlers.ts`.
 - Preload bridge: `src/preload/index.ts`.
 
-## Five Slots
+## Four Active Slots
 
 | Slot | Default Content | Default Size | Z-Index |
 | --- | --- | ---: | ---: |
 | `top` | `notifications.top` | `80px` height | `2000` |
 | `right` | `monitor.port-detail` | `360px` width | `2010` |
 | `bottom` | `observability` | `240px` height | `2020` |
-| `floating` | `popout.manager` | `320px` width | `4000` |
 | `statusbar` | `statusbar.aggregate` | `28px` height | `1500` |
+
+The legacy `floating` enum value remains parse-compatible only. Persisted
+floating state/layout rows are dropped per record, `drawer:set-state` rejects
+that slot, and no launcher or host renders it. `popout.manager` is available in
+the docked RIGHT drawer.
 
 The main content is padded by the open top, right, and bottom slots through `--drawer-top`, `--drawer-right`, `--drawer-bottom`, and `--motion-drawer`. This keeps the original three-pane IA intact when drawers are closed and lets open drawers compress the active content area instead of deleting existing panels.
 
@@ -58,9 +62,9 @@ Commands are delivered to the renderer via the existing `r8:command-event` strea
 
 ## Popout Return Path
 
-The floating `popout.manager` drawer lists active BrowserWindow popouts from the real `window.devhub.r8.popout.list()` bridge. Each active popout exposes a `收回 Drawer` action that calls the existing `drawer:morph-from-popout` bridge through `useDrawerStore.morphFromPopout()`. The runtime closes the live secondary BrowserWindow, marks the popout closed in `electron-store`, and opens the target Drawer slot with the original `targetId` as content.
+The RIGHT `popout.manager` drawer lists supported active BrowserWindow records from the real `window.devhub.r8.popout.list()` bridge. It ignores retired floating records and handoffs. Each eligible popout exposes a `收回 Drawer` action that calls the existing `drawer:morph-from-popout` bridge through `useDrawerStore.morphFromPopout()`. The runtime closes the live secondary BrowserWindow, marks the popout closed in `electron-store`, and opens the original active Drawer slot with the same content.
 
-`devhub/e2e/example.spec.ts` verifies this against a real Electron BrowserWindow popout: it creates a live `browserwindow` popout, opens the floating manager drawer, clicks the return action, observes the popout window close, verifies `drawer-right` is visible, and checks persisted drawer/popout state through IPC.
+`e2e/example.spec.ts` verifies this against a real Electron BrowserWindow popout: it creates a live `browserwindow` popout, opens `popout.manager` in RIGHT, recalls the exact record, observes the popout window close, verifies `drawer-right` is visible, and checks persisted drawer/popout state through IPC.
 
 ## Benchmark
 
@@ -80,7 +84,7 @@ The 2026-05-16 run produced:
 
 Implemented and validated:
 
-- Five simultaneous renderer slots with launcher buttons and deterministic test IDs.
+- Four docked renderer slots with launcher buttons and deterministic test IDs.
 - Resize handles using pointer events with cleanup of global listeners.
 - Header controls for pin, close, and Drawer to popout morph.
 - Built-in registry for twelve content IDs.
@@ -88,7 +92,7 @@ Implemented and validated:
 - Real notification, status aggregate, and popout-list content adapters where current IPC sources exist.
 - Electron-store-backed state and layout persistence through `R8RuntimeService`.
 - Real Electron restart persistence for the right Drawer slot.
-- Real Electron BrowserWindow return-to-Drawer path through the floating Popout Manager drawer.
+- Real Electron BrowserWindow return-to-Drawer path through the RIGHT Popout Manager drawer.
 - Production Chromium benchmark for 1000 open/close cycles and 2000 `drawer:set-state` persistence calls.
 
 Intentional ownership boundaries:

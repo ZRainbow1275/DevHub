@@ -1,7 +1,7 @@
-import type { DrawerSlot } from '@shared/schemas/r8-runtime'
+import type { ActiveDrawerSlot } from '../components/drawer/drawer-model'
 import { useDrawerStore } from '../stores/drawerStore'
 
-export function useDrawer(slot: DrawerSlot) {
+export function useDrawer(slot: ActiveDrawerSlot) {
   const state = useDrawerStore(store => store.states[slot])
   const hydrated = useDrawerStore(store => store.hydrated)
   const error = useDrawerStore(store => store.error)

@@ -176,7 +176,11 @@ export function searchCommandEntries(
     .sort((left, right) => left.score - right.score)
 }
 
-export function buildRecentCommandEntries(entries: CommandRenderEntry[], history: CommandHistoryEntry[]): CommandRenderEntry[] {
+export function buildRecentCommandEntries(
+  entries: CommandRenderEntry[],
+  history: CommandHistoryEntry[],
+  formatDescription: (entry: CommandHistoryEntry) => string,
+): CommandRenderEntry[] {
   const byId = new Map(entries.map(item => [item.entry.id, item]))
   const seen = new Set<string>()
   const recent: CommandRenderEntry[] = []
@@ -190,7 +194,7 @@ export function buildRecentCommandEntries(entries: CommandRenderEntry[], history
       entry: {
         ...renderEntry.entry,
         category: 'history',
-        description: `最近使用 ${historyEntry.useCount} 次，最后一次 ${new Date(historyEntry.invokedAt).toLocaleString()}`
+        description: formatDescription(historyEntry)
       },
       titleMatchRanges: renderEntry.titleMatchRanges
     })

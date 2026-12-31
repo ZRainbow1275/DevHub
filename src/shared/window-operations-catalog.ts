@@ -123,7 +123,8 @@ export const WINDOW_OPERATION_CATALOG: readonly WindowOperationCatalogItem[] = [
     kind: 'send-safe-keys',
     label: '发送安全按键',
     description: '向目标窗口发送允许列表内的键盘事件，执行前必须确认目标窗口',
-    category: 'state'
+    category: 'danger',
+    danger: true
   },
   {
     kind: 'close',

@@ -1,5 +1,6 @@
 import { useRef, useEffect } from 'react'
 import { useLogs } from '../../hooks/useLogs'
+import { useT } from '../../hooks/useT'
 import { LogEntry } from '@shared/types'
 import { TerminalIcon, TrashIcon } from '../icons'
 
@@ -10,6 +11,7 @@ interface LogPanelProps {
 
 export function LogPanel({ projectId, projectName }: LogPanelProps) {
   const { logs, clearLogs } = useLogs(projectId)
+  const { t, locale } = useT()
   const containerRef = useRef<HTMLDivElement>(null)
   const autoScrollRef = useRef(true)
 
@@ -28,7 +30,7 @@ export function LogPanel({ projectId, projectName }: LogPanelProps) {
 
   const formatTime = (timestamp: number) => {
     const date = new Date(timestamp)
-    return date.toLocaleTimeString('zh-CN', {
+    return date.toLocaleTimeString(locale, {
       hour: '2-digit',
       minute: '2-digit',
       second: '2-digit'
@@ -62,9 +64,9 @@ export function LogPanel({ projectId, projectName }: LogPanelProps) {
             className="text-text-tertiary font-bold uppercase tracking-wider"
             style={{ fontFamily: 'var(--font-display)', fontSize: '14px' }}
           >
-            选择一个项目查看日志
+            {t('logPanel.selectProject')}
           </p>
-          <p className="text-text-muted text-xs mt-2">在左侧列表中点击项目</p>
+          <p className="text-text-muted text-xs mt-2">{t('logPanel.selectProjectHint')}</p>
         </div>
       </div>
     )
@@ -83,17 +85,17 @@ export function LogPanel({ projectId, projectName }: LogPanelProps) {
           </div>
           <div>
             <h3 className="text-sm font-semibold text-text-primary">{projectName}</h3>
-            <p className="text-xs text-text-muted">终端输出</p>
+            <p className="text-xs text-text-muted">{t('logPanel.terminalOutput')}</p>
           </div>
         </div>
         <div className="flex items-center gap-2 relative z-10">
           <span className="text-xs text-text-primary font-bold bg-surface-800 px-2 py-1 border-l-2 border-gold tabular-nums radius-sm">
-            {logs.length} 条日志
+            {t('logPanel.entryCount').replace('{{count}}', String(logs.length))}
           </span>
           <button
             onClick={clearLogs}
             className="btn-icon-sm text-text-muted hover:text-error hover:bg-error/10"
-            title="清除日志"
+            title={t('logPanel.clear')}
           >
             <TrashIcon size={16} />
           </button>
@@ -108,8 +110,8 @@ export function LogPanel({ projectId, projectName }: LogPanelProps) {
       >
         {logs.length === 0 ? (
           <div className="flex items-center gap-2 text-text-muted px-5">
-            <span className="w-2 h-2 bg-success animate-pulse radius-sm" />
-            <span className="italic">等待输出...</span>
+            <span className="h-2 w-2 bg-success radius-sm" />
+            <span className="italic">{t('logPanel.waiting')}</span>
           </div>
         ) : (
           <div className="space-y-0">
@@ -128,7 +130,7 @@ export function LogPanel({ projectId, projectName }: LogPanelProps) {
         {logs.length > 0 && (
           <div className="flex items-center gap-1 mt-2 px-5">
             <span className="text-success font-bold">&gt;</span>
-            <span className="inline-block w-2 h-4 bg-accent animate-pulse radius-sm" />
+            <span className="inline-block h-4 w-2 bg-accent radius-sm" />
           </div>
         )}
       </div>

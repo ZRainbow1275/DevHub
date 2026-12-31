@@ -5,19 +5,28 @@
  * NOTE: This file mirrors the API structure from src/preload/index.ts
  * and src/preload/extended.ts. Keep them in sync when adding new APIs.
  */
+import type { StartupProcessActivation } from '@shared/schemas/system-monitor'
 import type {
   Project,
   LogEntry,
   CodingTool,
   AppSettings,
-  ProjectType,
+  AppSettingsUpdate,
   ProjectOpenTarget,
+  ProjectScanProgress,
+  ProjectScanReport,
+  ProjectScanResult,
+  ProjectScanStartRequest,
+  ProjectScanStartResponse,
+  ProjectWatcherEvent,
+  ProjectWatcherRuntimeState,
   ThemeOption
 } from '@shared/types'
 
 import type {
   GitInfo,
-  ProjectDependencies
+  ProjectDependencies,
+  ProjectDetailQueryOptions
 } from '@shared/types-extended'
 import type {
   ExportDiagnosticBundleRequest,
@@ -28,11 +37,34 @@ import type {
   RuntimeMetricsSnapshot
 } from '@shared/observability'
 import type { ScopedFlow, ScopedTopologyGraph, TopologyScope } from '@shared/topology/scope'
+import type { AITaskNotificationTarget } from '@shared/schemas/notification'
+import type { ClosePreference, WindowCloseRequest, WindowCloseResolve, WindowCloseResult } from '@shared/schemas/window-close'
+import type { EnvironmentUpdateApi } from '@shared/schemas/environment-update'
+import type { OsNotificationTestResult, ResourceNotificationNavigation } from '@shared/schemas/notification'
+import type {
+  TabSession,
+  TabGroup,
+  TabCaptureCurrentRequest,
+  TabBatchRelaunchRequest,
+  TabBatchEstimate,
+  TabBatchRelaunchResult,
+  TabBatchProgressEvent,
+  TabRecoverableResponse
+} from '@shared/schemas/tab-session'
 import type {
   BrowserPopout,
+  BrowserPopoutCreateResult,
   ClaudeCostSummary,
   ClaudeStreamEvent,
   CliOutputEvent,
+  CliState,
+  Profile,
+  ProfileDeleteResult,
+  ProfileLaunchPlan,
+  ProfileMcpRef,
+  ProfileSkillRef,
+  ProfileSafetySummary,
+  ProfileL1Status,
   CsvLockResult,
   CsvLockStatus,
   CsvSaveResult,
@@ -55,6 +87,16 @@ import type {
   CsvTaskRow18,
   DrawerLayoutRecord,
   DrawerState,
+  DrawerTerminalSelection,
+  DrawerDetailSelection,
+  PortDetailTarget,
+  PortTargetResolutionRequest,
+  PortTargetResolutionResult,
+  WindowExactOperationData,
+  WindowExactOperationRequest,
+  WindowExactTarget,
+  WindowTargetResolutionRequest,
+  WindowTargetResolutionResult,
   FlowEventStreamPayload,
   FlowExportResult,
   FlowRequest,
@@ -74,6 +116,28 @@ import type {
   InjectCountdownStreamPayload,
   InjectFirstTimeRequiredPayload,
   InjectResult,
+  ConsoleTargetCapabilityResult,
+  ManagedTerminalCapabilities,
+  ManagedTerminalCloseRequest,
+  ManagedTerminalCreateRequest,
+  ManagedTerminalCreateResult,
+  ManagedTerminalExitEvent,
+  ManagedTerminalListResult,
+  ManagedTerminalOperationResult,
+  ManagedTerminalOutputEvent,
+  ManagedTerminalReadRequest,
+  ManagedTerminalReadResult,
+  ManagedTerminalResumeCodexRequest,
+  ManagedTerminalResizeRequest,
+  ManagedTerminalSessionRequest,
+  ManagedTerminalWriteRequest,
+  TerminalLaunchTarget,
+  RequestContinueConfig,
+  RequestContinueConfigSetRequest,
+  RequestContinueArmRequest,
+  RequestContinueArmEntry,
+  RequestContinueDisarmRequest,
+  RequestContinueSchedulerStreamPayload,
   NodeTemplate,
   QueueStats,
   R8IpcChannelDefinition,
@@ -99,6 +163,7 @@ import type {
   AppVersionInfo,
   SkillListStreamPayload,
   Skill,
+  SkillGetResult,
   SkillLoadError,
   SkillTemplate,
   SkillValidationResult,
@@ -113,10 +178,12 @@ import type {
   MisreportResponse,
   MonitorPopout,
   MonitorPopoutLayout,
+  MonitorPopoutSnapshotStream,
   MonitorSnapshot,
   MonitorTool,
   MonitorWindowState,
   PanelPopoutSurface,
+  PopoutTarget,
   ResetLearnedWeightsResponse,
   StateAssertionRule,
   StateTransitionEvent,
@@ -134,7 +201,6 @@ import type {
   TaskResultExportRequest,
   TaskResultExportResult,
   TaskRun,
-  ToolMonitorCard,
   ToolDetectResult,
   ToolDetectionState,
   ToolClearOverrideResponse,
@@ -183,12 +249,12 @@ import type {
   PermissionTtlGrant,
   PopoutBridgeMessage,
   PopoutScreenEvent,
+  PopoutWindowControlRequest,
+  PopoutWindowControlResponse,
   PortPopoutBatchRequest,
   PortPopoutBatchResponse,
   PortPopoutCloseRequest,
   PortPopoutCloseResponse,
-  PortPopoutDemoteRequest,
-  PortPopoutDemoteResponse,
   PortPopoutListResponse,
   PortPopoutOpenRequest,
   PortPopoutOpenResponse,
@@ -199,13 +265,20 @@ import type {
   PortPopoutPositionSaveResponse,
   PortPopoutSyncRequest,
   PortPopoutSyncResponse,
-  ProcessHistory,
   ProcessHistoryBatchResponse,
+  ProcessHistoryReadResult,
+  ProcessRelationshipResult,
+  ProcessShortHistoryResult,
   ProcessBatchCancelResponse,
   ProcessBatchProgress,
   ProcessBatchRequest,
   ProcessBatchStartResponse,
   ProcessBatchUndoResponse,
+  ProcessPriorityRequest,
+  ProcessTerminationRequest,
+  ProcessTerminationResult,
+  ProcessZombieCleanupRequest,
+  ProcessZombieCleanupResult,
   ProcessTag,
   ProcessTagColor,
   ProcessTagsImportResponse,
@@ -216,59 +289,63 @@ import type {
   ThumbnailBatchResponse,
   ThumbnailGroupsResponse,
   ThumbnailRefreshRequest,
+  AITaskWindowTarget,
+  AITaskWindowResponse,
   ThumbnailViewportConfigResponse,
   ThumbnailWallViewport,
   ThumbnailWindowAliasRequest,
   ThumbnailWindowAliasResponse,
-  MoveWindowToDesktopRequest,
-  MoveWindowToDesktopResponse,
-  MoveWindowToMonitorRequest,
-  MoveWindowToMonitorResponse,
   R8MonitorsResponse,
   VirtualDesktopListResponse,
   WindowVdWatchPayload,
-  WindowLayoutApplyRequest,
-  WindowLayoutApplyResponse,
   WindowLayoutListResponse,
   WindowLayoutSaveRequest,
   WindowLayoutSaveResponse,
   AttachedTopologyFavoriteChangeRequest,
   AttachedTopologyFavoriteChangeResult,
   TreemapLayout,
-  WindowBatchCancelResponse,
-  WindowBatchProgress,
-  WindowBatchRequest,
-  WindowBatchStartResponse,
-  WindowBatchUndoResponse,
   WindowVdInfoRequest,
   WindowVdInfoResponse,
+  PortDetailRequest,
+  PortReleaseRequest,
   ZodListSchemasResponse,
   ZodMigrationStatusResponse,
   ZodValidatePayloadResponse
 } from '@shared/schemas/r8-runtime'
 
+// source: 02-spec §4 — F2 system monitor types for the systemProcess bridge.
+import type {
+  ProcessSetModeResult,
+  SystemMetrics,
+  SystemMetricsScope,
+  ProcessGetUnifiedResult,
+  ProcessLoadDeepResult,
+  ProcessProbeRequest
+} from '@shared/schemas/system-monitor'
+
 import type {
   ProcessInfo,
   ProcessGroup,
-  ProcessRelationship,
   ProcessDeepDetail,
   AccessReport,
-  NetworkConnectionInfo,
-  LoadedModuleInfo,
+  ProcessConnectionsResult,
+  ProcessEnvironmentResult,
+  ProcessModulesResult,
   PortInfo,
   PortTopologyData,
   PortFocusData,
   PortDetailIncrementalResult,
   WindowInfo,
+  WindowScannerDiff,
+  WindowScanResult,
   WindowGroup,
   WindowLayout,
   WindowLayoutSnapshot,
-  ApplyLayoutIntent,
-  ApplyLayoutResult,
   TilePreset,
   MonitorInfo,
   AITask,
   AITaskHistory,
+  AITaskStatistics,
   AIToolType,
   AIToolDetectionConfig,
   CalibrationResult,
@@ -295,25 +372,13 @@ import type {
   ScannerResyncResponse,
   SystemSummary,
   ScannerStatus,
-  WindowFavoriteRecord,
-  WindowFavoriteToggleResult,
-  WindowOpenDirectoryResult,
-  WindowScreenshotResult
+  WindowFavoriteRecord
 } from '@shared/types-extended'
-
-/** AI task-specific statistics (active/completed/error counts by tool).
- *  Distinct from TaskStatistics in types-extended.ts which tracks historical duration metrics. */
-interface AITaskStatistics {
-  totalTasks: number
-  completedTasks: number
-  errorTasks: number
-  avgDuration: number
-  byTool: Record<AIToolType, number>
-}
 
 declare global {
   interface Window {
     devhub: {
+      environmentUpdates: EnvironmentUpdateApi
       // ==================== Projects ====================
       projects: {
         list: () => Promise<Project[]>
@@ -321,18 +386,24 @@ declare global {
         add: (path: string) => Promise<Project>
         remove: (id: string) => Promise<boolean>
         update: (id: string, updates: Partial<Project>) => Promise<Project | undefined>
-        scan: (scanPath?: string) => Promise<Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>>
-        scanDirectory: (dirPath: string) => Promise<Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>>
-        discover: () => Promise<Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>>
-        onAutoDiscovered: (callback: (projects: Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>) => void) => () => void
-        getGitInfo: (projectPath: string, options?: { force?: boolean }) => Promise<GitInfo | null>
-        getDependencies: (projectPath: string) => Promise<ProjectDependencies | null>
+        scan: (scanPath?: string) => Promise<ProjectScanResult[]>
+        scanDirectory: (dirPath: string) => Promise<ProjectScanResult[]>
+        discover: () => Promise<ProjectScanResult[]>
+        startScan: (request: ProjectScanStartRequest) => Promise<ProjectScanStartResponse>
+        cancelScan: (jobId: string) => Promise<{ cancelled: boolean }>
+        getScanStatus: () => Promise<ProjectScanProgress>
+        onScanProgress: (callback: (progress: ProjectScanProgress) => void) => () => void
+        onScanFinished: (callback: (report: ProjectScanReport) => void) => () => void
+        onAutoDiscovered: (callback: (projects: ProjectScanResult[]) => void) => () => void
+        getGitInfo: (projectPath: string, options?: ProjectDetailQueryOptions) => Promise<GitInfo | null>
+        getDependencies: (projectPath: string, options?: ProjectDetailQueryOptions) => Promise<ProjectDependencies | null>
         openIn: (projectPath: string, target: ProjectOpenTarget) => Promise<boolean>
         watcher?: {
-          start: (watchPaths?: string[]) => Promise<{ running: boolean }>
-          stop: () => Promise<{ running: boolean }>
-          status: () => Promise<{ running: boolean }>
-          onDetected: (callback: (events: Array<{ type: 'added' | 'removed'; dirPath: string; detections: Array<{ projectType: ProjectType; name: string; scripts: string[] }> }>) => void) => () => void
+          start: (watchPaths?: string[]) => Promise<ProjectWatcherRuntimeState>
+          stop: () => Promise<ProjectWatcherRuntimeState>
+          status: () => Promise<ProjectWatcherRuntimeState>
+          revalidate?: () => Promise<ProjectWatcherEvent[]>
+          onDetected: (callback: (events: ProjectWatcherEvent[]) => void) => () => void
         }
       }
 
@@ -349,6 +420,7 @@ declare global {
       // ==================== Logs ====================
       logs: {
         subscribe: (projectId: string) => void
+        unsubscribe: (projectId: string) => void
         onEntry: (callback: (entry: LogEntry) => void) => () => void
         clear: (projectId: string) => void
       }
@@ -361,8 +433,9 @@ declare global {
 
       // ==================== Settings ====================
       settings: {
+        lowMemoryRenderingSupported?: boolean
         get: () => Promise<AppSettings>
-        update: (updates: Partial<AppSettings>) => Promise<AppSettings>
+        update: (updates: AppSettingsUpdate) => Promise<AppSettings>
       }
 
       // ==================== i18n ====================
@@ -404,12 +477,17 @@ declare global {
 
       // ==================== Window Controls ====================
       window: {
+        takeStartupProcess: () => Promise<StartupProcessActivation>
+        setClosePreference: (input: ClosePreference) => Promise<AppSettings>
         minimize: () => void
         maximize: () => void
         close: () => void
         hideToTray: () => void
         forceClose: () => void
-        onCloseConfirm: (callback: () => void) => () => void
+        resolveClose: (input: WindowCloseResolve) => Promise<WindowCloseResult>
+        onCloseConfirm: (callback: (request: WindowCloseRequest) => void) => () => void
+        onCloseResult: (callback: (result: WindowCloseResult) => void) => () => void
+        onWorkbenchCheckout: (canRelease: () => boolean) => () => void
       }
 
       // ==================== Extended APIs ====================
@@ -417,32 +495,38 @@ declare global {
       // System Process API
       systemProcess: {
         scan: () => Promise<ServiceResult<ProcessInfo[]>>
+        setMode: (mode: 'dev' | 'all') => Promise<ProcessSetModeResult>
+        getSystemMetrics: (scope?: SystemMetricsScope) => Promise<SystemMetrics | null>
+        getUnified: (input?: { mode?: 'dev' | 'all'; includeDeep?: boolean }) => Promise<ProcessGetUnifiedResult>
+        loadDeep: (pids: number[]) => Promise<ProcessLoadDeepResult>
         getBasicInfo: (pid: number) => Promise<ProcessInfo | null>
-        kill: (pid: number) => Promise<boolean>
-        cleanupZombies: () => Promise<number>
+        kill: (request: ProcessTerminationRequest) => Promise<ProcessTerminationResult>
+        cleanupZombies: (request: ProcessZombieCleanupRequest) => Promise<ProcessZombieCleanupResult>
         getGroups: () => Promise<ProcessGroup[]>
         getProcessTree: (pid: number) => Promise<ProcessInfo[]>
-        getFullRelationship: (pid: number) => Promise<ProcessRelationship | null>
-        getProcessHistory: (pid: number) => Promise<{ cpuHistory: number[]; memoryHistory: number[] }>
+        getFullRelationship: (target: Extract<PopoutTarget, { kind: 'process' }>) => Promise<ProcessRelationshipResult>
+        getProcessHistory: (target: Extract<PopoutTarget, { kind: 'process' }>) => Promise<ProcessShortHistoryResult>
         listProcessTags: () => Promise<ProcessTagsListResponse>
         setProcessTag: (input: { exe: string; cwd?: string; tag: string; color?: ProcessTagColor; pinned?: boolean }) => Promise<ProcessTag>
         removeProcessTag: (input: { exe: string; cwd?: string }) => Promise<{ success: boolean; removed: number; key: string }>
         exportProcessTags: () => Promise<{ json: string }>
         importProcessTags: (json: string) => Promise<ProcessTagsImportResponse>
-        getProcessHistory24h: (input: { exe: string; cwd?: string }) => Promise<ProcessHistory>
+        getProcessHistory24h: (input: { exe: string; cwd?: string }) => Promise<ProcessHistoryReadResult>
         getProcessHistoryBatch: (keys: string[]) => Promise<ProcessHistoryBatchResponse>
         batchOp: (request: ProcessBatchRequest) => Promise<ProcessBatchStartResponse>
+        batchStatus: (jobId: string) => Promise<ProcessBatchProgress>
         batchCancel: (jobId: string, confirmedBy?: string) => Promise<ProcessBatchCancelResponse>
         batchUndo: (jobId: string, confirmedBy?: string) => Promise<ProcessBatchUndoResponse>
         onBatchProgress: (callback: (progress: ProcessBatchProgress) => void) => () => void
-        getDeepDetail: (pid: number) => Promise<ProcessDeepDetail | null>
-        probeAccess: (pid: number) => Promise<AccessReport>
-        getConnections: (pid: number) => Promise<NetworkConnectionInfo[]>
-        getEnvironment: (pid: number) => Promise<{ variables: Record<string, string>; requiresElevation: boolean }>
-        killTree: (pid: number) => Promise<boolean>
-        setPriority: (pid: number, priority: string) => Promise<boolean>
+        getDeepDetail: (request: ProcessProbeRequest) => Promise<ProcessDeepDetail | null>
+        probeAccess: (request: ProcessProbeRequest) => Promise<AccessReport>
+        getConnections: (request: ProcessProbeRequest) => Promise<ProcessConnectionsResult>
+        cancelProbe: (requestId: string) => Promise<boolean>
+        getEnvironment: (request: ProcessProbeRequest) => Promise<ProcessEnvironmentResult>
+        killTree: (request: ProcessTerminationRequest) => Promise<ProcessTerminationResult>
+        setPriority: (request: ProcessPriorityRequest) => Promise<boolean>
         openFileLocation: (filePath: string) => Promise<void>
-        getModules: (pid: number) => Promise<{ modules: LoadedModuleInfo[]; requiresElevation: boolean }>
+        getModules: (request: ProcessProbeRequest) => Promise<ProcessModulesResult>
         relaunchAsAdmin: () => Promise<{ ok: boolean; reason?: string }>
         onUpdated: (callback: (processes: ProcessInfo[]) => void) => () => void
         onZombieDetected: (callback: (zombies: ProcessInfo[]) => void) => () => void
@@ -452,15 +536,16 @@ declare global {
       port: {
         scan: () => Promise<PortInfo[]>
         scanCommon: () => Promise<PortInfo[]>
+        resolveTarget: (request: PortTargetResolutionRequest) => Promise<PortTargetResolutionResult>
         check: (port: number) => Promise<PortInfo | null>
-        release: (port: number) => Promise<boolean>
+        release: (request: PortReleaseRequest) => Promise<boolean>
         isAvailable: (port: number) => Promise<boolean>
         findAvailable: (startPort: number) => Promise<number>
         detectConflicts: (ports: number[]) => Promise<PortInfo[]>
         getTopology: () => Promise<PortTopologyData>
         getPortFocusData: (port: number) => Promise<PortFocusData | null>
-        getPortDetailIncremental: (port: number) => Promise<PortDetailIncrementalResult>
-        cancelPortQuery: (port: number) => Promise<boolean>
+        getPortDetailIncremental: (request: PortDetailRequest) => Promise<PortDetailIncrementalResult>
+        cancelPortQuery: (request: PortDetailRequest) => Promise<boolean>
         onConflict: (callback: (data: { port: number; resolved: boolean }) => void) => () => void
       }
 
@@ -473,76 +558,45 @@ declare global {
 
       // Window Manager API
       windowManager: {
-        scan: (includeSystemWindows?: boolean) => Promise<ServiceResult<WindowInfo[]>>
-        focus: (hwnd: number) => Promise<ServiceResult>
-        move: (hwnd: number, x: number, y: number, width: number, height: number) => Promise<ServiceResult>
-        minimize: (hwnd: number) => Promise<ServiceResult>
-        maximize: (hwnd: number) => Promise<ServiceResult>
-        close: (hwnd: number) => Promise<ServiceResult>
-        restore: (hwnd: number) => Promise<ServiceResult>
-        setTopmost: (hwnd: number, topmost: boolean) => Promise<ServiceResult>
-        setAlwaysOnTop: (hwnd: number, topmost: boolean) => Promise<ServiceResult>
+        scan: (includeSystemWindows?: boolean) => Promise<WindowScanResult>
+        resolveTarget: (request: WindowTargetResolutionRequest) => Promise<WindowTargetResolutionResult>
+        executeExact: (request: WindowExactOperationRequest) => Promise<ServiceResult<WindowExactOperationData | undefined>>
         getTopmost: (hwnd: number) => Promise<ServiceResult<{ hwnd: number; topmost: boolean }>>
-        listTopmost: () => Promise<ServiceResult<{ hwnds: number[] }>>
-        setOpacity: (hwnd: number, opacity: number) => Promise<ServiceResult>
-        setTitle: (hwnd: number, title: string) => Promise<ServiceResult>
-        sendKeys: (hwnd: number, keys: string) => Promise<ServiceResult>
-        tileLayout: (hwnds: number[]) => Promise<ServiceResult>
-        cascadeLayout: (hwnds: number[]) => Promise<ServiceResult>
-        stackLayout: (hwnds: number[]) => Promise<ServiceResult>
-        minimizeAll: () => Promise<ServiceResult>
-        restoreAll: () => Promise<ServiceResult>
+        listTopmost: () => Promise<ServiceResult<{ hwnds: number[]; leases: Array<{ hwnd: number; windowLeaseId: number }> }>>
         addToGroup: (groupId: string, hwnd: number) => Promise<ServiceResult>
-        restoreGroup: (groupId: string) => Promise<ServiceResult>
         createGroup: (name: string, windowHwnds: number[], projectId?: string) => Promise<WindowGroup>
         getGroups: () => Promise<WindowGroup[]>
         removeGroup: (groupId: string) => Promise<boolean>
         renameGroup?: (groupId: string, newName: string) => Promise<ServiceResult>
         minimizeGroup?: (groupId: string) => Promise<ServiceResult>
-        closeGroup?: (groupId: string) => Promise<ServiceResult>
         saveLayout: (name: string, description?: string) => Promise<WindowLayout>
-        restoreLayout: (layoutId: string) => Promise<ServiceResult>
         getLayouts: () => Promise<WindowLayout[]>
         removeLayout: (layoutId: string) => Promise<boolean>
-        applyLayout?: (intent: ApplyLayoutIntent) => Promise<ApplyLayoutResult>
-        saveSnapshot?: (name: string, description: string | undefined, hwnds: number[], monitorId?: number) => Promise<ServiceResult<WindowLayoutSnapshot>>
+        saveSnapshot?: (name: string, description: string | undefined, targets: WindowExactTarget[], monitorId?: number) => Promise<ServiceResult<WindowLayoutSnapshot>>
         updateSnapshot?: (id: string, patch: { name?: string; description?: string }) => Promise<ServiceResult>
         deleteSnapshot?: (id: string) => Promise<ServiceResult>
-        restoreSnapshot?: (id: string) => Promise<ApplyLayoutResult>
         listSnapshots?: () => Promise<WindowLayoutSnapshot[]>
         previewLayout?: (preset: TilePreset, count: number, monitorId?: number) => Promise<WindowInfo['rect'][]>
-        restorePrevious?: (restorePointId?: string) => Promise<ApplyLayoutResult>
         getMonitorInfo?: () => Promise<MonitorInfo[]>
         getR8Monitors?: () => Promise<R8MonitorsResponse>
         listVirtualDesktops?: () => Promise<VirtualDesktopListResponse>
         getWindowVdInfo?: (request: WindowVdInfoRequest) => Promise<WindowVdInfoResponse>
         onVdWatch?: (callback: (payload: WindowVdWatchPayload) => void) => () => void
-        moveToDesktop?: (request: MoveWindowToDesktopRequest) => Promise<MoveWindowToDesktopResponse>
-        moveToMonitor?: (request: MoveWindowToMonitorRequest) => Promise<MoveWindowToMonitorResponse>
         saveR8LayoutPreset?: (request: WindowLayoutSaveRequest) => Promise<WindowLayoutSaveResponse>
         listR8LayoutPresets?: () => Promise<WindowLayoutListResponse>
-        applyR8LayoutPreset?: (request: WindowLayoutApplyRequest) => Promise<WindowLayoutApplyResponse>
-        tileGroup?: (groupId: string, preset?: TilePreset) => Promise<ApplyLayoutResult>
-        screenshot?: (hwnd: number) => Promise<ServiceResult<WindowScreenshotResult>>
-        toggleFavorite?: (hwnd: number) => Promise<ServiceResult<WindowFavoriteToggleResult>>
         getFavorites?: () => Promise<WindowFavoriteRecord[]>
-        openWorkingDir?: (hwnd: number) => Promise<ServiceResult<WindowOpenDirectoryResult>>
         getThumbnailsBatch?: (request: ThumbnailBatchRequest) => Promise<ThumbnailBatchResponse>
         refreshThumbnail?: (request: ThumbnailRefreshRequest) => Promise<ServiceResult>
         getThumbnailGroups?: () => Promise<ThumbnailGroupsResponse>
         setThumbnailAlias?: (request: ThumbnailWindowAliasRequest) => Promise<ThumbnailWindowAliasResponse>
         saveThumbnailViewport?: (viewport: ThumbnailWallViewport) => Promise<ThumbnailViewportConfigResponse>
-        batchOp?: (request: WindowBatchRequest) => Promise<WindowBatchStartResponse>
-        batchCancel?: (jobId: string, confirmedBy?: string) => Promise<WindowBatchCancelResponse>
-        batchUndo?: (jobId: string, confirmedBy?: string) => Promise<WindowBatchUndoResponse>
-        onBatchProgress?: (callback: (progress: WindowBatchProgress) => void) => () => void
         onUpdated: (callback: (windows: WindowInfo[]) => void) => () => void
-        focusGroup: (groupId: string) => Promise<ServiceResult>
       }
 
       // AI Task API
       aiTask: {
         scan: () => Promise<AITask[]>
+        focus?: (target: AITaskWindowTarget) => Promise<AITaskWindowResponse>
         getActive: () => Promise<AITask[]>
         getHistory: (limit?: number) => Promise<AITaskHistory[]>
         startTracking: (pid: number) => Promise<AITask | null>
@@ -559,8 +613,7 @@ declare global {
         getDetectionConfig?: (toolType: AIToolType) => Promise<AIToolDetectionConfig | null>
         /** @deprecated Use onCompleted — channel sends AITaskHistory, not AITask */
         onTaskComplete: (callback: (entry: AITaskHistory) => void) => () => void
-        onTaskUpdated: (callback: (task: AITask) => void) => () => void
-        onNavigateToTask: (callback: (taskId: string) => void) => () => void
+        onNavigateToTask: (callback: (target: AITaskNotificationTarget) => void) => () => void
         // Extended methods used by hooks (optional - may not be implemented)
         getAll?: () => Promise<AITask[]>
         getStatistics?: () => Promise<AITaskStatistics | null>
@@ -625,7 +678,7 @@ declare global {
         requestResync: (channel: string) => Promise<ScannerResyncResponse>
         onProcessesDiff: (callback: (diff: ScannerDiff<ProcessInfo>) => void) => () => void
         onPortsDiff: (callback: (diff: ScannerDiff<PortInfo>) => void) => () => void
-        onWindowsDiff: (callback: (diff: ScannerDiff<WindowInfo>) => void) => () => void
+        onWindowsDiff: (callback: (diff: WindowScannerDiff) => void) => () => void
         onAiTasksDiff: (callback: (diff: ScannerDiff<AITask>) => void) => () => void
         onSummaryUpdate: (callback: (summary: SystemSummary) => void) => () => void
         onSnapshotPush: (callback: (snapshot: ScannerCacheSnapshot) => void) => () => void
@@ -679,7 +732,7 @@ declare global {
           returnPopoutToMain: (popoutId: string) => Promise<{ success: boolean; popoutId: string; returnedAt: number }>
           setPopoutLayout: (popoutId: string, layout: MonitorPopoutLayout) => Promise<{ success: boolean; popoutId: string; layout: MonitorPopoutLayout; popout: MonitorPopout; updatedAt: number }>
           onSnapshotStream: (callback: (snapshot: MonitorSnapshot) => void) => () => void
-          onPopoutSnapshotStream: (callback: (card: ToolMonitorCard) => void) => () => void
+          onPopoutSnapshotStream: (callback: (payload: MonitorPopoutSnapshotStream) => void) => () => void
         }
         zod: {
           listSchemas: () => Promise<ZodListSchemasResponse>
@@ -695,23 +748,22 @@ declare global {
           pinPopout: (input: PortPopoutPinRequest) => Promise<PortPopoutPinResponse>
           batchPopouts: (input: PortPopoutBatchRequest) => Promise<PortPopoutBatchResponse>
           syncPopout: (input: PortPopoutSyncRequest) => Promise<PortPopoutSyncResponse>
-          demotePopout: (input: PortPopoutDemoteRequest) => Promise<PortPopoutDemoteResponse>
         }
         popout: {
-          create: (request: unknown) => Promise<BrowserPopout>
-          close: (windowId: string) => Promise<{ success: boolean; windowId: string }>
+          create: (request: unknown) => Promise<BrowserPopoutCreateResult>
+          close: (windowId: string) => Promise<{ success: boolean; windowId: string; closed: boolean }>
           list: () => Promise<BrowserPopout[]>
-          bridgeMessage: (message: PopoutBridgeMessage) => Promise<{ success: boolean; windowId: string; type?: string; heartbeatAt?: number; bridgeState?: BrowserPopout['bridgeState'] }>
+          getSelfContext: () => Promise<BrowserPopout>
+          controlWindow: (windowId: string, action: PopoutWindowControlRequest['action']) => Promise<PopoutWindowControlResponse>
+          bridgeMessage: (message: PopoutBridgeMessage) => Promise<{ success: boolean; windowId: string; type?: string; heartbeatAt?: number; contentReadyAt?: number; duplicate?: boolean; bridgeState?: BrowserPopout['bridgeState'] }>
           onBridgeMessage: (callback: (message: PopoutBridgeMessage) => void) => () => void
           onScreenEvent: (callback: (event: PopoutScreenEvent) => void) => () => void
           pin: (windowId: string, pinned: boolean) => Promise<BrowserPopout | null>
           saveBounds: (windowId: string, bounds: { x: number; y: number; width: number; height: number }) => Promise<{ success: boolean; windowId: string; bounds: { x: number; y: number; width: number; height: number } }>
           moveToMonitor: (windowId: string, monitorIndex: number) => Promise<{ success: boolean; windowId: string; monitorIndex: number; bounds: { x: number; y: number; width: number; height: number } }>
-          promoteFromFloating: (floatingId: string, input?: { bounds?: { x: number; y: number; width: number; height: number }; alwaysOnTop?: boolean }) => Promise<{ success: boolean; browserPopoutId: string; popout: BrowserPopout }>
-          demote: (windowId: string) => Promise<{ success: boolean; floatingId: string; popout: BrowserPopout }>
         }
         panel: {
-          openPopout: (surface: PanelPopoutSurface, target?: string) => Promise<BrowserPopout>
+          openPopout: (surface: PanelPopoutSurface, target?: string, targetIdentity?: PopoutTarget) => Promise<BrowserPopout>
           listPopouts: () => Promise<BrowserPopout[]>
           closePopout: (windowId: string) => Promise<{ success: boolean; windowId: string }>
         }
@@ -721,7 +773,14 @@ declare global {
           saveLayout: (name: string, states?: unknown) => Promise<DrawerLayoutRecord>
           loadLayout: (name: string) => Promise<DrawerLayoutRecord>
           listLayouts: () => Promise<DrawerLayoutRecord[]>
-          morphToPopout: (slot: string, contentId?: string) => Promise<{ popoutId: string }>
+          morphToPopout: (
+            slot: string,
+            contentId?: string,
+            terminalSelection?: DrawerTerminalSelection,
+            portDetailTarget?: PortDetailTarget,
+            portSelectionRevision?: number,
+            detailSelection?: DrawerDetailSelection
+          ) => Promise<{ popoutId: string }>
           morphFromPopout: (popoutId: string, slot: string) => Promise<{ drawerState: DrawerState }>
         }
         command: {
@@ -734,7 +793,7 @@ declare global {
           clearHistory: (confirmedBy: string) => Promise<{ success: boolean }>
           listCustom: () => Promise<CustomCommandListResponse>
           saveCustom: (command: Pick<CustomCommand, 'id' | 'label' | 'handlerScript'> & Partial<Pick<CustomCommand, 'enabled' | 'shortcut' | 'confirmedBy'>>) => Promise<CustomCommandSaveResult>
-          onEvent: (callback: (event: { type: string; tab?: string; slot?: string; contentId?: string; layoutName?: string; mode?: string; uri?: string; graphKind?: GraphKind; selectedNodeId?: string; theme?: ThemeOption }) => void) => () => void
+          onEvent: (callback: (event: { type: string; tab?: string; slot?: string; contentId?: string; layoutName?: string; mode?: string; uri?: string; graphKind?: GraphKind; selectedNodeId?: string; scope?: GraphSlice['scope']; targetIds?: GraphSlice['targetIds']; detail?: Record<string, unknown>; theme?: ThemeOption; taskKey?: string }) => void) => () => void
         }
         dashboard: {
           getLayout: (name?: string) => Promise<DashboardLayoutResponse>
@@ -862,6 +921,79 @@ declare global {
           confirmFirstTime: (input: { requestId?: string; selector?: string; aliasOrId: string; pid?: number; hwnd?: number; cwd?: string; taskId?: string; scenario?: string; scope?: 'instance' | 'tool' | 'project-cwd'; duration?: 'session' | '24h' | '7d' | 'permanent'; confirmedBy: string; reason?: string }) => Promise<unknown>
           onCountdownStream: (callback: (payload: InjectCountdownStreamPayload) => void) => () => void
           onFirstTimeRequired: (callback: (payload: InjectFirstTimeRequiredPayload) => void) => () => void
+          // source: 0602/01-spec §3.8 / §4 / §5 — request-continue conservative auto-injection
+          // (window.devhub.r8.inject.requestContinue.*). R9.F1 is default-on; config and consent gate use.
+          requestContinue: {
+            getConfig: () => Promise<RequestContinueConfig>
+            setConfig: (input: RequestContinueConfigSetRequest) => Promise<{ success: boolean; config: RequestContinueConfig }>
+            arm: (input: RequestContinueArmRequest) => Promise<{ transition: unknown; entry: RequestContinueArmEntry | null }>
+            disarm: (input: RequestContinueDisarmRequest) => Promise<{ transition: unknown }>
+            list: () => Promise<{ entries: RequestContinueArmEntry[] }>
+            onSchedulerEvent: (callback: (payload: RequestContinueSchedulerStreamPayload) => void) => () => void
+            onCountdown: (callback: (payload: RequestContinueSchedulerStreamPayload) => void) => () => void
+          }
+        }
+        // source: 0602/03-spec §4 — external-terminal launcher (window.devhub.r8.terminal.*).
+        terminal: {
+          detect: () => Promise<{ terminals: Array<{ kind: string; path: string; available: boolean; isDefault: boolean; version?: string }>; defaultKind?: string; detectedAt: number }>
+          // pid is an attachable ConsoleBridge pid when known; terminalPid is the raw spawn pid.
+          launch: (spec: unknown) => Promise<{ ok: boolean; pid?: number; terminalPid?: number; hwndHint?: number; error?: string; errorKind?: string }>
+          openWorkdir: (cwd: string) => Promise<{ ok: boolean; error?: string }>
+          managed: {
+            capabilities: () => Promise<ManagedTerminalCapabilities>
+            list: () => Promise<ManagedTerminalListResult>
+            subscribe: (input: ManagedTerminalSessionRequest) => Promise<ManagedTerminalOperationResult>
+            unsubscribe: (input: ManagedTerminalSessionRequest) => Promise<ManagedTerminalOperationResult>
+            create: (input: ManagedTerminalCreateRequest) => Promise<ManagedTerminalCreateResult>
+            resumeCodex: (input: ManagedTerminalResumeCodexRequest) => Promise<ManagedTerminalCreateResult>
+            read: (input: ManagedTerminalReadRequest) => Promise<ManagedTerminalReadResult>
+            write: (input: ManagedTerminalWriteRequest) => Promise<ManagedTerminalOperationResult>
+            resize: (input: ManagedTerminalResizeRequest) => Promise<ManagedTerminalOperationResult>
+            close: (input: ManagedTerminalCloseRequest) => Promise<ManagedTerminalOperationResult>
+            onOutput: (listener: (payload: ManagedTerminalOutputEvent) => void) => () => void
+            onExit: (listener: (payload: ManagedTerminalExitEvent) => void) => () => void
+          }
+        }
+        // source: 0602/03-spec §4 — ConsoleBridge read/inject (window.devhub.r8.console.*).
+        console: {
+          readTail: (input: { pid: number; lines?: number; maxChars?: number }) => Promise<{ ok: boolean; pid: number; text?: string; lineCount?: number; attached: boolean; degradedTo?: 'title-only' | 'unavailable'; error?: string }>
+          targetCapability: (input: { pid: number }) => Promise<ConsoleTargetCapabilityResult>
+          probe: () => Promise<{ available: boolean; koffiLoaded: boolean; bridgeMode: 'resident' | 'per-op-spawn'; degradedTo?: 'title-only' | 'unavailable'; reason?: string; checkedAt: number }>
+        }
+        // source: 0602/04-spec §4 — F3 Profile (launch-time injection only; NO global config rewrite).
+        profile: {
+          list: (targetCli?: string) => Promise<Profile[]>
+          get: (id: string) => Promise<Profile | null>
+          create: (profile: Partial<Profile>) => Promise<Profile>
+          update: (profile: Partial<Profile>) => Promise<Profile>
+          remove: (id: string, confirmedBy: string) => Promise<ProfileDeleteResult>
+          activate: (id: string) => Promise<CliState>
+          getActive: (targetCli: string) => Promise<Profile | null>
+          safetySummary: (input: { id: string; chosenWorkdir?: string; terminalKind?: string; launchTarget?: TerminalLaunchTarget; confirmedBy?: string }) => Promise<ProfileSafetySummary>
+          launch: (input: { id: string; chosenWorkdir?: string; terminalKind?: string; launchTarget?: TerminalLaunchTarget; title?: string; confirmedBy?: string }) => Promise<{ ok: boolean; error?: string; errorKind?: string; managedSessionId?: string; plan?: ProfileLaunchPlan }>
+          listMcp: (id: string) => Promise<ProfileMcpRef[]>
+          listSkills: (id: string) => Promise<ProfileSkillRef[]>
+          l1Unlock: (confirmedBy: string, ttlMs?: number) => Promise<ProfileL1Status>
+          l1Status: () => Promise<ProfileL1Status>
+          onChanged: (listener: (payload: { targetCli?: string; profileId?: string; kind: string }) => void) => () => void
+        }
+        // source: 0602/05-spec §4 / §5 — F4 Tab persistence (window.devhub.r8.tab.*). DIRECT sibling.
+        tab: {
+          list: () => Promise<TabSession[]>
+          get: (id: string) => Promise<TabSession | null>
+          upsert: (session: TabSession) => Promise<TabSession>
+          delete: (id: string) => Promise<{ deleted: boolean }>
+          reorder: (order: Array<{ id: string; sortIndex: number }>) => Promise<TabSession[]>
+          groupList: () => Promise<TabGroup[]>
+          groupUpsert: (group: TabGroup) => Promise<TabGroup>
+          groupDelete: (id: string) => Promise<{ deleted: boolean }>
+          captureCurrent: (input: TabCaptureCurrentRequest) => Promise<TabSession>
+          relaunch: (input: { id: string; reattachIfRunning?: boolean; confirmedBy: string }) => Promise<TabBatchRelaunchResult>
+          batchEstimate: (request: TabBatchRelaunchRequest) => Promise<TabBatchEstimate>
+          batchRelaunch: (request: TabBatchRelaunchRequest) => Promise<TabBatchRelaunchResult>
+          listRecoverable: () => Promise<TabRecoverableResponse>
+          recover: (request: TabBatchRelaunchRequest) => Promise<TabBatchRelaunchResult>
+          onBatchProgress: (callback: (event: TabBatchProgressEvent) => void) => () => void
         }
         topology: {
           fullscreen: (slice?: Partial<GraphSlice>) => Promise<GraphSnapshot>
@@ -901,6 +1033,8 @@ declare global {
           onStateStream: (listener: (payload: StateTransitionEvent) => void) => () => void
         }
         notify: {
+          testOs: (input: { confirm: true }) => Promise<OsNotificationTestResult>
+          onResourceNavigation: (callback: (event: ResourceNotificationNavigation) => void) => () => void
           emit: (notification: unknown) => Promise<NotifyEmitResponse>
           list: (input?: { since?: number; level?: NotificationLevel; includeDismissed?: boolean }) => Promise<DevhubNotification[]>
           dismiss: (notificationId: string) => Promise<{ success: boolean; notificationId: string }>
@@ -954,7 +1088,7 @@ declare global {
           builtinList: () => Promise<{ names: string[]; skills: Skill[] }>
           builtinFork: (name: string, targetName: string, confirmedBy?: string) => Promise<unknown>
           builtinReadme: (name: string) => Promise<{ success: boolean; error: string | null; markdown: string | null }>
-          get: (name: string) => Promise<{ success: boolean; error: string | null; skill: Skill | null; text: string | null }>
+          get: (name: string) => Promise<SkillGetResult>
           write: (input: { name?: string; text?: string; yaml?: string; body?: string; script?: string; scriptLanguage?: string; filePath?: string; confirmedBy?: string }) => Promise<unknown>
           delete: (name: string, confirmedBy?: string) => Promise<unknown>
           createFromTemplate: (input: { templateId: string; name: string; displayName: string; confirmedBy?: string }) => Promise<{ filePath: string; skill: Skill }>

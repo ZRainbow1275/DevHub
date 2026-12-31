@@ -5,37 +5,20 @@ import { resolve } from 'path'
 const source = readFileSync(resolve(process.cwd(), 'src/main/ipc/windowHandlers.ts'), 'utf8')
 
 const REQUIRED_WINDOW_AUDIT_ACTIONS = [
-  'window:move',
-  'window:close',
+  'window:execute-exact',
+  'window:create-group',
   'window:remove-group',
   'window:rename-group',
   'window:save-layout',
-  'window:restore-layout',
   'window:remove-layout',
-  'window:apply-layout',
   'window:save-snapshot',
   'window:update-snapshot',
   'window:delete-snapshot',
-  'window:restore-snapshot',
-  'window:restore-previous',
-  'window:tile-group',
-  'window:minimize-group',
-  'window:close-group',
-  'window:set-topmost',
-  'window:always-on-top',
-  'window:set-opacity',
-  'window:set-title',
-  'window:send-keys',
-  'window:tile-layout',
-  'window:cascade-layout',
-  'window:stack-layout',
-  'window:minimize-all',
-  'window:restore-all',
+  'window:layout-save',
   'window:add-to-group',
-  'window:restore-group',
-  'window:screenshot',
-  'window:toggle-favorite',
-  'window:open-working-dir'
+  'window:thumbnails-batch',
+  'window:thumbnail-refresh',
+  'window:set-alias'
 ]
 
 describe('window handler audit coverage', () => {
@@ -44,13 +27,16 @@ describe('window handler audit coverage', () => {
   })
 
   it.each(REQUIRED_WINDOW_AUDIT_ACTIONS)('keeps %s wired to AuditLogger', action => {
-    if (action === 'window:set-topmost' || action === 'window:always-on-top') {
-      expect(source).toContain(`setWindowAlwaysOnTop('${action}'`)
-      return
-    }
-
     const auditCallPattern = new RegExp(`audit(?:Logger\\.log|ServiceResult|ApplyLayoutResult|BooleanResult|NullableResult)\\('${escapeRegExp(action)}'`)
     expect(source).toMatch(auditCallPattern)
+  })
+
+  it('keeps exact dispatch audit action-bound without persisting text payloads', () => {
+    expect(source).toContain('operation: request.operation')
+    expect(source).toContain('confirmedBy: request.confirmedBy')
+    expect(source).toContain('target: request.target')
+    expect(source).toContain('result: { success: result.success, data: result.data ?? null }')
+    expect(source).not.toContain('text: request.text')
   })
 })
 

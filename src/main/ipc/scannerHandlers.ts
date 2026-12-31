@@ -19,13 +19,17 @@ const DIFF_CHANNELS: ReadonlySet<ScannerDiffChannel> = new Set([
   'scanner:aiTasks:diff'
 ])
 
-function buildSnapshotPushPayload(manager: BackgroundScannerManager): ScannerSnapshotPushPayload {
+function buildSnapshotPushPayload(
+  manager: BackgroundScannerManager,
+  ackRequired: boolean
+): ScannerSnapshotPushPayload {
   const channelSeqs = manager.getChannelSeqSnapshot()
-  manager.prepareChannelsForSnapshot(channelSeqs)
+  if (ackRequired) manager.prepareChannelsForSnapshot(channelSeqs)
 
   return {
     snapshot: manager.getCache().getSnapshot(),
-    channelSeqs
+    channelSeqs,
+    ...(ackRequired ? {} : { ackRequired: false })
   }
 }
 
@@ -45,7 +49,7 @@ function ackScannerRequest(request: ScannerAckRequest): ScannerAckResponse {
 }
 
 export function setupScannerHandlers(
-  _mainWindow: BrowserWindow,
+  mainWindow: BrowserWindow,
   manager: BackgroundScannerManager,
   metricsCollector?: MetricsCollector
 ): void {
@@ -58,30 +62,26 @@ export function setupScannerHandlers(
     metricsCollector?.trackIpcChannel('scanner:subscribe')
 
     // Always send initial snapshot on subscribe, even for re-subscriptions (handles reconnection)
-    const isNew = !subscribedSenders.has(event.sender)
     subscribedSenders.add(event.sender)
 
     // Send current snapshot regardless of whether this is a new or re-subscription
     const managerInstance = scannerManager
     if (managerInstance) {
       if (!event.sender.isDestroyed()) {
-        event.sender.send('scanner:snapshot:push', buildSnapshotPushPayload(managerInstance))
+        event.sender.send(
+          'scanner:snapshot:push',
+          buildSnapshotPushPayload(managerInstance, event.sender === mainWindow.webContents)
+        )
       }
-    }
-
-    if (isNew) {
-      event.sender.on('destroyed', () => {
-        // WeakSet handles GC automatically
-      })
     }
   })
 
   // Renderer requests a full snapshot (invoke/handle pattern)
   ipcMain.handle('scanner:snapshot', withRateLimit(
     'scanner:snapshot', RATE_LIMITS.QUERY,
-    () => {
+    (event) => {
       if (!scannerManager) return null
-      return scannerManager.getCache().getSnapshot()
+      return buildSnapshotPushPayload(scannerManager, event.sender === mainWindow.webContents)
     }
   ))
 
@@ -118,7 +118,10 @@ export function setupScannerHandlers(
       }
 
       if (!event.sender.isDestroyed()) {
-        event.sender.send('scanner:snapshot:push', buildSnapshotPushPayload(scannerManager))
+        event.sender.send(
+          'scanner:snapshot:push',
+          buildSnapshotPushPayload(scannerManager, event.sender === mainWindow.webContents)
+        )
       }
 
       return {
@@ -129,9 +132,20 @@ export function setupScannerHandlers(
     }
   ))
 
+  ipcMain.removeHandler('ipc:ack-seq')
   ipcMain.handle('ipc:ack-seq', withRateLimit(
     'ipc:ack-seq', RATE_LIMITS.BURST,
-    (_event, request: ScannerAckRequest | ScannerAckRequest[]): ScannerAckResponse | ScannerAckResponse[] => {
+    (event, request: ScannerAckRequest | ScannerAckRequest[]): ScannerAckResponse | ScannerAckResponse[] => {
+      if (!scannerManager || event.sender !== mainWindow.webContents) {
+        const reject = (item: ScannerAckRequest): ScannerAckResponse => ({
+          accepted: false,
+          channel: item?.channel ?? '',
+          ackedSeq: item?.seq ?? -1,
+          lastSentSeq: null,
+          pendingSeq: null
+        })
+        return Array.isArray(request) ? request.map(reject) : reject(request)
+      }
       if (Array.isArray(request)) {
         return request.map(ackScannerRequest)
       }
@@ -142,7 +156,7 @@ export function setupScannerHandlers(
 }
 
 export function cleanupScannerHandlers(): void {
-  ipcMain.removeHandler('ipc:ack-seq')
+  // Reject queued renderer ACK batches until app exit, after the scanners are gone.
   ipcMain.removeHandler('scanner:snapshot')
   ipcMain.removeHandler('scanner:status')
   ipcMain.removeHandler('scanner:retry')

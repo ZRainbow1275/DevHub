@@ -51,10 +51,14 @@ type StatusCallback = (projectId: string, status: Project['status'], pid?: numbe
 
 export class ProcessManager {
   private processes = new Map<string, ChildProcess>()
+  private readonly processStartedAt = new WeakMap<ChildProcess, number>()
   private logCallbacks = new Map<string, Set<LogCallback>>()
   private statusCallback: StatusCallback | null = null
   private _startingProjects = new Set<string>()
   private _stoppingProjects = new Set<string>()
+  private readonly unsettledProjectChildren = new Set<ChildProcess>()
+  private restartsInFlight = 0
+  private workbenchReleaseFence: symbol | null = null
 
   setStatusCallback(callback: StatusCallback): void {
     this.statusCallback = callback
@@ -67,7 +71,12 @@ export class ProcessManager {
     this.logCallbacks.get(projectId)!.add(callback)
 
     return () => {
-      this.logCallbacks.get(projectId)?.delete(callback)
+      const callbacks = this.logCallbacks.get(projectId)
+      if (!callbacks) return
+      callbacks.delete(callback)
+      if (callbacks.size === 0 && this.logCallbacks.get(projectId) === callbacks) {
+        this.logCallbacks.delete(projectId)
+      }
     }
   }
 
@@ -117,7 +126,30 @@ export class ProcessManager {
     return info
   }
 
+  getOwnedWork(): import('@shared/schemas/window-close').OwnedWork[] {
+    return Array.from(this.processes, ([projectId, proc]) => ({ projectId, proc }))
+      .filter(({ proc }) => Boolean(proc.pid) && !proc.killed && proc.exitCode === null && proc.signalCode === null)
+      .map(({ projectId, proc }) => ({
+        id: `project:${projectId}:${proc.pid}`,
+        title: projectId,
+        state: 'active' as const,
+        evidence: 'owned-child' as const,
+        startedAt: this.processStartedAt.get(proc) ?? 0
+      }))
+  }
+
+  holdDrainedProjects(): (() => void) | null {
+    if (this.workbenchReleaseFence || this.unsettledProjectChildren.size || this._startingProjects.size
+      || this._stoppingProjects.size || this.restartsInFlight) return null
+    const fence = Symbol()
+    this.workbenchReleaseFence = fence
+    return () => {
+      if (this.workbenchReleaseFence === fence) this.workbenchReleaseFence = null
+    }
+  }
+
   async start(project: Project, script: string): Promise<void> {
+    if (this.workbenchReleaseFence) throw new Error('E_WORKBENCH_RESIDENT_HANDOFF')
     // Validate script name
     if (!validateScriptName(script)) {
       throw new Error('Invalid script name')
@@ -186,6 +218,9 @@ export class ProcessManager {
           env: filteredEnv,
           windowsHide: false
         })
+        // A stop acknowledgement is not completion. Preserve the exact child until exit and pipe drain.
+        this.unsettledProjectChildren.add(proc)
+        proc.once('close', () => { this.unsettledProjectChildren.delete(proc) })
 
         // Log system message
         this.emitLog(project.id, 'system', `Starting: ${cmd} ${args.join(' ')}`)
@@ -233,6 +268,7 @@ export class ProcessManager {
         // Resolve once spawned
         proc.on('spawn', () => {
           cleanup()
+          this.processStartedAt.set(proc, Date.now())
           this.processes.set(project.id, proc)
           this.emitStatus(project.id, 'running', proc.pid)
           resolve()
@@ -286,9 +322,13 @@ export class ProcessManager {
   }
 
   async restart(project: Project, script: string): Promise<void> {
-    await this.stop(project.id)
-    await new Promise((resolve) => setTimeout(resolve, 500)) // Brief delay
-    await this.start(project, script)
+    if (this.workbenchReleaseFence) throw new Error('E_WORKBENCH_RESIDENT_HANDOFF')
+    this.restartsInFlight++
+    try {
+      await this.stop(project.id)
+      await new Promise((resolve) => setTimeout(resolve, 500)) // Brief delay
+      await this.start(project, script)
+    } finally { this.restartsInFlight-- }
   }
 
   /**

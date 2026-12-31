@@ -1,20 +1,25 @@
 import { memo } from 'react'
+import { useT } from '../../../hooks/useT'
 
 interface VdMonitorBadgeProps {
   hwnd: number
   desktopId: string | null
   monitorId: number
-  isOnCurrentDesktop?: boolean
+  isOnCurrentDesktop: boolean
 }
 
 export const VdMonitorBadge = memo(function VdMonitorBadge({
   hwnd,
   desktopId,
   monitorId,
-  isOnCurrentDesktop = true
+  isOnCurrentDesktop
 }: VdMonitorBadgeProps) {
-  const desktopLabel = desktopId ? `VD ${desktopId}` : 'VD current'
-  const monitorLabel = `Mon ${monitorId + 1}`
+  const { t } = useT()
+  const desktopLabel = t('monitor.labels.virtualDesktop', 'VD {{id}}').replace(
+    '{{id}}',
+    desktopId ?? t('common.unknown')
+  )
+  const monitorLabel = t('monitor.labels.monitorNumber', 'Monitor {{number}}').replace('{{number}}', String(monitorId + 1))
   return (
     <span
       data-testid={`vd-monitor-badge-${hwnd}`}

@@ -1,4 +1,5 @@
 export * from './ClipboardPasteMode'
+export * from './ConsoleInputMode'
 export * from './IInjectMode'
 export * from './InjectModeRegistry'
 export * from './PtyMode'

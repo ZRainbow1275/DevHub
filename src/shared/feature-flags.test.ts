@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { R8_FEATURE_FLAGS, R8A_FEATURE_FLAGS, R8B_FEATURE_FLAGS, R8C_FEATURE_FLAGS, assertFeatureFlagRegistry, isFeatureEnabled } from './feature-flags'
+import { R8_FEATURE_FLAGS, R8A_FEATURE_FLAGS, R8B_FEATURE_FLAGS, R8C_FEATURE_FLAGS, R9_FEATURE_FLAGS, assertFeatureFlagRegistry, isFeatureEnabled } from './feature-flags'
 
 describe('R8.A feature flag registry', () => {
   it('keeps every flag unique and dependency-resolvable', () => {
@@ -10,7 +10,8 @@ describe('R8.A feature flag registry', () => {
     expect(R8A_FEATURE_FLAGS).toHaveLength(55)
     expect(R8B_FEATURE_FLAGS).toHaveLength(18)
     expect(R8C_FEATURE_FLAGS).toHaveLength(56)
-    expect(R8_FEATURE_FLAGS).toHaveLength(129)
+    expect(R9_FEATURE_FLAGS).toHaveLength(13)
+    expect(R8_FEATURE_FLAGS).toHaveLength(142)
     expect(names).toContain('R8.A.process.card-list-parity')
     expect(names).toContain('R8.A.theme.default-delta')
     expect(names).toContain('R8.A.window.aot')
@@ -30,10 +31,41 @@ describe('R8.A feature flag registry', () => {
     expect(names).toContain('R8.C.shim.gemini')
     expect(names).toContain('R8.C.inject.targets.strict-mode')
     expect(names).toContain('R8.C.ocr.interface')
+    expect(names).toContain('R9.F1.windowLevel')
     expect(registry.find(flag => flag.name === 'R8.C.shim.gemini')).toMatchObject({
       defaultEnabled: true,
       dependsOn: ['R8.C.cli.parser'],
       status: 'enabled'
+    })
+    expect(names).toContain('R9.F1.contentDetection')
+    expect(names).toContain('R9.F1.everActiveGate')
+    expect(names).toContain('R9.F1.strictPatterns')
+    expect(names).toContain('R9.F1.requestContinue')
+    expect(registry.find(flag => flag.name === 'R9.F1.strictPatterns')).toMatchObject({
+      defaultEnabled: true,
+      status: 'enabled'
+    })
+    expect(names).toContain('R9.F2.allProcessMode')
+    expect(names).toContain('R9.F2.trueSystemMetrics')
+    expect(names).toContain('R9.F2.deepRowFields')
+    expect(names).toContain('R9.F2.perProcDiskNetGpu')
+    expect(names).toContain('R9.F3.profiles')
+    expect(names).toContain('R9.F3.danger')
+    expect(names).toContain('R9.F4.tabPersistence')
+    expect(names).toContain('R9.console.bridge')
+    expect(registry.find(flag => flag.name === 'R9.F1.requestContinue')).toMatchObject({
+      defaultEnabled: true,
+      dependsOn: ['R9.F1.contentDetection', 'R9.console.bridge'],
+      status: 'enabled'
+    })
+    expect(registry.find(flag => flag.name === 'R9.F2.allProcessMode')).toMatchObject({
+      defaultEnabled: true,
+      status: 'enabled'
+    })
+    expect(registry.find(flag => flag.name === 'R9.F3.danger')).toMatchObject({
+      defaultEnabled: false,
+      dependsOn: ['R9.F3.profiles'],
+      status: 'disabled'
     })
   })
 
@@ -63,6 +95,10 @@ describe('R8.A feature flag registry', () => {
     expect(isFeatureEnabled('R8.C.inject.targets')).toBe(true)
     expect(isFeatureEnabled('R8.C.inject.targets.strict-mode')).toBe(false)
     expect(isFeatureEnabled('R8.C.inject.targets.strict-mode', { 'R8.C.inject.targets.strict-mode': true })).toBe(true)
+    expect(isFeatureEnabled('R9.F1.requestContinue')).toBe(true)
+    expect(isFeatureEnabled('R9.F1.requestContinue', { 'R9.F1.requestContinue': false })).toBe(false)
+    expect(isFeatureEnabled('R9.F2.allProcessMode')).toBe(true)
+    expect(isFeatureEnabled('R9.F2.allProcessMode', { 'R9.F2.allProcessMode': false })).toBe(false)
     expect(isFeatureEnabled('R8.C.dag.orchestrator')).toBe(true)
     expect(isFeatureEnabled('R8.C.dag.editor')).toBe(true)
     expect(isFeatureEnabled('R8.C.topology.global')).toBe(true)

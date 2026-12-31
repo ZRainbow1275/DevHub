@@ -1,6 +1,8 @@
 import { render, screen } from '@testing-library/react'
+import { I18nextProvider } from 'react-i18next'
 import { describe, expect, it } from 'vitest'
 import type { SecurityTierLevel, SecurityTierTone } from '@shared/port-security'
+import i18n from '../../../i18n'
 import { SecurityTierBadge } from './SecurityTierBadge'
 
 interface SecurityTierCase {
@@ -38,15 +40,20 @@ const SECURITY_TIER_CASES: SecurityTierCase[] = [
 ]
 
 describe('SecurityTierBadge visual coding', () => {
-  it.each(SECURITY_TIER_CASES)('exposes a distinct visual tone for $tier', ({ tier, tone, label, classNames }) => {
-    render(<SecurityTierBadge tier={tier} />)
+  it.each(SECURITY_TIER_CASES)('exposes a distinct visual tone for $tier', async ({ tier, tone, label, classNames }) => {
+    await i18n.changeLanguage('zh-CN')
+    render(
+      <I18nextProvider i18n={i18n}>
+        <SecurityTierBadge tier={tier} />
+      </I18nextProvider>
+    )
 
     const badge = screen.getByTestId(`security-tier-${tier}`)
     expect(badge).toHaveAttribute('data-security-tier', tier)
     expect(badge).toHaveAttribute('data-security-tone', tone)
     expect(badge).toHaveAttribute('data-security-label', label)
     expect(badge).toHaveAttribute('aria-label', `${label} / ${tier}`)
-    expect(badge).toHaveTextContent(tier)
+    expect(badge).toHaveTextContent(label)
     expect(badge).toHaveClass(...classNames)
   })
 })

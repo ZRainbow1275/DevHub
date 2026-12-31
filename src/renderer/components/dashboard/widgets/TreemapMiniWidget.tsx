@@ -1,10 +1,12 @@
 import { useMemo } from 'react'
+import { useT } from '../../../hooks/useT'
 import { useScannerStore } from '../../../stores/scannerStore'
 import { EmptyWidgetState } from '../WidgetFrame'
 import type { DashboardWidgetProps } from '../WidgetRegistry'
 import { dashboardConfigNumber, parseDashboardWidgetConfig } from '../dashboard-widget-config'
 
 export default function TreemapMiniWidget({ item }: DashboardWidgetProps) {
+  const { t } = useT()
   const config = parseDashboardWidgetConfig(item.widgetId, item.config)
   const maxRows = dashboardConfigNumber(config, 'maxRows', 8)
   const processes = useScannerStore(state => state.processes)
@@ -16,7 +18,7 @@ export default function TreemapMiniWidget({ item }: DashboardWidgetProps) {
   )
   const maxWeight = Math.max(1, ...rows.map(row => row.memory + row.cpu * 10))
 
-  if (rows.length === 0) return <EmptyWidgetState message="暂无进程数据，Treemap 等待 scanner 快照" />
+  if (rows.length === 0) return <EmptyWidgetState message={t('dashboard.empty.treemap')} />
 
   return (
     <div className="flex h-full flex-col gap-2 overflow-y-auto pr-1">

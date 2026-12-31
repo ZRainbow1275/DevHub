@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import type { DiagnosticExplain, MisreportKind, TaskState } from '@shared/schemas/r8-runtime'
-import { InfoIcon } from '../../components/icons'
+import { InfoIcon, CheckIcon, AlertIcon, LightningIcon } from '../../components/icons'
 import { MisreportButton } from './MisreportButton'
+import { useT } from '../../hooks/useT'
 
 interface SignalDiagnosticPanelProps {
   instanceId: string
@@ -23,6 +24,7 @@ function expectedStateForIncorrect(state: TaskState): TaskState {
 }
 
 export function SignalDiagnosticPanel({ instanceId, initiallyOpen = false }: SignalDiagnosticPanelProps) {
+  const { t } = useT()
   const [open, setOpen] = useState(initiallyOpen)
   const [diagnostic, setDiagnostic] = useState<DiagnosticExplain | null>(null)
   const [loading, setLoading] = useState(false)
@@ -34,7 +36,7 @@ export function SignalDiagnosticPanel({ instanceId, initiallyOpen = false }: Sig
     if (!nextOpen || diagnostic || loading) return
     const bridge = window.devhub?.r8?.ai
     if (!bridge?.diagnosticExplain) {
-      setError('诊断通道不可用')
+      setError(t('monitor.signalDiagnostic.unavailable'))
       return
     }
     setLoading(true)
@@ -42,7 +44,7 @@ export function SignalDiagnosticPanel({ instanceId, initiallyOpen = false }: Sig
     try {
       setDiagnostic(await bridge.diagnosticExplain(instanceId))
     } catch (err) {
-      setError(err instanceof Error ? err.message : '诊断加载失败')
+      setError(err instanceof Error ? err.message : t('monitor.signalDiagnostic.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -52,12 +54,14 @@ export function SignalDiagnosticPanel({ instanceId, initiallyOpen = false }: Sig
     <div className="mt-3 border border-surface-800 bg-surface-950/80 p-3 radius-sm" onClick={event => event.stopPropagation()}>
       <button type="button" onClick={loadDiagnostic} className="flex items-center gap-2 text-xs text-info hover:text-info/80">
         <InfoIcon size={14} />
-        信号诊断
-        <span className="text-text-muted">{open ? '收起' : '展开'}</span>
+        {t('monitor.signalDiagnostic.title')}
+        <span className="text-text-muted">
+          {open ? t('monitor.signalDiagnostic.collapse') : t('monitor.signalDiagnostic.expand')}
+        </span>
       </button>
       {open && (
         <div className="mt-3 space-y-2 text-xs text-text-muted">
-          {loading && <p>正在读取本地信号贡献与状态历史...</p>}
+          {loading && <p>{t('monitor.signalDiagnostic.loading')}</p>}
           {error && <p className="text-error">{error}</p>}
           {diagnostic && (
             <>
@@ -77,32 +81,81 @@ export function SignalDiagnosticPanel({ instanceId, initiallyOpen = false }: Sig
               </div>
               {diagnostic.recentTransitions.length > 0 && (
                 <div className="font-mono text-[10px] text-text-tertiary">
-                  最近状态翻转: {diagnostic.recentTransitions.map(item => `${item.layer}:${item.fromState}->${item.toState}`).join(' | ')}
+                  {t('monitor.signalDiagnostic.recentTransitions')}: {diagnostic.recentTransitions.map(item => `${item.layer}:${item.fromState}->${item.toState}`).join(' | ')}
+                </div>
+              )}
+              {(diagnostic.contentSignal || diagnostic.everActive || diagnostic.terminationReason) && (
+                <div className="border-t border-surface-800 pt-2 space-y-1">
+                  <p className="mb-1 text-[10px] uppercase tracking-wide text-text-tertiary">{t('monitor.signalDiagnostic.signalSection')}</p>
+                  {diagnostic.contentSignal && (
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]" data-r9-content-signal>
+                      <span className="inline-flex items-center gap-1">
+                        <InfoIcon size={11} />
+                        {t('monitor.signalDiagnostic.contentSignal')}: {diagnostic.contentSignal.available
+                          ? t('monitor.signalDiagnostic.screenRead')
+                          : t('monitor.signalDiagnostic.degraded')
+                              .replace('{{mode}}', diagnostic.contentSignal.degradedTo ?? 'title-only')}
+                      </span>
+                      {diagnostic.contentSignal.spinnerPresent && (
+                        <span className="inline-flex items-center gap-1 text-warning" data-r9-spinner>
+                          <LightningIcon size={11} />
+                          {t('monitor.signalDiagnostic.spinnerActive')}
+                        </span>
+                      )}
+                      {typeof diagnostic.contentSignal.progress === 'number' && (
+                        <span>
+                          {t('monitor.signalDiagnostic.progress')
+                            .replace('{{value}}', String(Math.round(diagnostic.contentSignal.progress * 100)))}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {diagnostic.everActive && (
+                    <div className="flex items-center gap-1 font-mono text-[10px]" data-r9-ever-active>
+                      {diagnostic.everActive.everActive
+                        ? <CheckIcon size={11} className="text-accent-300" />
+                        : <AlertIcon size={11} className="text-warning" />}
+                      {t('monitor.signalDiagnostic.everActive')}: {diagnostic.everActive.everActive
+                        ? t('monitor.signalDiagnostic.yesWithReason').replace('{{reason}}', diagnostic.everActive.reason)
+                        : t('monitor.signalDiagnostic.noGated')}
+                      {diagnostic.everActive.suppressedCompletion && <span className="text-warning">SUPPRESS_FALSE_COMPLETE</span>}
+                    </div>
+                  )}
+                  {diagnostic.terminationReason && (
+                    <div className="font-mono text-[10px] text-text-secondary" data-r9-termination>
+                      {t('monitor.signalDiagnostic.terminationReason')}: {diagnostic.terminationReason}
+                      {diagnostic.terminationEvidence && (
+                        <span className="block text-text-tertiary">
+                          {t('monitor.signalDiagnostic.evidence')}: {diagnostic.terminationEvidence.slice(0, 200)}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
               <div className="border-t border-surface-800 pt-2">
-                <p className="mb-2 text-[10px] uppercase tracking-wide text-text-tertiary">本地反馈闭环</p>
+                <p className="mb-2 text-[10px] uppercase tracking-wide text-text-tertiary">{t('monitor.signalDiagnostic.localFeedback')}</p>
                 <div className="flex flex-wrap gap-2">
                   <MisreportButton
-                    ariaLabel="标记检测正确"
-                    armedLabel="确认正确"
-                    idleLabel="正确"
+                    ariaLabel={t('monitor.signalDiagnostic.correct.aria')}
+                    armedLabel={t('monitor.signalDiagnostic.correct.armed')}
+                    idleLabel={t('monitor.signalDiagnostic.correct.idle')}
                     instanceId={instanceId}
                     kind="correct-detection"
                     expectedTaskState={diagnostic.currentTaskState}
-                    successMessage="正确反馈已记录"
-                    title="标记此次 AI 状态检测正确"
+                    successMessage={t('monitor.signalDiagnostic.correct.success')}
+                    title={t('monitor.signalDiagnostic.correct.title')}
                     userNote={`correct:${diagnostic.currentTaskState}`}
                   />
                   <MisreportButton
-                    ariaLabel="标记检测错误"
-                    armedLabel="确认错误"
-                    idleLabel="错误"
+                    ariaLabel={t('monitor.signalDiagnostic.incorrect.aria')}
+                    armedLabel={t('monitor.signalDiagnostic.incorrect.armed')}
+                    idleLabel={t('monitor.signalDiagnostic.incorrect.idle')}
                     instanceId={instanceId}
                     kind={incorrectKindForState(diagnostic.currentTaskState)}
                     expectedTaskState={expectedStateForIncorrect(diagnostic.currentTaskState)}
-                    successMessage="错误反馈已记录"
-                    title="标记此次 AI 状态检测错误"
+                    successMessage={t('monitor.signalDiagnostic.incorrect.success')}
+                    title={t('monitor.signalDiagnostic.incorrect.title')}
                     userNote={`incorrect:${diagnostic.currentTaskState}`}
                   />
                 </div>

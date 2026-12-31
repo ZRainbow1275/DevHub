@@ -65,7 +65,65 @@ describe('ProcessManager', () => {
     vi.restoreAllMocks()
   })
 
+  it('retains a project until spawn, stop acknowledgement, exit and pipe closure settle', async () => {
+    const child = createMockProcess()
+    vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
+    const project = createProject()
+    const started = pm.start(project, 'dev')
+    expect(pm.holdDrainedProjects()).toBeNull()
+    child.emit('spawn')
+    await started
+    await pm.stop(project.id)
+    expect(pm.getRunningProjects()).toEqual([])
+    expect(pm.holdDrainedProjects()).toBeNull()
+    child.emit('exit', 0)
+    expect(pm.holdDrainedProjects()).toBeNull()
+    child.emit('close', 0)
+    const release = pm.holdDrainedProjects()
+    expect(release).not.toBeNull()
+    try {
+      await expect(pm.start(project, 'dev')).rejects.toThrow('E_WORKBENCH_RESIDENT_HANDOFF')
+      await expect(pm.restart(project, 'dev')).rejects.toThrow('E_WORKBENCH_RESIDENT_HANDOFF')
+      expect(spawn).toHaveBeenCalledTimes(1)
+    } finally { release?.() }
+  })
+
+  it('does not acquire a handoff fence in the gap before a project restart spawns', async () => {
+    vi.useFakeTimers()
+    try {
+      const child = createMockProcess()
+      vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
+      const restarting = pm.restart(createProject(), 'dev')
+      expect(pm.getOwnedWork()).toEqual([])
+      expect(pm.holdDrainedProjects()).toBeNull()
+      await vi.advanceTimersByTimeAsync(500)
+      child.emit('spawn')
+      await restarting
+      child.emit('exit', 0)
+      child.emit('close', 0)
+      const release = pm.holdDrainedProjects()
+      expect(release).not.toBeNull()
+      release?.()
+    } finally { vi.useRealTimers() }
+  })
+
   describe('start', () => {
+    it('counts only actual owned live children, with stable generation receipts', async () => {
+      const child = Object.assign(createMockProcess(), { exitCode: null as number | null, signalCode: null as string | null })
+      vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
+      expect(pm.getOwnedWork()).toEqual([])
+      const started = pm.start(createProject(), 'dev')
+      child.emit('spawn')
+      await started
+      const work = pm.getOwnedWork()
+      expect(work).toMatchObject([{ state: 'active', evidence: 'owned-child', title: 'test-project' }])
+      expect(pm.getOwnedWork()).toEqual(work)
+      child.exitCode = 0
+      expect(pm.getOwnedWork()).toEqual([])
+      child.emit('exit', 0)
+      expect(pm.getOwnedWork()).toEqual([])
+    })
+
     it('should spawn a process with correct arguments', async () => {
       const mockProc = createMockProcess()
       ;(spawn as unknown as ReturnType<typeof vi.fn>).mockReturnValue(mockProc)
@@ -216,6 +274,18 @@ describe('ProcessManager', () => {
       // Should NOT contain arbitrary env vars
       expect(env.RANDOM_VAR).toBeUndefined()
     })
+  })
+
+  it('releases the per-project log callback bucket after the last reader leaves', () => {
+    const unsubscribeA = pm.onLog('project-a', vi.fn())
+    const unsubscribeB = pm.onLog('project-a', vi.fn())
+    const callbacks = (pm as unknown as { logCallbacks: Map<string, Set<unknown>> }).logCallbacks
+
+    expect(callbacks.get('project-a')?.size).toBe(2)
+    unsubscribeA()
+    expect(callbacks.get('project-a')?.size).toBe(1)
+    unsubscribeB()
+    expect(callbacks.has('project-a')).toBe(false)
   })
 
   describe('stop', () => {

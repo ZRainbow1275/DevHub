@@ -1,8 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AttachedTopologyFavorite, AttachedTopologyFavoriteChangeRequest, AttachedTopologyGraphKind, AttachedTopologyResult, GraphSnapshot } from '@shared/schemas/r8-runtime'
-import type { ScopedTopologyEdge, ScopedTopologyGraph, ScopedTopologyNode, TopologyScope } from '@shared/topology/scope'
+import { parsePortTopologyScopeTargetId, type ScopedTopologyEdge, type ScopedTopologyGraph, type ScopedTopologyNode, type TopologyScope } from '@shared/topology/scope'
 import { useScopedTopology } from '../../../hooks/useScopedTopology'
-import { NeuralGraphWithControls } from '../topology/NeuralGraph'
 import type { GraphEdge, GraphNode, NeuralNodeType } from '../topology/NeuralGraphEngine'
 import { CheckIcon, RefreshIcon, TopologyIcon } from '../../icons'
 import { GraphCanvas } from '../../topology/GraphCanvas'
@@ -14,6 +13,7 @@ interface AttachedGraphViewProps { scope: TopologyScope; className?: string; min
 const FAVORITES_KEY = 'devhub:attached-topology:favorites'
 const GRAPH_KINDS: AttachedTopologyGraphKind[] = ['network-topology', 'neural-relationship']
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
+const LegacyNeuralGraph = lazy(() => import('../topology/NeuralGraph').then(module => ({ default: module.NeuralGraphWithControls })))
 
 function toNeuralNode(node: ScopedTopologyNode): GraphNode {
   const cpu = typeof node.metadata.cpu === 'number' ? node.metadata.cpu : 0
@@ -48,6 +48,17 @@ function writeFavorites(favorites: AttachedTopologyFavorite[]): void {
 
 function favoriteKey(favorite: Pick<AttachedTopologyFavorite, 'scope' | 'targetId' | 'graphKind'>): string {
   return `${favorite.scope}:${String(favorite.targetId)}:${favorite.graphKind}`
+}
+
+function portEndpointLabel(kind: TopologyScope['kind'], targetId: TopologyScope['targetId']): string | undefined {
+  const target = kind === 'port' ? parsePortTopologyScopeTargetId(targetId) : null
+  return target ? `${target.protocol} ${target.localAddress}` : undefined
+}
+
+function favoriteDisplayLabel(favorite: AttachedTopologyFavorite): string {
+  const generatedLabel = `${favorite.scope}:${String(favorite.targetId)}`
+  if (favorite.label !== generatedLabel) return favorite.label
+  return portEndpointLabel(favorite.scope, favorite.targetId) ?? favorite.label
 }
 
 function statsLabel(snapshot: GraphSnapshot | null, graph: ScopedTopologyGraph | null): string {
@@ -96,32 +107,42 @@ export const AttachedGraphView = memo(function AttachedGraphView({ scope, classN
   const [attachedError, setAttachedError] = useState<string | null>(null)
   const [favorites, setFavorites] = useState<AttachedTopologyFavorite[]>(() => readFavorites())
   const [thumbnailMode, setThumbnailMode] = useState(false)
-  const [miniFloatingOpen, setMiniFloatingOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const favoriteAuditVersionRef = useRef(0)
+  const attachedRequestVersionRef = useRef(0)
   const legacyScope = useMemo<TopologyScope>(() => ({ ...scope, depth: Math.min(depth, 4) }), [depth, scope])
   const { graph, loading, error, refresh } = useScopedTopology(legacyScope)
   const bridgeAvailable = Boolean(isElectron && window.devhub.r8?.topology?.attachedDeep10)
   const favoriteAuditAvailable = Boolean(isElectron && window.devhub.r8?.topology?.favoriteChange)
-  const nodes = useMemo(() => graph?.nodes.map(toNeuralNode) ?? [], [graph])
-  const edges = useMemo(() => graph?.edges.map(toNeuralEdge) ?? [], [graph])
+  const legacyGraph = bridgeAvailable ? null : graph
+  const nodes = useMemo(() => legacyGraph?.nodes.map(toNeuralNode) ?? [], [legacyGraph])
+  const edges = useMemo(() => legacyGraph?.edges.map(toNeuralEdge) ?? [], [legacyGraph])
   const activeKey = favoriteKey({ scope: scope.kind, targetId: scope.targetId, graphKind })
   const isFavorite = favorites.some(item => favoriteKey(item) === activeKey)
 
   const loadAttached = useCallback(async () => {
     if (!bridgeAvailable) return
+    const requestVersion = attachedRequestVersionRef.current + 1
+    attachedRequestVersionRef.current = requestVersion
     setAttachedLoading(true)
     setAttachedError(null)
     try {
       const result = await window.devhub.r8.topology.attachedDeep10({ scope: scope.kind, targetId: scope.targetId, graphKind, depth, expandedNodeIds, selectedNodeId, thumbnailMode })
+      if (attachedRequestVersionRef.current !== requestVersion) return
       setAttached(result)
     } catch (err) {
+      if (attachedRequestVersionRef.current !== requestVersion) return
       setAttached(null)
       setAttachedError(err instanceof Error ? err.message : 'attached topology failed')
-    } finally { setAttachedLoading(false) }
+    } finally {
+      if (attachedRequestVersionRef.current === requestVersion) setAttachedLoading(false)
+    }
   }, [bridgeAvailable, depth, expandedNodeIds, graphKind, scope.kind, scope.targetId, selectedNodeId, thumbnailMode])
 
-  useEffect(() => { void loadAttached() }, [loadAttached])
+  useEffect(() => {
+    void loadAttached()
+    return () => { attachedRequestVersionRef.current += 1 }
+  }, [loadAttached])
   useEffect(() => {
     const element = containerRef.current
     if (!element || typeof ResizeObserver === 'undefined') return
@@ -129,10 +150,6 @@ export const AttachedGraphView = memo(function AttachedGraphView({ scope, classN
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
-
-  useEffect(() => {
-    if (!thumbnailMode) setMiniFloatingOpen(false)
-  }, [thumbnailMode])
 
   const recordFavoriteChange = useCallback((request: AttachedTopologyFavoriteChangeRequest) => {
     if (!favoriteAuditAvailable) return
@@ -162,8 +179,8 @@ export const AttachedGraphView = memo(function AttachedGraphView({ scope, classN
 
   const openSelectedInGlobalTopology = useCallback(() => {
     if (!selectedNodeId) return
-    openGlobalTopologyNode(selectedNodeId)
-  }, [selectedNodeId])
+    openGlobalTopologyNode(selectedNodeId, { scope: scope.kind, targetIds: [scope.targetId] })
+  }, [scope.kind, scope.targetId, selectedNodeId])
 
   const applyFavorite = useCallback((favorite: AttachedTopologyFavorite) => {
     setGraphKind(favorite.graphKind)
@@ -182,13 +199,15 @@ export const AttachedGraphView = memo(function AttachedGraphView({ scope, classN
   const activeLoading = bridgeAvailable ? attachedLoading : loading
   const activeError = bridgeAvailable ? attachedError : error
   const expandableNodeIds = attached?.expandableNodes.filter(nodeId => !expandedNodeIds.includes(nodeId)) ?? []
+  const scopeLabel = portEndpointLabel(scope.kind, scope.targetId) ?? `${scope.kind} ID ${String(scope.targetId)}`
+  const loadingStatus = <div role="status" className="p-3 text-xs text-text-muted">{t('common.loading')}</div>
 
   return (
     <div ref={containerRef} data-testid="attached-graph-view" data-root-kind={scope.kind} data-root-id={String(scope.targetId)} data-source={snapshot?.source ?? graph?.source ?? 'pending'} data-node-count={snapshot?.nodes.length ?? graph?.nodes.length ?? 0} data-edge-count={snapshot?.edges.length ?? graph?.edges.length ?? 0} data-depth={depth} data-lazy={attached?.lazy ? 'true' : 'false'} className={`overflow-hidden border border-surface-700 bg-surface-950 radius-sm ${className}`} style={{ minHeight }}>
       <div className="flex flex-wrap items-center gap-2 border-b border-surface-700 bg-surface-900/70 px-3 py-2">
         <TopologyIcon size={13} className="text-accent" />
         <span className="text-[10px] font-bold uppercase tracking-wider text-accent" style={{ fontFamily: 'var(--font-display)' }}>{t('monitor.attached.title', 'Attached topology')}</span>
-        <span className="text-[10px] text-text-muted">{scope.kind} ID {String(scope.targetId)}</span>
+        <span className="min-w-0 max-w-full truncate text-[10px] text-text-muted" title={scopeLabel}>{scopeLabel}</span>
         <span className="text-[10px] text-text-muted">{statsLabel(snapshot, graph)}</span>
         {activeError && <span className="text-[10px] text-warning">{activeError}</span>}
         <button type="button" onClick={() => { if (bridgeAvailable) { void loadAttached() } else { void refresh() } }} disabled={activeLoading} className="ml-auto btn-icon-sm text-text-muted hover:text-text-primary disabled:opacity-50" title={t('monitor.attached.refresh', 'Refresh attached topology')}>
@@ -199,9 +218,9 @@ export const AttachedGraphView = memo(function AttachedGraphView({ scope, classN
         {GRAPH_KINDS.map(kind => (
           <button key={kind} type="button" data-testid={`attached-kind-${kind}`} onClick={() => setGraphKind(kind)} className={`btn-secondary px-2 py-1 text-[10px] ${graphKind === kind ? 'border-accent text-accent' : ''}`}>{kind === 'network-topology' ? t('monitor.attached.kindNetwork', 'Network') : t('monitor.attached.kindNeural', 'Neural')}</button>
         ))}
-        <label className="flex min-w-[220px] items-center gap-2 text-[10px] text-text-muted">
+        <label data-testid="attached-depth-control" className="flex min-w-0 basis-full items-center gap-2 text-[10px] text-text-muted sm:basis-[220px]">
           {t('monitor.attached.depth', 'depth')}
-          <input data-testid="attached-depth-slider" type="range" min={1} max={10} value={depth} onChange={event => setDepth(Number(event.currentTarget.value))} className="flex-1 accent-[var(--accent)]" />
+          <input data-testid="attached-depth-slider" type="range" min={1} max={10} value={depth} onChange={event => setDepth(Number(event.currentTarget.value))} className="min-w-0 flex-1 accent-[var(--accent)]" />
           <span className="w-5 text-right text-accent">{depth}</span>
         </label>
         <span className="text-[9px] uppercase tracking-wider text-text-muted">1 / 3 / 7 / 10</span>
@@ -216,67 +235,23 @@ export const AttachedGraphView = memo(function AttachedGraphView({ scope, classN
         <div data-testid="attached-favorites-menu" className="flex flex-wrap gap-2 border-b border-surface-800 bg-surface-950 px-3 py-2">
           {favorites.slice(0, 6).map(favorite => (
             <button key={favoriteKey(favorite)} type="button" className="btn-secondary px-2 py-1 text-[10px]" onClick={() => applyFavorite(favorite)}>
-              {favorite.label} / {favorite.graphKind === 'network-topology' ? t('monitor.attached.kindNetwork', 'Network') : t('monitor.attached.kindNeural', 'Neural')}
+              {favoriteDisplayLabel(favorite)} / {favorite.graphKind === 'network-topology' ? t('monitor.attached.kindNetwork', 'Network') : t('monitor.attached.kindNeural', 'Neural')}
             </button>
           ))}
         </div>
       )}
-      {thumbnailMode && (
-        <details data-testid="attached-mini-thumbnail" className="sticky bottom-16 z-[80] scroll-mb-24 border-b border-surface-800 bg-surface-900/60 px-3 py-2 text-[10px] text-text-muted">
-          <summary className="cursor-pointer text-text-secondary">Mini thumbnail mode is active below 480px. Expand attached card.</summary>
-          <div data-testid="attached-mini-expanded-card" className="relative z-[90] mt-2 flex items-center justify-between gap-2 border border-surface-700 bg-surface-950 p-2 text-text-muted radius-sm">
-            <span>{statsLabel(snapshot, graph)}</span>
-            <button
-              type="button"
-              data-testid="attached-mini-popout-button"
-              aria-label={t('monitor.attached.expandFloatingCard', 'Expand attached mini topology floating card')}
-              onClick={() => setMiniFloatingOpen(true)}
-              className="btn-secondary relative z-[100] shrink-0 scroll-mb-24 whitespace-nowrap px-2 py-1 text-[10px]"
-            >
-              {t('monitor.attached.expandFloatingCardShort', 'Expand floating card')}
-            </button>
-          </div>
-        </details>
-      )}
-      {miniFloatingOpen && (
-        <div
-          role="dialog"
-          aria-label={t('monitor.attached.miniDialog', 'Attached mini topology floating card')}
-          data-testid="attached-mini-floating-card"
-          className="fixed bottom-6 right-6 z-50 w-[min(420px,calc(100vw-48px))] border border-accent/50 bg-surface-950 p-3 text-[10px] text-text-muted shadow-elevated radius-sm"
-        >
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <TopologyIcon size={13} className="text-accent" />
-              <span className="truncate font-bold uppercase tracking-wider text-accent" style={{ fontFamily: 'var(--font-display)' }}>{t('monitor.attached.miniTitle', 'Attached mini graph')}</span>
-            </div>
-            <button
-              type="button"
-              data-testid="attached-mini-floating-close"
-              aria-label={t('monitor.attached.closeFloatingCard', 'Close attached mini topology floating card')}
-              onClick={() => setMiniFloatingOpen(false)}
-              className="btn-secondary px-2 py-1 text-[10px]"
-            >
-              {t('common.close', 'Close')}
-            </button>
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <div className="border-l-2 border-accent bg-surface-900 px-2 py-1 radius-sm">scope: {scope.kind}</div>
-            <div className="border-l-2 border-surface-600 bg-surface-900 px-2 py-1 radius-sm">target: {String(scope.targetId)}</div>
-            <div className="border-l-2 border-info bg-surface-900 px-2 py-1 radius-sm">{graphKind === 'network-topology' ? t('monitor.attached.kindNetwork', 'Network') : t('monitor.attached.kindNeural', 'Neural')}</div>
-            <div className="border-l-2 border-warning bg-surface-900 px-2 py-1 radius-sm">{statsLabel(snapshot, graph)}</div>
-          </div>
-        </div>
-      )}
-      {depth >= 8 && <div data-testid="attached-lazy-banner" className="border-b border-warning/30 bg-warning/10 px-3 py-2 text-[10px] text-warning">Lazy mode is active for depth 8-10. {attached?.truncatedAtDepth ? `Current fetch is truncated at depth ${attached.truncatedAtDepth}.` : 'Click a node to expand its subtree.'}</div>}
+      {depth >= 8 && <div data-testid="attached-lazy-banner" className="border-b border-warning/30 bg-warning/10 px-3 py-2 text-[10px] text-warning">Lazy mode is active for depth 8-10. {attached?.truncatedAtDepth ? t('monitor.labels.truncatedDepth', 'Current fetch is truncated at depth {{depth}}.').replace('{{depth}}', String(attached.truncatedAtDepth)) : 'Click a node to expand its subtree.'}</div>}
       <LazyExpander expandableNodeIds={expandableNodeIds} onExpand={expandLazyNode} />
       {bridgeAvailable ? (
         <div style={{ height: Math.max(minHeight - 124, 280), minHeight: 280 }}>
-          <GraphCanvas snapshot={snapshot} focusNodeId={selectedNodeId} onNodeClick={node => expandLazyNode(node.id)} />
+          {snapshot && <GraphCanvas className="min-h-0" snapshot={snapshot} focusNodeId={selectedNodeId} onNodeClick={node => expandLazyNode(node.id)} />}
+          {!snapshot && attachedLoading && loadingStatus}
         </div>
       ) : (
         <div style={{ height: minHeight - 86, minHeight: 260 }}>
-          <NeuralGraphWithControls title={loading ? 'SCOPED GRAPH - LOADING' : 'SCOPED GRAPH'} nodes={nodes} edges={edges} stats={toStats(graph)} emptyMessage="No relationships for the current scope" config={{ centerStrength: 0.06, chargeStrength: -90, linkDistanceOther: 100 }} />
+          <Suspense fallback={loadingStatus}>
+            <LegacyNeuralGraph title={loading ? 'SCOPED GRAPH - LOADING' : 'SCOPED GRAPH'} nodes={nodes} edges={edges} stats={toStats(legacyGraph)} emptyMessage="No relationships for the current scope" config={{ centerStrength: 0.06, chargeStrength: -90, linkDistanceOther: 100 }} />
+          </Suspense>
         </div>
       )}
     </div>

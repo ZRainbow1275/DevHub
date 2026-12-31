@@ -4,7 +4,7 @@ import type { ServiceResult, PortInfo, ProcessInfo } from '@shared/types-extende
 import { SystemInformationAdapter } from '../integrations/SystemInformationAdapter'
 import { Win32WindowEnumerator, type NativeWindowSnapshot, type Win32WindowEnumeratorLike } from '../integrations/Win32WindowEnumerator'
 import { getPowerShellGateway, type PowerShellGateway } from '../runtime/PowerShellGateway'
-import type { HeartbeatBeat, HeartbeatSource, WatchdogInstance } from './WatchdogEngine'
+import type { HeartbeatBeat, HeartbeatSource, PidLivenessState, WatchdogInstance } from './WatchdogEngine'
 
 export interface WatchdogCollectorSourceConfig {
   markerFilePath?: string
@@ -17,6 +17,7 @@ export interface WatchdogCollectorSourceConfig {
 
 export interface WatchdogCollectorFailure {
   instanceId: string
+  processStartedAt: number
   source: HeartbeatSource
   errorCode: string
   message: string
@@ -56,6 +57,7 @@ export interface WatchdogHeartbeatCollectorOptions {
   hungWindowProbe?: WatchdogHungWindowProbe
   etwProbe?: WatchdogEtwProbe
   fetchImpl?: typeof fetch
+  validateProcessIdentity?: (target: Pick<WatchdogInstance, 'pid' | 'processStartedAt'>) => PidLivenessState
 }
 
 const HEARTBEAT_WEIGHTS: Record<HeartbeatSource, number> = {
@@ -79,6 +81,7 @@ export class WatchdogHeartbeatCollector {
   private readonly hungWindowProbe: WatchdogHungWindowProbe
   private readonly etwProbe: WatchdogEtwProbe
   private readonly fetchImpl: typeof fetch
+  private readonly validateProcessIdentity: WatchdogHeartbeatCollectorOptions['validateProcessIdentity']
 
   constructor(options: WatchdogHeartbeatCollectorOptions = {}) {
     const systemInformation = new SystemInformationAdapter()
@@ -87,6 +90,7 @@ export class WatchdogHeartbeatCollector {
     this.hungWindowProbe = options.hungWindowProbe ?? new PowerShellHungWindowProbe()
     this.etwProbe = options.etwProbe ?? new PowerShellEtwProbe()
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.validateProcessIdentity = options.validateProcessIdentity
   }
 
   async collect(input: WatchdogHeartbeatCollectorInput): Promise<WatchdogHeartbeatCollectorResult> {
@@ -95,7 +99,7 @@ export class WatchdogHeartbeatCollector {
     const beats: HeartbeatBeat[] = []
     const sourceCountByInstance: Record<string, number> = {}
     const instances = input.instances.filter(instance => instance.state !== 'dead')
-    const needsProcesses = instances.some(instance => this.sourceEnabled(instance, 'cpu-pulse') || this.sourceEnabled(instance, 'etw'))
+    const needsProcesses = instances.length > 0
     const needsNetwork = instances.some(instance => this.sourceEnabled(instance, 'network'))
     const needsWindows = instances.some(instance => this.sourceEnabled(instance, 'window-title') || this.sourceEnabled(instance, 'hung-window'))
     const processRows = needsProcesses ? await this.safeProcesses(instances, failures, collectedAt) : []
@@ -109,7 +113,28 @@ export class WatchdogHeartbeatCollector {
       const config = input.sourceConfigByInstanceId?.[instance.instanceId] ?? {}
       const maxAgeMs = this.maxAge(config)
       const initialCount = beats.length
-      this.collectProcessBeat(instance, processesByPid.get(instance.pid), collectedAt, beats)
+      const processInfo = processesByPid.get(instance.pid)
+      const liveStartedAt = processInfo?.startTimeReal ?? processInfo?.startTime
+      const identity = this.validateProcessIdentity?.(instance)
+      if (identity !== undefined && identity !== 'alive') {
+        const code = identity === 'stale' ? 'E_STALE' : identity === 'dead' ? 'E_EXITED' : 'E_NOT_READY'
+        failures.push(this.failure(instance, 'cpu-pulse', `${code}:process identity is ${identity}`, collectedAt))
+        sourceCountByInstance[instance.instanceId] = 0
+        continue
+      }
+      if (!processInfo || !Number.isSafeInteger(liveStartedAt) || Number(liveStartedAt) <= 0) {
+        if (!failures.some(failure => failure.instanceId === instance.instanceId && failure.source === 'cpu-pulse')) {
+          failures.push(this.failure(instance, 'cpu-pulse', 'E_NOT_READY:fresh process identity unavailable', collectedAt))
+        }
+        sourceCountByInstance[instance.instanceId] = 0
+        continue
+      }
+      if (liveStartedAt !== instance.processStartedAt) {
+        failures.push(this.failure(instance, 'cpu-pulse', 'E_STALE:fresh process generation changed', collectedAt))
+        sourceCountByInstance[instance.instanceId] = 0
+        continue
+      }
+      this.collectProcessBeat(instance, processInfo, collectedAt, beats)
       this.collectNetworkBeat(instance, portsByPid.get(instance.pid) ?? [], collectedAt, beats)
       this.collectWindowTitleBeat(instance, windowsByPid.get(instance.pid) ?? [], collectedAt, beats)
       await this.collectHungWindowBeat(instance, windowsByPid.get(instance.pid) ?? [], collectedAt, beats, failures)
@@ -117,7 +142,7 @@ export class WatchdogHeartbeatCollector {
       await this.collectFsActivityBeat(instance, config, collectedAt, maxAgeMs, beats, failures)
       await this.collectHttpHealthBeat(instance, config, collectedAt, beats, failures)
       this.collectStdoutBeat(instance, config, collectedAt, maxAgeMs, beats)
-      await this.collectEtwBeat(instance, processesByPid.has(instance.pid), collectedAt, beats, failures)
+      await this.collectEtwBeat(instance, true, collectedAt, beats, failures)
       sourceCountByInstance[instance.instanceId] = beats.length - initialCount
     }
 
@@ -274,6 +299,7 @@ export class WatchdogHeartbeatCollector {
     return {
       ts,
       instanceId: instance.instanceId,
+      processStartedAt: instance.processStartedAt,
       source,
       weight: HEARTBEAT_WEIGHTS[source],
       detail
@@ -283,6 +309,7 @@ export class WatchdogHeartbeatCollector {
   private failure(instance: WatchdogInstance, source: HeartbeatSource, message: string, at: number, detail?: Record<string, unknown>): WatchdogCollectorFailure {
     return {
       instanceId: instance.instanceId,
+      processStartedAt: instance.processStartedAt,
       source,
       errorCode: this.errorCode(message),
       message,

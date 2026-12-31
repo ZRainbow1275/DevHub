@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { STATUSBAR_LIMITS, type DrawerSlot, type StatusTile } from '@shared/schemas/r8-runtime'
+import { STATUSBAR_LIMITS, type StatusTile } from '@shared/schemas/r8-runtime'
 import type { ThemeDecorationConfig } from '@shared/types'
 import { useStatusBarAggregate } from '../../hooks/useStatusBarAggregate'
+import { useT } from '../../hooks/useT'
 import { useDrawerStore } from '../../stores/drawerStore'
 import { useProcessStore } from '../../stores/processStore'
 import { NetworkIcon } from '../icons'
+import { isActiveDrawerSlot } from '../drawer/drawer-model'
 import { ThemeDecoration } from '../ui/ThemeDecoration'
 import { StatusBarProcessHistoryWidget } from './StatusBarProcessHistoryWidget'
 import { StatusBarSlot } from './StatusBarSlot'
@@ -17,16 +19,13 @@ interface StatusBarProps {
 // gap-1.5 in the left flex row equals 6px between every child.
 const ROW_GAP_PX = 6
 
-function isDrawerSlot(value: unknown): value is DrawerSlot {
-  return ['top', 'right', 'bottom', 'floating', 'statusbar'].includes(String(value))
-}
-
 function stringArg(args: Record<string, unknown>, key: string): string | null {
   const value = args[key]
   return typeof value === 'string' ? value : null
 }
 
 export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps) {
+  const { t } = useT()
   const { aggregate, visibleTiles, overflowTiles, error } = useStatusBarAggregate()
   const setContent = useDrawerStore(state => state.setContent)
   const activeProcessCount = useProcessStore(state => state.processes.filter(process => process.status === 'running').length)
@@ -55,8 +54,8 @@ export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps)
   // every offset/client width is 0) showing all tiles.
   const [visibleCount, setVisibleCount] = useState(allTiles.length)
 
-  // The hidden measurement row renders real StatusBarSlot / process-history
-  // components so widths match exactly, but those components hard-code
+  // The hidden measurement row renders real StatusBarSlot components so tile
+  // widths match exactly, but those components hard-code
   // data-testid attributes. Strip them from the off-screen clones so
   // testing-library getByTestId (and any DOM query) only ever sees the real row.
   const stripMeasurementTestIds = useCallback(() => {
@@ -156,7 +155,7 @@ export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps)
     if (action.type === 'open-drawer' || action.type === 'open-popout') {
       const slot = stringArg(action.args, 'slot')
       const contentId = stringArg(action.args, 'contentId')
-      if (isDrawerSlot(slot) && contentId) void setContent(slot, contentId)
+      if (isActiveDrawerSlot(slot) && contentId) void setContent(slot, contentId)
       const monitorTab = stringArg(action.args, 'monitorTab')
       if (monitorTab) {
         window.dispatchEvent(new CustomEvent('devhub:open-monitor'))
@@ -259,7 +258,7 @@ export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps)
         <div ref={statusIndicatorRef} className="mr-1 flex shrink-0 items-center gap-1.5 text-text-tertiary">
           <span className="h-1.5 w-1.5 rounded-sm bg-success" />
           <span className="whitespace-nowrap font-medium uppercase tracking-wider" style={{ fontSize: '10px' }}>
-            {error ? '降级' : '就绪'}
+            {error ? t('statusbar.state.degraded') : t('statusbar.state.ready')}
           </span>
         </div>
         {allTiles.map((tile, index) => (
@@ -273,22 +272,19 @@ export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps)
             <StatusBarSlot tile={tile} onAction={() => undefined} />
           </div>
         ))}
-        <div ref={processHistoryMeasureRef} className="shrink-0">
-          <StatusBarProcessHistoryWidget />
-        </div>
         <div
           ref={overflowButtonMeasureRef}
           className="h-[22px] shrink-0 whitespace-nowrap border-l-2 border-surface-600 bg-surface-900/70 px-2 text-[10px] text-text-secondary radius-sm"
         >
-          更多 0
+          {t('statusbar.state.more')} 0
         </div>
       </div>
 
       <div ref={leftRef} className="relative z-10 flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-        <div className="mr-1 flex shrink-0 items-center gap-1.5 text-text-tertiary" title={error ?? '状态栏聚合正常'}>
+        <div className="mr-1 flex shrink-0 items-center gap-1.5 text-text-tertiary" title={error ?? t('statusbar.state.healthy')}>
           <span className={`h-1.5 w-1.5 rounded-sm ${error ? 'bg-warning' : 'bg-success'}`} />
           <span className="whitespace-nowrap font-medium uppercase tracking-wider" style={{ fontSize: '10px' }}>
-            {error ? '降级' : '就绪'}
+            {error ? t('statusbar.state.degraded') : t('statusbar.state.ready')}
           </span>
         </div>
 
@@ -296,7 +292,9 @@ export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps)
           <StatusBarSlot key={tile.id} tile={tile} onAction={handleTileAction} />
         ))}
 
-        <StatusBarProcessHistoryWidget />
+        <div ref={processHistoryMeasureRef} className="shrink-0">
+          <StatusBarProcessHistoryWidget />
+        </div>
 
         {hiddenTiles.length > 0 && (
           <div className="relative">
@@ -309,7 +307,7 @@ export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps)
               aria-haspopup="menu"
               data-testid="statusbar-overflow"
             >
-              更多 {hiddenTiles.length}
+              {t('statusbar.state.more')} {hiddenTiles.length}
             </button>
             {overflowOpen && (
               <div
@@ -333,10 +331,10 @@ export function StatusBar({ onTopologyClick, decorationConfig }: StatusBarProps)
           data-active-process-count={activeProcessCount}
           className="hidden h-[22px] items-center gap-1 border-l-2 border-accent bg-accent/10 px-2 text-accent-300 hover:bg-accent/20 radius-sm sm:flex"
           onClick={onTopologyClick ?? (() => window.dispatchEvent(new CustomEvent('devhub:open-topology-global')))}
-          title={`打开全局拓扑，当前活跃进程 ${activeProcessCount}`}
+          title={t('statusbar.state.topologyTitle').replace('{{count}}', String(activeProcessCount))}
         >
           <NetworkIcon size={12} />
-          <span style={{ fontSize: '10px' }}>拓扑</span>
+          <span style={{ fontSize: '10px' }}>{t('statusbar.state.topology')}</span>
           <span className="font-mono text-[10px]" data-testid="topology-status-active-process-count">{activeProcessCount}</span>
         </button>
         <div className="h-4 w-px bg-surface-700" />

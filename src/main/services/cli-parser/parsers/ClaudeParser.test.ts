@@ -21,7 +21,7 @@ function context() {
 }
 
 describe('ClaudeParser', () => {
-  it('maps stream-json lifecycle into phase, tool, progress, and completion events', () => {
+  it('maps stream-json lifecycle without treating token usage as task progress', () => {
     const parser = new ClaudeParser()
     const events = parser.parseChunk([
       JSON.stringify({ type: 'system', subtype: 'init', cwd: 'D:/repo', session_id: 's1', tools: ['Read'], model: 'claude-sonnet-4-5' }),
@@ -30,12 +30,12 @@ describe('ClaudeParser', () => {
       JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1200, total_cost_usd: 0.001, usage: { input_tokens: 10, output_tokens: 8 } })
     ].join('\n'), context())
 
-    expect(events.map(event => event.eventType)).toEqual(['phase_marker', 'tool_invocation', 'progress_pct', 'completion'])
+    expect(events.map(event => event.eventType)).toEqual(['phase_marker', 'tool_invocation', 'phase_marker', 'completion'])
     expect(events[1].payload?.tool).toBe('Read')
     expect(events[1].payload?.toolUseId).toBe('tu1')
     expect(events[1].payload?.inputTokens).toBe(10)
     expect(events[1].payload?.schemaVersion).toBe(CLAUDE_STREAM_SCHEMA_VERSION)
-    expect(events[2].progress).toBeGreaterThan(0)
+    expect(events.slice(0, 3).map(event => event.progress)).toEqual([null, null, null])
     expect(events[3].progress).toBe(1)
     expect(events[3].payload).toMatchObject({ durationMs: 1200, costUsd: 0.001, inputTokens: 10, outputTokens: 8, schemaVersion: CLAUDE_STREAM_SCHEMA_VERSION })
   })

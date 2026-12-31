@@ -49,7 +49,7 @@ const DEFAULT_LABEL_BY_ID: Record<StatusTileId, string> = {
   'public-ports': '公网',
   'listening-ports': '监听',
   notifications: '通知',
-  popouts: '浮卡',
+  popouts: '独立窗',
   theme: '主题',
   cmdk: 'CMDK',
   time: '时间'

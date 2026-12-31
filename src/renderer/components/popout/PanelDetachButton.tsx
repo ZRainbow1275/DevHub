@@ -1,139 +1,215 @@
 import { useCallback, useMemo, useState } from 'react'
-import type { BrowserPopout, PanelPopoutSurface } from '@shared/schemas/r8-runtime'
+import {
+  createPopoutPresentationKey,
+  isPopoutTargetCompatible,
+  popoutSingletonSurfaceSchema,
+  popoutTargetSchema,
+  serializePopoutLegacyTargetId,
+  type BrowserPopout,
+  type PanelPopoutSurface,
+  type PopoutTarget
+} from '@shared/schemas/r8-runtime'
 import { ExternalLinkIcon } from '../icons'
-import { refreshPanelPopoutList, usePanelPopoutList } from '../../stores/panelPopoutListStore'
+import { useT } from '../../hooks/useT'
+import i18n from '../../i18n'
+import { refreshPanelPopoutListAfterMutation, usePanelPopoutList } from '../../stores/panelPopoutListStore'
 
 interface PanelDetachButtonProps {
   surface: PanelPopoutSurface
-  /** Detach target (kind:value, e.g. `pid:1234`) for detail surfaces. */
   target?: string | null
   testId?: string
   className?: string
   label?: string
+  ariaLabel?: string
+  title?: string
+  activeMode?: 'close' | 'activate'
+  activeLabel?: string
+  activeTitle?: string
+  targetIdentity?: PopoutTarget
+  disabled?: boolean
 }
 
-function panelPopoutTargetId(surface: PanelPopoutSurface, target?: string | null): string {
-  return target ?? `r8-panel-${surface}`
+type IndependentAction = 'open' | 'focus' | 'close'
+
+function hasDeterministicLegacyIdentity(target: PopoutTarget): boolean {
+  return target.kind === 'singleton'
+    || target.kind === 'monitor-main'
+    || target.kind === 'monitor-tool'
+    || target.kind === 'drawer'
 }
 
-// Surface a detach failure to the user instead of swallowing it. Routes through
-// the notification system (visible in the notifications drawer / statusbar) so a
-// failure to open the popout window is never silent. Best-effort: notify is a
-// lazy path that must not itself throw.
-function reportPanelDetachFailure(surface: PanelPopoutSurface, target: string | null | undefined, error: unknown): void {
-  console.error('[panel-detach] openPopout failed', { surface, target: target ?? null }, error)
+function resolveTargetIdentity(surface: PanelPopoutSurface, input?: unknown): PopoutTarget | null {
+  const singletonSurface = popoutSingletonSurfaceSchema.options.some(candidate => candidate === surface)
+  const parsed = popoutTargetSchema.safeParse(input ?? (singletonSurface ? { kind: 'singleton', surface } : undefined))
+  return parsed.success && isPopoutTargetCompatible(surface, parsed.data) ? parsed.data : null
+}
+
+function reportIndependentActionFailure(
+  surface: PanelPopoutSurface,
+  target: string | null | undefined,
+  action: IndependentAction,
+  error: unknown
+): void {
+  console.error(`[panel-independent] ${action} failed`, { surface, target: target ?? null }, error)
   const message = error instanceof Error ? error.message : String(error)
+  const bodyKey = action === 'close'
+    ? 'popout.independentCloseFailedBody'
+    : action === 'focus'
+      ? 'popout.independentFocusFailedBody'
+      : 'popout.independentOpenFailedBody'
   try {
     void window.devhub?.r8?.notify?.emit?.({
       level: 'ERROR',
       source: 'system',
-      title: '悬浮窗打开失败',
-      body: `面板 ${surface}${target ? `（${target}）` : ''} 未能悬浮：${message}`
+      title: String(i18n.t('popout.independentActionFailed')),
+      body: String(i18n.t(bodyKey, {
+        surface,
+        target: target ? ` (${target})` : '',
+        message
+      }))
     })?.catch?.(() => undefined)
   } catch {
-    // notify bridge unavailable (e.g. inside a detached popout shell): the
-    // console.error above remains the visible signal.
+    // The console error above remains the fallback when the notification bridge
+    // is unavailable during renderer teardown.
   }
 }
 
-function isLivePanelPopout(popout: BrowserPopout, surface: PanelPopoutSurface): boolean {
+function isLiveIndependentPopout(popout: BrowserPopout, surface: PanelPopoutSurface): boolean {
   return popout.mode === 'browserwindow'
     && popout.surface === surface
     && popout.bridgeState !== 'closed'
 }
 
-/**
- * Resolves the popout this button should recall. The exact `(surface, target)`
- * match wins so a per-item detail button recalls its own window. When the button
- * has no target (e.g. the detail selection was cleared) we still recall ANY live
- * popout for the surface instead of falling through to a fresh `r8-panel-<surface>`
- * window — this is the PR2 recall quirk fix that prevented duplicate windows.
- */
-function findActivePanelPopout(
+function findIndependentPopout(
   popouts: readonly BrowserPopout[],
   surface: PanelPopoutSurface,
-  target?: string | null
+  target: string | null | undefined,
+  targetIdentity: PopoutTarget | undefined
 ): BrowserPopout | null {
-  const live = popouts.filter(popout => isLivePanelPopout(popout, surface))
+  const live = popouts.filter(popout => isLiveIndependentPopout(popout, surface))
   if (live.length === 0) return null
-
-  if (target) {
-    const exact = live.find(popout => String(popout.targetId) === target)
-    if (exact) return exact
-    // A target was requested but no window matches it yet: open a new one.
-    return null
+  if (targetIdentity) {
+    const presentationKey = createPopoutPresentationKey(surface, targetIdentity)
+    const legacyTargetId = serializePopoutLegacyTargetId(targetIdentity)
+    return live.find(popout => popout.presentationKey === presentationKey)
+      ?? live.find(popout => (
+        popout.target !== undefined
+        && isPopoutTargetCompatible(surface, popout.target)
+        && createPopoutPresentationKey(surface, popout.target) === presentationKey
+      ))
+      ?? (hasDeterministicLegacyIdentity(targetIdentity)
+        ? live.find(popout => String(popout.targetId) === legacyTargetId)
+        : null)
+      ?? null
   }
-
-  // No target on this button: recall any live popout for the surface (prefer the
-  // canonical whole-surface window) rather than spawning a duplicate.
-  const canonicalId = panelPopoutTargetId(surface, null)
-  return live.find(popout => String(popout.targetId) === canonicalId) ?? live[0]
+  if (target) return live.find(popout => String(popout.targetId) === target) ?? null
+  return live.find(popout => String(popout.targetId) === `r8-panel-${surface}`) ?? live[0]
 }
 
-export function PanelDetachButton({ surface, target, testId, className, label }: PanelDetachButtonProps): React.JSX.Element {
+export function PanelDetachButton({
+  surface,
+  target,
+  targetIdentity,
+  disabled = false,
+  testId,
+  className,
+  label,
+  ariaLabel,
+  title,
+  activeMode = 'activate',
+  activeLabel,
+  activeTitle
+}: PanelDetachButtonProps): React.JSX.Element {
+  const { t } = useT()
   const [busy, setBusy] = useState(false)
-
-  // Recall state is derived from the shared, globally-polled popout list — no
-  // per-button interval — so dozens of mounted buttons never overload `popout:list`.
+  const [identityError, setIdentityError] = useState(false)
+  const resolvedTargetIdentity = useMemo(
+    () => resolveTargetIdentity(surface, targetIdentity),
+    [surface, targetIdentity]
+  )
+  const strictTargetIdentity = resolvedTargetIdentity
+    && serializePopoutLegacyTargetId(resolvedTargetIdentity) === (target ?? `r8-panel-${surface}`)
+    ? resolvedTargetIdentity
+    : null
   const { popouts } = usePanelPopoutList()
   const activePopout = useMemo(
-    () => findActivePanelPopout(popouts, surface, target),
-    [popouts, surface, target]
+    () => strictTargetIdentity
+      ? findIndependentPopout(popouts, surface, target, strictTargetIdentity)
+      : null,
+    [popouts, strictTargetIdentity, surface, target]
   )
-
   const handleClick = useCallback(() => {
-    if (busy) return
-    setBusy(true)
-    const bridge = window.devhub?.r8?.panel
-    if (!bridge?.openPopout || !bridge.closePopout) {
-      console.warn('[panel-detach] panel popout bridge unavailable; window.devhub.r8.panel.openPopout/closePopout missing', { surface, target: target ?? null })
-      setBusy(false)
+    if (busy || disabled) return
+    if (!strictTargetIdentity) {
+      setIdentityError(true)
       return
     }
-    const action = activePopout
-      ? bridge.closePopout(activePopout.windowId)
-      : bridge.openPopout(surface, target ?? undefined)
+    setIdentityError(false)
+    const bridge = window.devhub?.r8?.panel
+    const shouldClose = activeMode === 'close' && activePopout !== null
+    const shouldActivate = activeMode === 'activate' && activePopout !== null
+    const controlWindow = window.devhub?.r8?.popout?.controlWindow
+    const actionKind: IndependentAction = shouldClose ? 'close' : shouldActivate ? 'focus' : 'open'
+    if (
+      (shouldClose && !bridge?.closePopout)
+      || (shouldActivate && !controlWindow)
+      || (!shouldClose && !shouldActivate && !bridge?.openPopout)
+    ) {
+      reportIndependentActionFailure(surface, target, actionKind, new Error('panel popout bridge unavailable'))
+      return
+    }
+    setBusy(true)
+    const action = shouldClose
+      ? bridge.closePopout!(activePopout.windowId)
+      : shouldActivate
+        ? controlWindow!(activePopout.windowId, 'focus')
+        : bridge.openPopout!(surface, serializePopoutLegacyTargetId(strictTargetIdentity), strictTargetIdentity)
     action
-      // Only the open/close ACTION reports failure (e.g. browserwindow limit). List
-      // polling lives in the shared store and stays silent — a transient list rate
-      // limit must never masquerade as a "popout failed to open" notification.
-      .then(() => refreshPanelPopoutList())
-      .catch(error => reportPanelDetachFailure(surface, target, error))
+      .then(() => refreshPanelPopoutListAfterMutation())
+      .catch(error => reportIndependentActionFailure(surface, target, actionKind, error))
       .finally(() => setBusy(false))
-  }, [activePopout, busy, surface, target])
+  }, [activeMode, activePopout, busy, disabled, strictTargetIdentity, surface, target])
 
-  if (activePopout) {
-    return (
-      <button
-        type="button"
-        data-testid={testId ?? `${surface}-detach-popout`}
-        data-r8c-panel-detach={surface}
-        data-r8c-panel-detach-state="active"
-        onClick={handleClick}
-        disabled={busy}
-        title="关闭悬浮窗口并召回面板"
-        aria-label="已悬浮，点此召回"
-        className={className ?? 'inline-flex min-h-8 flex-shrink-0 items-center gap-2 rounded border border-accent-600/40 bg-accent-500/10 px-3 py-1 text-accent-200 hover:border-accent-500 hover:bg-accent-500/15 disabled:opacity-60'}
-      >
-        <ExternalLinkIcon size={14} className="text-accent-200" />
-        <span className="whitespace-nowrap text-xs font-medium">已悬浮，点此召回</span>
-      </button>
-    )
-  }
-
+  const independentLabel = t('popout.independentWindow', '独立窗口')
+  const activeIndependentLabel = activeLabel ?? (activeMode === 'activate'
+    ? t('popout.bringIndependentToFront', '置前独立窗口')
+    : t('popout.closeIndependentWindow', '关闭独立窗口'))
+  const activeIndependentTitle = activeTitle ?? (activeMode === 'activate'
+    ? t('popout.bringIndependentToFrontTitle', 'Bring the open independent window to front')
+    : t('popout.closeIndependentWindowTitle', '只关闭这个独立窗口，不停止其内容或任务。'))
+  const showActiveLabel = Boolean(label || activeLabel)
+  const visibleLabel = identityError
+    ? t('popout.identityRequiredShort', '身份待确认')
+    : activePopout
+      ? showActiveLabel ? activeIndependentLabel : undefined
+      : label
+  const accessibleLabel = identityError
+    ? t('popout.identityRequired', '无法安全识别目标，已保留原路径。')
+    : activePopout
+      ? activeIndependentLabel
+      : ariaLabel ?? label ?? independentLabel
   return (
     <button
       type="button"
-      data-testid={testId ?? `${surface}-detach-popout`}
+      data-testid={testId ?? `${surface}-independent-window`}
       data-r8c-panel-detach={surface}
+      data-r8c-panel-detach-state={activePopout ? 'active' : 'idle'}
+      data-local-presentation="independent"
+      data-float-process-model="browserwindow"
       onClick={handleClick}
-      disabled={busy}
-      title="悬浮到所有应用之上"
-      aria-label="悬浮"
-      className={className ?? 'btn-icon flex-shrink-0 bg-surface-800 border border-surface-700 hover:bg-surface-700 hover:border-surface-600'}
+      disabled={busy || disabled}
+      title={identityError
+        ? accessibleLabel
+        : activePopout
+          ? activeIndependentTitle
+          : title ?? accessibleLabel}
+      aria-label={accessibleLabel}
+      className={className ?? (activePopout
+        ? 'btn-icon flex-shrink-0 border border-accent/50 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-60'
+        : 'btn-icon flex-shrink-0 bg-surface-800 border border-surface-700 hover:bg-surface-700 hover:border-surface-600 disabled:opacity-60')}
     >
-      <ExternalLinkIcon size={14} className="text-text-secondary" />
-      {label ? <span className="ml-1 text-xs">{label}</span> : null}
+      <ExternalLinkIcon size={14} className={activePopout ? 'text-accent' : 'text-text-secondary'} />
+      {visibleLabel ? <span className="ml-1 whitespace-nowrap text-xs">{visibleLabel}</span> : null}
     </button>
   )
 }

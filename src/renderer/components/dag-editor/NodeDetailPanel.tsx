@@ -82,7 +82,7 @@ export function NodeDetailPanel({ onPatch, row, rowIndex, validationErrors }: No
   if (!row || rowIndex < 0) {
     return (
       <section aria-label={ariaLabel} className="border border-surface-800 bg-surface-950 p-3 text-xs text-text-muted radius-md" data-testid="node-detail-panel">
-        选择一个节点以编辑 18 列字段
+        {t('dag.nodeDetail.empty', 'Select a node to edit its 18 fields')}
       </section>
     )
   }
@@ -110,15 +110,18 @@ export function NodeDetailPanel({ onPatch, row, rowIndex, validationErrors }: No
           const fieldErrors = groupedErrors.get(column.name) ?? []
           const options = selectOptionsFor(column.name)
           const fieldId = `node-detail-${column.name}`
+          const fieldAriaLabel = t('dag.nodeDetail.fieldAria', '{{taskId}} detail {{columnName}}')
+            .replace('{{taskId}}', String(row.taskId))
+            .replace('{{columnName}}', column.name)
           return (
             <label key={column.name} className="space-y-1 text-xs text-text-muted" htmlFor={fieldId}>
               <span className="flex items-center justify-between gap-2">
                 <span>{column.index}. {column.name}</span>
-                {column.required && <span className="text-warning">required</span>}
+                {column.required && <span className="text-warning">{t('dag.editor.required', 'required')}</span>}
               </span>
               {options ? (
                 <select
-                  aria-label={`${row.taskId} detail ${column.name}`}
+                  aria-label={fieldAriaLabel}
                   className="w-full border border-surface-700 bg-surface-950 px-2 py-1 text-text-primary radius-sm"
                   data-testid={`node-field-${column.name}`}
                   id={fieldId}
@@ -129,7 +132,7 @@ export function NodeDetailPanel({ onPatch, row, rowIndex, validationErrors }: No
                 </select>
               ) : (
                 <input
-                  aria-label={`${row.taskId} detail ${column.name}`}
+                  aria-label={fieldAriaLabel}
                   className="w-full border border-surface-700 bg-surface-950 px-2 py-1 font-mono text-text-primary radius-sm"
                   data-testid={`node-field-${column.name}`}
                   id={fieldId}

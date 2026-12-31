@@ -6,6 +6,10 @@ The R8.C watchdog supervisor is the main-process boundary for an isolated InnerW
 
 This document does not claim Windows Service UAC execution.
 
+## Current R9 Evidence Pointer
+
+This document is included in the R9 doc-pointer sync guard. Current doc-pointer artifact `artifacts/r9-doc-pointer-sync/2026-06-09-r9-doc-pointer-sync-operator-readiness-final.json` must report `checkedDocuments=14`, `checkedArtifacts=11`, and `docPointerSelfTestCaseCount=69`. The linked current owner evidence pointer is `artifacts/r9-owner-evidence-submissions/2026-06-09-r9-owner-evidence-submissions-template-pack-current-incoming-refresh.json`, operator-readiness proof is `artifacts/r9-owner-evidence-operator-readiness/2026-06-09-r9-owner-evidence-operator-readiness-final.json`, no-window suite is `artifacts/r9-no-window-proof-suite/2026-06-09-r9-no-window-proof-suite-open-gate-contract-sync-10x.json`, open-gate contract sync is `artifacts/r9-open-gate-contract-sync/2026-06-09-r9-open-gate-contract-sync-final.json`, and final readiness is `artifacts/r9-open-gates-readiness/2026-06-09-r9-open-gates-readiness-open-gate-contract-sync-final.json` with `readyToClaimR9Complete=false` and `openGateCount=1`. This is pointer/readiness evidence only and does not close the one remaining product gate.
+
 ## Session And Marker Contract
 
 `WatchdogSupervisor` creates a real 64-character SHA256 session token from the parent PID, timestamp, and random entropy. The marker file contains:
@@ -135,6 +139,8 @@ Owner evidence for `R8C_SPEC17_WINDOWS_SERVICE_INSTALLED` must use the live appl
 
 Packaged Electron E2E tests can set `DEVHUB_USER_DATA_DIR` to a temporary directory. The main process creates the directory and sets Electron `userData` before local stores are initialized. This prevents supervisor session tokens, marker files, and respawn governor state from leaking between the real user profile and isolated E2E runs.
 
+For isolated Windows QA that does not test system notifications, also set `DEVHUB_DISABLE_NATIVE_NOTIFICATIONS=1` in the test process. This keeps in-app notices and skips the Electron native notification presenter, which otherwise registers the portable executable as a Windows toast activation target. Leave the flag unset when testing the installed app's native notifications.
+
 ## Feature Flags
 
 - `R8.C.watchdog.subprocess` is enabled by default.
@@ -192,7 +198,8 @@ BENCH-WATCHDOG-SUBPROCESS PASS rssMb=44.82 cpuPercent=0
 - real display count from Windows Forms as supporting environment context
 - current admin status
 - `devhub-watchdog` Windows Service state through `sc.exe query`
-- zero-egress packet capture readiness plus the latest real `devhub-zero-egress-capture-v1` report from `pnpm -C devhub check:zero-egress-capture`
+- zero-egress packet capture readiness plus the latest real `devhub-zero-egress-capture-v1` report from `pnpm -C devhub check:zero-egress-capture`; non-elevated runs may persist `devhub-zero-egress-preflight-v1` / blocked capture artifacts with `--report <path>`, but those artifacts are blocker evidence only
+- R9 open-gates readiness from `pnpm -C devhub verify:r9-open-gates-readiness`; this reads existing artifacts and must keep `readyToClaimR9Complete=false` while live/admin/auth-backed/manual/cross-version gates remain open
 - Windows virtual desktop registry IDs
 - foreground-hook opt-in state
 - project license file/package metadata plus an explicit legal-decision evidence gate with UTF-8 content checks for AGPL-3.0-or-later, GNU Affero posture, decision or approval language, and legal/product ownership

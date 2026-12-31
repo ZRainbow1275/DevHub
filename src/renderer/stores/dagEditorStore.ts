@@ -11,6 +11,7 @@ import {
   type DagEditorHistoryState,
   type DagEditorRowsUpdater
 } from '../components/dag-editor/dag-editor-history'
+import { retainWorkbench } from '../utils/workbenchRetention'
 
 interface DagEditorRuntimeState {
   conflict: boolean
@@ -304,3 +305,8 @@ export const useDagEditorStore = create<DagEditorStore>((set) => ({
     return resultRows
   }
 }))
+
+retainWorkbench(() => {
+  const { editorState, saving, conflict } = useDagEditorStore.getState()
+  return editorState.isDirty || editorState.isLocked || saving || conflict
+})

@@ -10,6 +10,7 @@ import type {
   PortInfo,
   WindowInfo
 } from '@shared/types-extended'
+import { createPortTopologyNodeId } from '@shared/topology/scope'
 
 export type TopologyGraphNode = Node<ProcessTopologyNodeData>
 export type TopologyGraphEdge = Edge<ProcessTopologyEdgeData>
@@ -145,8 +146,9 @@ export function useProcessTopology(): ProcessTopologyResult {
 
     // Create port nodes and edges
     for (const port of stableData.ports) {
+      const portNodeId = createPortTopologyNodeId(port)
       nodeList.push({
-        id: `port-${port.port}`,
+        id: portNodeId,
         type: 'portNode',
         position: { x: 0, y: 0 },
         data: {
@@ -160,9 +162,9 @@ export function useProcessTopology(): ProcessTopologyResult {
       // Edge: process -> port (if the process exists in our data)
       if (pMap.has(port.pid)) {
         edgeList.push({
-          id: `edge-process-${port.pid}-port-${port.port}`,
+          id: `edge-process-${port.pid}-${portNodeId}`,
           source: `process-${port.pid}`,
-          target: `port-${port.port}`,
+          target: portNodeId,
           type: 'topologyEdge',
           data: {
             edgeType: 'process-binds-port'

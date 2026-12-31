@@ -15,6 +15,7 @@ import { KeyboardNavGroup } from '../../a11y/KeyboardNavGroup'
 import { ThumbnailGroupHeader } from './ThumbnailGroupHeader'
 import { ThumbnailTile } from './ThumbnailTile'
 import { WallToolbar } from './WallToolbar'
+import { useT } from '../../../hooks/useT'
 
 interface ThumbnailWallProps {
   windows: readonly WindowInfo[]
@@ -23,6 +24,7 @@ interface ThumbnailWallProps {
   getDisplayName: (windowInfo: WindowInfo) => string
   onSelectWindow: (hwnd: number) => void
   onToggleWindowSelection: (hwnd: number, gesture?: WindowSelectionGesture) => void
+  getExactActionState: (windowInfo: WindowInfo) => { available: boolean; reason: string }
   onRunOperation: (kind: WindowOperationKind, windowInfo: WindowInfo) => void
 }
 
@@ -116,8 +118,10 @@ export const ThumbnailWall = memo(function ThumbnailWall({
   getDisplayName,
   onSelectWindow,
   onToggleWindowSelection,
+  getExactActionState,
   onRunOperation
 }: ThumbnailWallProps) {
+  const { t } = useT()
   const {
     containerRef,
     viewport,
@@ -128,7 +132,7 @@ export const ThumbnailWall = memo(function ThumbnailWall({
   } = useThumbnailViewport()
 
   const windowByHwnd = useMemo(() => new Map(windows.map(windowInfo => [windowInfo.hwnd, windowInfo])), [windows])
-  const entries = useWindowThumbnails({
+  const { entries, unavailableReason } = useWindowThumbnails({
     windows,
     viewport,
     thumbnailSize: tileSize,
@@ -175,10 +179,24 @@ export const ThumbnailWall = memo(function ThumbnailWall({
         selectedCount={selectedWindows.size}
         onViewportChange={setViewport}
       />
+      {unavailableReason && (
+        <div
+          data-testid="thumbnail-wall-degraded"
+          data-reason={unavailableReason}
+          role="status"
+          aria-live="polite"
+          className="mb-3 border-l-2 border-warning bg-warning/10 px-3 py-2 text-xs text-text-secondary radius-sm"
+        >
+          <span>{t('statusbar.state.degraded')}</span>
+          <span className="ml-2 font-mono text-[10px] text-text-muted">{unavailableReason}</span>
+        </div>
+      )}
       {rows.length === 0 ? (
         <ThumbnailWallEmptyState
-          title="未找到窗口"
-          description={viewport.filterText ? '尝试其他缩略图过滤条件' : '系统中没有可用窗口'}
+          title={t('monitor.window.empty.title')}
+          description={viewport.filterText
+            ? t('monitor.port.empty.trySearch')
+            : t('monitor.window.empty.description')}
         />
       ) : (
         <div
@@ -209,7 +227,7 @@ export const ThumbnailWall = memo(function ThumbnailWall({
                     />
                   ) : (
                     <KeyboardNavGroup
-                      ariaLabel={`窗口缩略图组 ${row.groupId}`}
+                      ariaLabel={t('monitor.window.thumbnailGroups.aria').replace('{{id}}', row.groupId)}
                       role="listbox"
                       orientation="both"
                       className="grid"
@@ -221,6 +239,7 @@ export const ThumbnailWall = memo(function ThumbnailWall({
                       {row.entries.map((entry) => {
                         const windowInfo = windowByHwnd.get(entry.hwnd)
                         if (!windowInfo) return null
+                        const exactActionState = getExactActionState(windowInfo)
                         return (
                           <ThumbnailTile
                             key={entry.hwnd}
@@ -230,6 +249,8 @@ export const ThumbnailWall = memo(function ThumbnailWall({
                             height={tileSize.height}
                             isSelected={selectedHwnd === entry.hwnd}
                             isChecked={selectedWindows.has(entry.hwnd)}
+                            exactTargetAvailable={exactActionState.available}
+                            exactActionUnavailableReason={exactActionState.reason}
                             onSelectWindow={onSelectWindow}
                             onToggleWindowSelection={onToggleWindowSelection}
                             onRunOperation={onRunOperation}

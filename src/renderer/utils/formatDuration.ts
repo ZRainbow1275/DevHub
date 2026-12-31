@@ -1,3 +1,5 @@
+import i18n from '../i18n'
+
 /**
  * Format duration in milliseconds to human readable string
  * Output format: "1h 30m", "5m 30s", "45s"
@@ -26,10 +28,18 @@ export function formatDurationCN(ms: number): string {
   const hours = Math.floor(minutes / 60)
 
   if (hours > 0) {
-    return `${hours}小时${minutes % 60}分`
+    return String(i18n.t('common.duration.hoursMinutes', {
+      lng: 'zh-CN',
+      hours,
+      minutes: minutes % 60,
+    }))
   }
   if (minutes > 0) {
-    return `${minutes}分${seconds % 60}秒`
+    return String(i18n.t('common.duration.minutesSeconds', {
+      lng: 'zh-CN',
+      minutes,
+      seconds: seconds % 60,
+    }))
   }
-  return `${seconds}秒`
+  return String(i18n.t('common.duration.seconds', { lng: 'zh-CN', seconds }))
 }

@@ -66,6 +66,8 @@ describe('ProcessTreeView lazy children', () => {
   it('loads child rows through processViews.treeChildren when expanding an indexed parent', async () => {
     const parent = processRow({ pid: 100, ppid: 0, name: 'parent.exe', memory: 4096 })
     const child = processRow({ pid: 101, ppid: 100, name: 'child.exe', memory: 2048 })
+    const onSelectProcess = vi.fn()
+    const onShowDetail = vi.fn()
     const treeChildren = vi.fn(async () => ({
       children: [treeNode({ pid: 101, ppid: 100, exe: 'child.exe', rss: 2048, cpu: 1.5 })]
     }))
@@ -82,13 +84,19 @@ describe('ProcessTreeView lazy children', () => {
     render(
       <ProcessTreeView
         processes={[parent]}
-        selectedPid={null}
-        onSelectProcess={vi.fn()}
-        onShowDetail={vi.fn()}
+        selectedPid={100}
+        onSelectProcess={onSelectProcess}
+        onShowDetail={onShowDetail}
       />
     )
 
     expect(screen.getByText('parent.exe')).toBeInTheDocument()
+    expect(screen.getByText('4.0GB')).toBeInTheDocument()
+    expect(screen.getByTestId('tree-node-100')).toHaveClass('bg-accent/10')
+
+    fireEvent.click(screen.getByRole('button', { name: 'parent.exe' }))
+    expect(onSelectProcess).toHaveBeenCalledWith(100)
+    expect(onShowDetail).toHaveBeenCalledWith(100)
 
     await act(async () => {
       fireEvent.click(screen.getByTestId('tree-expand'))

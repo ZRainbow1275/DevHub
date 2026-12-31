@@ -3,6 +3,11 @@
 Date: 2026-05-03
 Scope: `prompts/0503-2` R8.B UI Shell + R8.C AI orchestration contracts
 
+> Historical evidence only. The current BrowserWindow-only 13-surface and
+> four-slot drawer contracts are documented in `docs/r8/popout-browserwindow.md`
+> and `docs/r8/drawer-system.md`; later retirement work supersedes floating and
+> five-slot claims below.
+
 ## Summary
 
 This implementation adds a real R8.B/R8.C vertical slice across shared contracts, Electron main-process services, IPC handlers, preload bridge, renderer typings, and the Monitor UI. It preserves all existing modules and adds the new R8 surfaces behind explicit typed APIs. Disabled or deferred capabilities return stable disabled contracts instead of fake success.

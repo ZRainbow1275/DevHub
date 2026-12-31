@@ -2,6 +2,7 @@ import { useState, useCallback, useRef, useEffect } from 'react'
 import { AITask, AIWindowAlias as AIWindowAliasType, ALIAS_MAX_LENGTH, ALIAS_FORBIDDEN_CHARS } from '@shared/types-extended'
 import { PencilIcon, TrashIcon, CheckIcon, CloseIcon } from '../icons'
 import { useAliasStore } from '../../stores/aliasStore'
+import { useT } from '../../hooks/useT'
 
 interface AIWindowAliasBadgeProps {
   /** Display name already resolved (alias > autoName > processName) */
@@ -29,6 +30,7 @@ export function AIWindowAliasBadge({
   windowTitle,
   onRename,
 }: AIWindowAliasBadgeProps) {
+  const { t } = useT()
   const [isEditing, setIsEditing] = useState(false)
   const [editValue, setEditValue] = useState(displayName)
   const [validationError, setValidationError] = useState<string | null>(null)
@@ -48,21 +50,21 @@ export function AIWindowAliasBadge({
   const handleConfirm = useCallback(() => {
     const trimmed = editValue.trim()
     if (!trimmed) {
-      setValidationError('别名不能为空')
+      setValidationError(t('monitor.aiTask.alias.empty'))
       return
     }
     if (trimmed.length > ALIAS_MAX_LENGTH) {
-      setValidationError(`别名不能超过 ${ALIAS_MAX_LENGTH} 个字符`)
+      setValidationError(t('monitor.aiTask.alias.tooLong').replace('{{max}}', String(ALIAS_MAX_LENGTH)))
       return
     }
     if (ALIAS_FORBIDDEN_CHARS.test(trimmed)) {
-      setValidationError('别名包含非法字符')
+      setValidationError(t('monitor.aiTask.alias.invalidCharacters'))
       return
     }
     setIsEditing(false)
     setValidationError(null)
     onRename(trimmed)
-  }, [editValue, onRename])
+  }, [editValue, onRename, t])
 
   const handleCancel = useCallback(() => {
     setEditValue(displayName)
@@ -100,7 +102,7 @@ export function AIWindowAliasBadge({
     return (
       <div className="flex flex-col gap-1 min-w-0 flex-1">
         <div className="flex items-center justify-between gap-2 text-[10px] text-text-muted">
-          <span>重命名</span>
+          <span>{t('monitor.aiTask.alias.rename')}</span>
           <span>{editValue.length}/{ALIAS_MAX_LENGTH}</span>
         </div>
         <div className="flex items-center gap-1">
@@ -118,7 +120,7 @@ export function AIWindowAliasBadge({
               if (e.key === 'Escape') { e.preventDefault(); handleCancel() }
             }}
             maxLength={ALIAS_MAX_LENGTH}
-            placeholder={autoSuggest || '输入别名...'}
+            placeholder={autoSuggest || t('monitor.aiTask.alias.placeholder')}
             className="flex-1 text-sm font-semibold bg-surface-800 border border-accent/50 px-2 py-0.5 text-text-primary focus:outline-none focus:border-accent radius-sm min-w-0"
             style={{ minWidth: '100px' }}
           />
@@ -126,7 +128,7 @@ export function AIWindowAliasBadge({
             data-testid="ai-alias-confirm-btn"
             onClick={handleConfirm}
             className="p-1 bg-success/20 hover:bg-success text-success hover:text-white transition-colors radius-sm flex-shrink-0"
-            title="确认 (Enter)"
+            title={t('monitor.aiTask.alias.confirmEnter')}
           >
             <CheckIcon size={12} />
           </button>
@@ -134,7 +136,7 @@ export function AIWindowAliasBadge({
             data-testid="ai-alias-cancel-btn"
             onClick={handleCancel}
             className="p-1 bg-surface-700 hover:bg-surface-600 text-text-muted hover:text-text-primary transition-colors radius-sm flex-shrink-0"
-            title="取消 (Esc)"
+            title={t('monitor.aiTask.alias.cancelEscape')}
           >
             <CloseIcon size={12} />
           </button>
@@ -150,14 +152,16 @@ export function AIWindowAliasBadge({
     <div className="flex items-center gap-1.5 min-w-0 group/alias flex-1">
       <span
         className="text-sm font-semibold text-text-primary truncate cursor-text"
-        title={hasAlias ? `别名: ${displayName} (双击重命名)` : '双击重命名'}
+        title={hasAlias
+          ? t('monitor.aiTask.alias.titleWithAlias').replace('{{alias}}', displayName)
+          : t('monitor.aiTask.alias.doubleClickRename')}
         onDoubleClick={(e) => { e.stopPropagation(); handleStartEdit() }}
       >
         {displayName}
       </span>
       {hasAlias && (
         <span className="text-[9px] px-1 py-0.5 bg-blue-500/15 text-blue-400 border-l-2 border-blue-500 radius-sm flex-shrink-0 font-mono">
-          别名
+          {t('monitor.aiTask.alias.badge')}
         </span>
       )}
       {/* Pencil (edit) button - always discoverable for alias rename */}
@@ -165,8 +169,8 @@ export function AIWindowAliasBadge({
         data-testid="ai-alias-rename-btn"
         onClick={(e) => { e.stopPropagation(); handleStartEdit() }}
         className="opacity-100 p-0.5 hover:bg-surface-700 transition-all radius-sm flex-shrink-0"
-        title="重命名"
-        aria-label="重命名 AI 窗口别名"
+        title={t('monitor.aiTask.alias.rename')}
+        aria-label={t('monitor.aiTask.alias.renameAria')}
       >
         <PencilIcon size={16} className="text-text-muted" />
       </button>
@@ -175,7 +179,7 @@ export function AIWindowAliasBadge({
         <button
           onClick={(e) => { e.stopPropagation(); handleClearAlias() }}
           className="opacity-0 group-hover/alias:opacity-100 p-0.5 hover:bg-error/20 text-text-muted hover:text-error transition-all radius-sm flex-shrink-0"
-          title="清除别名"
+          title={t('monitor.aiTask.alias.clear')}
         >
           <TrashIcon size={10} />
         </button>
@@ -202,6 +206,7 @@ interface AIWindowAliasProps {
 }
 
 export function AIWindowAliasEditor({ task, onSave, onCancel, existingAlias }: AIWindowAliasProps) {
+  const { t } = useT()
   const [aliasName, setAliasName] = useState(existingAlias?.alias ?? '')
   const [selectedColor, setSelectedColor] = useState(existingAlias?.color ?? ALIAS_COLORS[1].value)
 
@@ -234,7 +239,7 @@ export function AIWindowAliasEditor({ task, onSave, onCancel, existingAlias }: A
           type="text"
           value={aliasName}
           onChange={(e) => setAliasName(e.target.value)}
-          placeholder="输入别名..."
+          placeholder={t('monitor.aiTask.alias.placeholder')}
           maxLength={ALIAS_MAX_LENGTH}
           className="flex-1 px-3 py-1.5 text-sm bg-surface-800 border border-surface-600 radius-sm text-text-primary placeholder-text-tertiary focus:outline-none focus:border-accent/50"
           autoFocus
@@ -248,19 +253,19 @@ export function AIWindowAliasEditor({ task, onSave, onCancel, existingAlias }: A
           disabled={!aliasName.trim()}
           className="px-3 py-1.5 text-xs font-medium bg-accent/20 text-accent hover:bg-accent/30 radius-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
         >
-          确认
+          {t('monitor.aiTask.alias.confirm')}
         </button>
         <button
           onClick={onCancel}
           className="px-3 py-1.5 text-xs text-text-muted hover:text-text-primary transition-colors"
         >
-          取消
+          {t('common.cancel')}
         </button>
       </div>
 
       {/* Color picker */}
       <div className="flex items-center gap-2 mt-2">
-        <span className="text-xs text-text-muted">颜色:</span>
+        <span className="text-xs text-text-muted">{t('monitor.aiTask.alias.color')}:</span>
         {ALIAS_COLORS.map((color) => (
           <button
             key={color.name}

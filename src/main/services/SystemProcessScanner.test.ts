@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import os from 'os'
+import { spawnSync } from 'node:child_process'
 
 // Mock electron's app module (required by AuditLogger via PortScanner import)
 vi.mock('electron', () => ({
@@ -10,6 +11,9 @@ vi.mock('electron', () => ({
 }))
 
 import { SystemProcessScanner } from './SystemProcessScanner'
+import { PowerShellGateway, PowerShellGatewayTimeoutError } from './runtime/PowerShellGateway'
+import { windowsCimProbeLane } from './runtime/WindowsCimProbeLane'
+import * as win32ProcessTime from './integrations/Win32ProcessTime'
 import { PortScanner } from './PortScanner'
 import { ProcessInfo } from '@shared/types-extended'
 import { Project } from '@shared/types'
@@ -207,10 +211,9 @@ describe('SystemProcessScanner', () => {
       expect(dir).toBe('C:\\My Projects\\app')
     })
 
-    it('should extract path from command line', () => {
-      const dir = (scanner as any).extractWorkingDir('node C:\\Projects\\app\\src\\index.js')
-      // extractWorkingDir returns the matched path including filename
-      expect(dir).toBe('C:\\Projects\\app\\src\\index.js')
+    it('should extract an explicit cwd flag without treating an executable path as cwd', () => {
+      expect((scanner as any).extractWorkingDir('node app.js --cwd "C:\\Projects\\app"')).toBe('C:\\Projects\\app')
+      expect((scanner as any).extractWorkingDir('"C:\\Program Files\\nodejs\\node.exe" C:\\tool\\cli.js')).toBe('')
     })
 
     it('should return empty string when no path found', () => {
@@ -281,6 +284,791 @@ describe('SystemProcessScanner', () => {
 
       const zombies = scanner.findZombieProcesses()
       expect(zombies).toHaveLength(0)
+    })
+
+    it('consumes user process policies by excluding whitelist entries and prioritizing blacklist entries', () => {
+      const oldDate = Date.now() - 7_200_000
+      const candidate = (pid: number, name: string): ProcessInfo => ({
+        pid,
+        name,
+        command: `${name} dev-server.js`,
+        cpu: 0,
+        memory: 5,
+        status: 'waiting',
+        startTime: oldDate,
+        type: 'dev-server',
+      })
+      ;(scanner as any).processes.set(1, candidate(1, 'node.exe'))
+      ;(scanner as any).processes.set(2, candidate(2, 'python.exe'))
+      ;(scanner as any).processes.set(3, candidate(3, 'deno.exe'))
+      scanner.setProcessNamePolicies(['node.exe'], ['deno.exe'])
+
+      expect(scanner.findZombieProcesses().map(process => process.pid)).toEqual([3, 2])
+    })
+  })
+
+  describe('exact process history', () => {
+    it('reports an unsampled exact generation as unavailable instead of a successful empty curve', () => {
+      const target = { pid: 4242, processStartedAt: 3_000 }
+
+      expect(scanner.getProcessHistory(target)).toEqual({
+        target: { kind: 'process', ...target },
+        available: false,
+        revision: 0,
+        cpuHistory: [],
+        memoryHistory: [],
+        unavailableReason: 'generation-not-sampled'
+      })
+    })
+
+    it('isolates reused PIDs by start time and exposes old generations as immutable snapshots', () => {
+      const generationA = { pid: 4242, processStartedAt: 1_000 }
+      const generationB = { pid: 4242, processStartedAt: 2_000 }
+
+      ;(scanner as any).recordProcessHistory(generationA, 1, 10)
+      ;(scanner as any).recordProcessHistory(generationA, 2, 20)
+      ;(scanner as any).recordProcessHistory(generationB, 9, 90)
+
+      const oldGeneration = scanner.getProcessHistory(generationA)
+      expect(oldGeneration).toEqual({
+        target: { kind: 'process', ...generationA },
+        available: true,
+        revision: 2,
+        cpuHistory: [1, 2],
+        memoryHistory: [10, 20]
+      })
+      expect(scanner.getProcessHistory(generationB)).toEqual({
+        target: { kind: 'process', ...generationB },
+        available: true,
+        revision: 3,
+        cpuHistory: [9],
+        memoryHistory: [90]
+      })
+
+      oldGeneration.cpuHistory.push(999)
+      oldGeneration.memoryHistory.length = 0
+      expect(scanner.getProcessHistory(generationA)).toEqual({
+        target: { kind: 'process', ...generationA },
+        available: true,
+        revision: 2,
+        cpuHistory: [1, 2],
+        memoryHistory: [10, 20]
+      })
+    })
+
+    it('records scan samples under the observed OS generation instead of the reusable PID', async () => {
+      scanner.setDeepRowFields(false)
+      const raw = (processStartedAt: number, cpuPercent: number, memoryMB: number) => {
+        // This fixture bypasses the parser, so explicitly reproduce its warm generation proof.
+        ;(scanner as any).cpuSampledGenerations.add(`4242:${processStartedAt}`)
+        return [{
+        pid: 4242,
+        ppid: 0,
+        name: 'node.exe',
+        commandLine: 'node dev-server.js',
+        workingDir: 'D:/repo',
+        memoryMB,
+        cpuPercent,
+        measurementAvailability: { cpu: true, memory: true },
+        startTimeReal: processStartedAt
+        }]
+      }
+      vi.spyOn(scanner as any, 'getRawProcesses')
+        .mockResolvedValueOnce(raw(1_000, 1, 10))
+        .mockResolvedValueOnce(raw(1_000, 2, 20))
+        .mockResolvedValueOnce(raw(2_000, 9, 90))
+
+      await scanner.scan({ portSnapshot: [] })
+      await scanner.scan({ portSnapshot: [] })
+      await scanner.scan({ portSnapshot: [] })
+
+      expect(scanner.getProcessHistory({ pid: 4242, processStartedAt: 1_000 })).toEqual({
+        target: { kind: 'process', pid: 4242, processStartedAt: 1_000 },
+        available: true,
+        revision: 2,
+        cpuHistory: [1, 2],
+        memoryHistory: [10, 20]
+      })
+      expect(scanner.getProcessHistory({ pid: 4242, processStartedAt: 2_000 })).toEqual({
+        target: { kind: 'process', pid: 4242, processStartedAt: 2_000 },
+        available: true,
+        revision: 3,
+        cpuHistory: [9],
+        memoryHistory: [90]
+      })
+    })
+  })
+
+  describe('exact full relationship and probe generation guards', () => {
+    const target = { kind: 'process' as const, pid: 4242, processStartedAt: 1_000 }
+    const processInfo = (processStartedAt: number, name = 'node.exe'): ProcessInfo => ({
+      pid: target.pid,
+      ppid: 0,
+      name,
+      command: 'node dev-server.js',
+      cpu: 1,
+      memory: 10,
+      status: 'running',
+      startTime: processStartedAt,
+      startTimeReal: processStartedAt,
+      type: 'dev-server'
+    })
+    const relationshipCsv = (processStartedAt: number, name: string): string => [
+      '"ProcessId","ParentProcessId","Name","CommandLine","WorkingSetSize","ThreadCount","HandleCount","Priority","User","CreationDate"',
+      `"4242","0","${name}","node dev-server.js","10485760","1","2","8","tester","${new Date(processStartedAt).toISOString()}"`
+    ].join('\n')
+    const detailJson = (name: string): string => JSON.stringify({
+      name, processStartedAt: target.processStartedAt, cimProcessStartedAt: target.processStartedAt
+    })
+
+    beforeEach(() => {
+      vi.spyOn(win32ProcessTime, 'readWin32ProcessStartedAt').mockResolvedValue(undefined)
+    })
+
+    it.runIf(process.platform === 'win32')('checks the live handle after the relation and before cached reuse, without a new shell', async () => {
+      const native = vi.mocked(win32ProcessTime.readWin32ProcessStartedAt)
+      native.mockResolvedValueOnce(target.processStartedAt).mockResolvedValueOnce(2_000)
+      const execute = vi.fn(async (_script: string, options?: { label?: string }) => {
+        if (options?.label !== 'full-relationship') throw new Error('Unexpected generation subprocess')
+        return relationshipCsv(target.processStartedAt, 'worker.exe')
+      })
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+
+      await expect(exactScanner.getFullRelationship(target)).resolves.toMatchObject({ available: true, target })
+      await expect(exactScanner.getFullRelationship(target)).resolves.toMatchObject({
+        available: false, failure: { code: 'E_STALE', retryable: false }
+      })
+      expect(native.mock.calls).toEqual([[target.pid, true], [target.pid, true]])
+      expect(execute).toHaveBeenCalledOnce()
+    })
+
+    it.runIf(process.platform === 'win32')('falls back to the existing live guard when the handle cannot be read', async () => {
+      const native = vi.mocked(win32ProcessTime.readWin32ProcessStartedAt).mockResolvedValue(null)
+      const execute = vi.fn(async (_script: string, options?: { label?: string }) => {
+        if (options?.label === 'verify-process-generation') throw new Error('PROCESS_GENERATION_MISSING pid=4242')
+        return relationshipCsv(target.processStartedAt, 'worker.exe')
+      })
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+
+      await expect(exactScanner.getFullRelationship(target)).resolves.toMatchObject({
+        available: false, failure: { code: 'E_STALE', retryable: false }
+      })
+      expect(native).toHaveBeenCalledExactlyOnceWith(target.pid, true)
+      expect(execute.mock.calls.map(([, options]) => options?.label)).toEqual(['full-relationship', 'verify-process-generation'])
+    })
+
+    it.runIf(process.platform === 'win32')('queues the full relation query behind inventory and releases the CIM slot before side lookups', async () => {
+      const execute = vi.fn(async (_script: string, options?: { label?: string }) => (
+        options?.label === 'verify-process-generation' ? 'OK\n' : relationshipCsv(target.processStartedAt, 'worker.exe')
+      ))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      const inventoryRelease = await windowsCimProbeLane.acquire()
+      vi.mocked(mockPortScanner.scanAll).mockImplementationOnce(async () => {
+        const release = windowsCimProbeLane.tryAcquire()
+        expect(release).not.toBeNull()
+        release?.()
+        return []
+      })
+      const result = exactScanner.getFullRelationship(target)
+      try {
+        expect(execute).not.toHaveBeenCalled()
+      } finally {
+        inventoryRelease()
+      }
+      await expect(result).resolves.toMatchObject({ available: true, target })
+      expect(execute).toHaveBeenCalledTimes(2)
+    })
+
+    it.runIf(process.platform === 'win32')('holds the detail CIM slot until the cancelled provider settles', async () => {
+      let finishRetiring!: (value: string) => void
+      const execute = vi.fn()
+        .mockImplementationOnce(() => new Promise<string>(resolve => { finishRetiring = resolve }))
+        .mockResolvedValueOnce(detailJson('replacement.exe'))
+      const gateway = new PowerShellGateway()
+      vi.spyOn(gateway, 'execute').mockImplementation(execute)
+      const exactScanner = new SystemProcessScanner(mockPortScanner, gateway)
+      const controller = new AbortController()
+      const options = { processStartedAt: target.processStartedAt }
+      const previous = exactScanner.getProcessDeepDetail(target.pid, { ...options, signal: controller.signal })
+      const cancelled = expect(previous).rejects.toMatchObject({ name: 'AbortError' })
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce())
+      controller.abort()
+      await cancelled
+
+      const replacement = exactScanner.getProcessDeepDetail(target.pid, options)
+      try {
+        await Promise.resolve()
+        expect(execute).toHaveBeenCalledOnce()
+        const inventoryRelease = windowsCimProbeLane.tryAcquire()
+        inventoryRelease?.()
+        expect(inventoryRelease).toBeNull()
+      } finally {
+        finishRetiring(detailJson('abandoned.exe'))
+      }
+      await expect(replacement).resolves.toMatchObject({ name: 'replacement.exe' })
+      expect(execute).toHaveBeenCalledTimes(2)
+      await expect(exactScanner.getProcessDeepDetail(target.pid, options)).resolves.toMatchObject({ name: 'replacement.exe' })
+    })
+
+    it.runIf(process.platform === 'win32')('does not launch a detail query cancelled while inventory owns the CIM slot', async () => {
+      const execute = vi.fn().mockResolvedValue(detailJson('worker.exe'))
+      const gateway = new PowerShellGateway()
+      vi.spyOn(gateway, 'execute').mockImplementation(execute)
+      const exactScanner = new SystemProcessScanner(mockPortScanner, gateway)
+      const inventoryRelease = await windowsCimProbeLane.acquire()
+      const controller = new AbortController()
+      const pending = exactScanner.getProcessDeepDetail(target.pid, {
+        processStartedAt: target.processStartedAt, signal: controller.signal
+      })
+      const cancelled = expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      try {
+        await Promise.resolve()
+        controller.abort()
+        await cancelled
+        expect(execute).not.toHaveBeenCalled()
+      } finally {
+        inventoryRelease()
+      }
+      const next = await windowsCimProbeLane.acquire()
+      next()
+      expect(execute).not.toHaveBeenCalled()
+    })
+
+    it.runIf(process.platform === 'win32')('queues module reads behind inventory without losing their live result', async () => {
+      const modules = [{ name: 'worker.dll', path: 'C:/worker.dll', sizeKB: 12 }]
+      const execute = vi.fn().mockResolvedValue(JSON.stringify({ providerOk: true, modules }))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      const release = await windowsCimProbeLane.acquire()
+      const pending = exactScanner.getLoadedModules(target.pid, { processStartedAt: target.processStartedAt })
+      try {
+        await Promise.resolve()
+        expect(execute).not.toHaveBeenCalled()
+      } finally {
+        release()
+      }
+      await expect(pending).resolves.toMatchObject({ available: true, processStartedAt: target.processStartedAt, modules })
+      expect(execute).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.objectContaining({ label: 'process-modules' }))
+    })
+
+    it.runIf(process.platform === 'win32')('reports an expired module slot wait as a timeout, without launching a shell', async () => {
+      vi.spyOn(windowsCimProbeLane, 'acquire').mockRejectedValueOnce(new DOMException('Slot wait expired', 'TimeoutError'))
+      const execute = vi.fn().mockResolvedValue(JSON.stringify({ providerOk: true, modules: [] }))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      await expect(exactScanner.getLoadedModules(target.pid, { processStartedAt: target.processStartedAt }))
+        .resolves.toMatchObject({ available: false, unavailableReason: 'timeout' })
+      expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('keys relationship cache by pid:start and validates CreationDate before and after provider reads', async () => {
+      const scripts: Array<{ script: string; label?: string }> = []
+      const execute = vi.fn(async (script: string, options?: { label?: string }) => {
+        scripts.push({ script, label: options?.label })
+        if (options?.label === 'verify-process-generation') return 'OK\n'
+        return script.includes('[Int64]2000')
+          ? relationshipCsv(2_000, 'worker-b.exe')
+          : relationshipCsv(1_000, 'worker-a.exe')
+      })
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      ;(exactScanner as any).processes.set(target.pid, processInfo(1_000, 'worker-a.exe'))
+      ;(exactScanner as any).inventoryProcesses.set(target.pid, processInfo(1_000, 'worker-a.exe'))
+
+      await expect(exactScanner.getFullRelationship(target)).resolves.toMatchObject({
+        target,
+        available: true,
+        relationship: { self: { name: 'worker-a.exe', startTimeReal: 1_000, userName: 'tester' } }
+      })
+      await expect(exactScanner.getFullRelationship(target)).resolves.toMatchObject({ target, available: true })
+
+      const replacement = { ...target, processStartedAt: 2_000 }
+      ;(exactScanner as any).processes.set(target.pid, processInfo(2_000, 'worker-b.exe'))
+      ;(exactScanner as any).inventoryProcesses.set(target.pid, processInfo(2_000, 'worker-b.exe'))
+      await expect(exactScanner.getFullRelationship(replacement)).resolves.toMatchObject({
+        target: replacement,
+        available: true,
+        relationship: { self: { name: 'worker-b.exe', startTimeReal: 2_000 } }
+      })
+
+      const providerScripts = scripts.filter(entry => entry.label === 'full-relationship').map(entry => entry.script)
+      expect(providerScripts).toHaveLength(2)
+      for (const script of providerScripts) {
+        expect(script).toContain('CreationDate')
+        expect((script.match(/Assert-DevHubExactProcessGeneration/g) ?? []).length).toBeGreaterThanOrEqual(3)
+        expect(script).toContain(`if([int]$_.ProcessId -eq ${target.pid}) { try { ($_ | Invoke-CimMethod -MethodName GetOwner)`)
+        expect(script.match(/-MethodName GetOwner/g)).toHaveLength(1)
+      }
+      expect([...(exactScanner as any).relationshipCache.cache.keys()]).toEqual([
+        '4242:1000',
+        '4242:2000'
+      ])
+    })
+
+    it('revalidates the exact generation after deferred relationship side providers finish', async () => {
+      let liveGeneration = target.processStartedAt
+      let resolvePorts!: (ports: []) => void
+      const portsPending = new Promise<[]>(resolve => {
+        resolvePorts = resolve
+      })
+      ;(mockPortScanner.scanAll as ReturnType<typeof vi.fn>).mockReturnValue(portsPending)
+      const execute = vi.fn(async (_script: string, options?: { label?: string }) => {
+        if (options?.label === 'full-relationship') {
+          return relationshipCsv(target.processStartedAt, 'worker-a.exe')
+        }
+        if (options?.label === 'verify-process-generation') {
+          if (liveGeneration !== target.processStartedAt) {
+            throw new Error(`PROCESS_GENERATION_MISMATCH expected=${target.processStartedAt} actual=${liveGeneration}`)
+          }
+          return 'OK\n'
+        }
+        throw new Error(`Unexpected label ${options?.label ?? 'none'}`)
+      })
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      ;(exactScanner as any).processes.set(target.pid, processInfo(target.processStartedAt, 'worker-a.exe'))
+      ;(exactScanner as any).inventoryProcesses.set(target.pid, processInfo(target.processStartedAt, 'worker-a.exe'))
+
+      const pending = exactScanner.getFullRelationship(target)
+      await vi.waitFor(() => expect(mockPortScanner.scanAll).toHaveBeenCalledOnce())
+
+      liveGeneration = 2_000
+      ;(exactScanner as any).processes.set(target.pid, processInfo(liveGeneration, 'worker-b.exe'))
+      ;(exactScanner as any).inventoryProcesses.set(target.pid, processInfo(liveGeneration, 'worker-b.exe'))
+      resolvePorts([])
+
+      await expect(pending).resolves.toMatchObject({
+        target,
+        available: false,
+        failure: { code: 'E_STALE', retryable: false }
+      })
+      expect((exactScanner as any).relationshipCache.get(`${target.pid}:${target.processStartedAt}`)).toBeUndefined()
+    })
+
+    it('places the same live StartTime pre/post guard around access, connection, and module providers', async () => {
+      const scripts = new Map<string, string>()
+      const execute = vi.fn(async (script: string, options?: { label?: string }) => {
+        scripts.set(options?.label ?? '', script)
+        if (options?.label === 'process-access-probe') {
+          return JSON.stringify({ pid: target.pid, scanAttempted: true, scanResult: 'ok', currentUser: 'tester', suggestion: 'none', triedAt: 1 })
+        }
+        if (options?.label === 'process-connections') return JSON.stringify({ providerOk: true, connections: [] })
+        if (options?.label === 'process-modules') return JSON.stringify({ providerOk: true, requiresElevation: false, modules: [] })
+        throw new Error(`Unexpected label ${options?.label ?? 'none'}`)
+      })
+      const guardedScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      ;(guardedScanner as any).processes.set(target.pid, processInfo(target.processStartedAt))
+      ;(guardedScanner as any).inventoryProcesses.set(target.pid, processInfo(target.processStartedAt))
+
+      await guardedScanner.probeProcessAccess(target.pid, { processStartedAt: target.processStartedAt, force: true })
+      await guardedScanner.getProcessConnections(target.pid, { processStartedAt: target.processStartedAt, force: true })
+      await guardedScanner.getLoadedModules(target.pid, { processStartedAt: target.processStartedAt, force: true })
+
+      for (const label of ['process-access-probe', 'process-connections', 'process-modules']) {
+        const script = scripts.get(label) ?? ''
+        expect(script).toContain('StartTime')
+        expect(script).toContain('PROCESS_GENERATION_MISSING')
+        expect(script).toContain('PROCESS_GENERATION_MISMATCH')
+        expect((script.match(/Assert-DevHubExactProcessGeneration/g) ?? []).length).toBeGreaterThanOrEqual(3)
+      }
+      const connections = scripts.get('process-connections')
+      expect(connections).toContain(`$filter = 'OwningProcess = ${target.pid}'`)
+      expect(connections).toContain('MSFT_NetTCPConnection -Filter $filter')
+      expect(connections).toContain('MSFT_NetUDPEndpoint -Filter $filter')
+      expect(connections).not.toMatch(/\bGet-Net(?:TCPConnection|UDPEndpoint)\b/)
+    })
+
+    it('live-validates exact generations before returning access, connection, or module cache entries', async () => {
+      const execute = vi.fn().mockRejectedValue(new Error('PROCESS_GENERATION_MISMATCH expected=1000 actual=2000'))
+      const guardedScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      ;(guardedScanner as any).processes.set(target.pid, processInfo(target.processStartedAt))
+      ;(guardedScanner as any).inventoryProcesses.set(target.pid, processInfo(target.processStartedAt))
+      const key = `${target.pid}:${target.processStartedAt}`
+      ;(guardedScanner as any).processAccessCache.set(key, {
+        pid: target.pid, processStartedAt: target.processStartedAt, source: 'powershell', elevationRequired: false,
+        scanAttempted: true, scanResult: 'ok', currentUser: 'tester', suggestion: 'none', triedAt: 1
+      })
+      ;(guardedScanner as any).processConnectionsCache.set(key, {
+        pid: target.pid, processStartedAt: target.processStartedAt, connections: [], available: true, source: 'powershell', triedAt: 1
+      })
+      ;(guardedScanner as any).processModulesCache.set(key, {
+        pid: target.pid, processStartedAt: target.processStartedAt, modules: [], available: true,
+        requiresElevation: false, source: 'powershell', triedAt: 1
+      })
+
+      await expect(guardedScanner.probeProcessAccess(target.pid, { processStartedAt: target.processStartedAt })).rejects.toMatchObject({
+        code: 'PROCESS_GENERATION_MISMATCH'
+      })
+      await expect(guardedScanner.getProcessConnections(target.pid, { processStartedAt: target.processStartedAt })).rejects.toMatchObject({
+        code: 'PROCESS_GENERATION_MISMATCH'
+      })
+      await expect(guardedScanner.getLoadedModules(target.pid, { processStartedAt: target.processStartedAt })).rejects.toMatchObject({
+        code: 'PROCESS_GENERATION_MISMATCH'
+      })
+      expect(execute).toHaveBeenCalledTimes(3)
+    })
+
+    it('starts a fresh network probe when the previous caller left before provider cleanup', async () => {
+      let failOld!: (error: Error) => void
+      const execute = vi.fn()
+        .mockImplementationOnce(() => new Promise<string>((_, reject) => { failOld = reject }))
+        .mockResolvedValueOnce(JSON.stringify({ providerOk: true, connections: [] }))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      const controller = new AbortController()
+      const options = { processStartedAt: target.processStartedAt }
+      const previous = exactScanner.getProcessConnections(target.pid, { ...options, signal: controller.signal })
+      const cancelled = expect(previous).rejects.toMatchObject({ name: 'AbortError' })
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce())
+      controller.abort()
+      await cancelled
+
+      const replacement = exactScanner.getProcessConnections(target.pid, options)
+      failOld(Object.assign(new Error('Provider finished abort cleanup'), { name: 'AbortError' }))
+      await expect(replacement).resolves.toMatchObject({ available: true, connections: [] })
+      expect(execute).toHaveBeenCalledTimes(2)
+    })
+
+    it.runIf(process.platform === 'win32')('queues the network provider behind an active detail CIM read', async () => {
+      let finishDetail!: (value: string) => void
+      const execute = vi.fn()
+        .mockImplementationOnce(() => new Promise<string>(resolve => { finishDetail = resolve }))
+        .mockResolvedValueOnce(JSON.stringify({ providerOk: true, connections: [] }))
+      const gateway = new PowerShellGateway()
+      vi.spyOn(gateway, 'execute').mockImplementation(execute)
+      const exactScanner = new SystemProcessScanner(mockPortScanner, gateway)
+      const options = { processStartedAt: target.processStartedAt }
+      const detail = exactScanner.getProcessDeepDetail(target.pid, options)
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce())
+      const network = exactScanner.getProcessConnections(target.pid, options)
+      try {
+        await Promise.resolve()
+        expect(execute).toHaveBeenCalledTimes(1)
+      } finally {
+        finishDetail(detailJson('worker.exe'))
+      }
+      await expect(detail).resolves.toMatchObject({ name: 'worker.exe' })
+      await expect(network).resolves.toMatchObject({ available: true, connections: [] })
+      expect(execute.mock.calls.map(([, options]) => options.label)).toEqual(['process-deep-detail', 'process-connections'])
+    })
+
+    it.runIf(process.platform === 'win32')('reports a network CIM slot timeout without starting PowerShell', async () => {
+      vi.spyOn(windowsCimProbeLane, 'acquire').mockRejectedValueOnce(new DOMException('Slot timeout', 'TimeoutError'))
+      const execute = vi.fn().mockResolvedValue(JSON.stringify({ providerOk: true, connections: [] }))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+
+      await expect(exactScanner.getProcessConnections(target.pid, { processStartedAt: target.processStartedAt }))
+        .resolves.toMatchObject({ available: false, unavailableReason: 'timeout' })
+      expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('preserves a provider timeout for the consumer that did not cancel a shared network probe', async () => {
+      let failProvider!: (error: Error) => void
+      const execute = vi.fn(() => new Promise<string>((_, reject) => { failProvider = reject }))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      const controller = new AbortController()
+      const options = { processStartedAt: target.processStartedAt }
+      const first = exactScanner.getProcessConnections(target.pid, { ...options, signal: controller.signal })
+      const cancelled = expect(first).rejects.toMatchObject({ name: 'AbortError' })
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce())
+      const remaining = exactScanner.getProcessConnections(target.pid, options)
+      controller.abort()
+      await cancelled
+
+      failProvider(new PowerShellGatewayTimeoutError(7_000, 'process-connections'))
+      await expect(remaining).resolves.toMatchObject({ available: false, unavailableReason: 'timeout' })
+      expect(execute).toHaveBeenCalledOnce()
+    })
+  })
+
+  describe('exact process termination', () => {
+    const seedExactInventory = (
+      exactScanner: SystemProcessScanner,
+      startTimeReal = 1_700_000_000_000
+    ): ProcessInfo => {
+      const processInfo: ProcessInfo = {
+        pid: 4242,
+        name: 'node.exe',
+        command: 'node dev-server.js',
+        cpu: 0,
+        memory: 1,
+        status: 'running',
+        startTime: startTimeReal,
+        startTimeReal,
+        type: 'dev-server'
+      }
+      ;(exactScanner as any).processes.set(processInfo.pid, processInfo)
+      ;(exactScanner as any).inventoryProcesses.set(processInfo.pid, processInfo)
+      return processInfo
+    }
+
+    it('fails closed before the gateway when the final exact inventory row is unavailable', async () => {
+      const execute = vi.fn().mockResolvedValue('OK\n')
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+
+      await expect(exactScanner.killExactProcess({
+        pid: 4242,
+        processStartedAt: 1_700_000_000_000
+      })).rejects.toMatchObject({
+        name: 'ProcessGenerationMissingError',
+        code: 'PROCESS_GENERATION_MISSING',
+        pid: 4242,
+        expected: 1_700_000_000_000
+      })
+      expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('checks StartTime on the held Process object before terminating it', async () => {
+      const execute = vi.fn().mockResolvedValue('OK\n')
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      seedExactInventory(exactScanner)
+
+      await expect(exactScanner.killExactProcess(
+        { pid: 4242, processStartedAt: 1_700_000_000_000 },
+        { force: true }
+      )).resolves.toBe(true)
+
+      expect(execute).toHaveBeenCalledOnce()
+      const [script, options] = execute.mock.calls[0]
+      expect(script).toContain('$target = [System.Diagnostics.Process]::GetProcessById(4242)')
+      expect(script).toContain('$targetHandle = $target.SafeHandle')
+      expect(script.indexOf('$targetHandle = $target.SafeHandle')).toBeLessThan(
+        script.indexOf('$actualStartedAt = ([DateTimeOffset]$target.StartTime).ToUnixTimeMilliseconds()')
+      )
+      expect(script).toContain('$actualStartedAt = ([DateTimeOffset]$target.StartTime).ToUnixTimeMilliseconds()')
+      expect(script).toContain('PROCESS_GENERATION_MISMATCH')
+      expect(script).toContain('$target.Kill()')
+      expect(script).toContain('$rootExited = $target.WaitForExit(5000)')
+      expect(script).toContain('if(-not $rootExited -or -not $target.HasExited)')
+      expect(script).toContain('PROCESS_EXIT_TIMEOUT pid=4242')
+      expect(options).toMatchObject({ label: 'kill-exact-process', priority: 'interactive' })
+    })
+
+    it.skipIf(process.platform !== 'win32')('emits PowerShell that parses before exact termination', async () => {
+      const execute = vi.fn().mockImplementation(async (script: string) => {
+        const parsed = spawnSync('powershell.exe', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '$source = [Console]::In.ReadToEnd(); $tokens = $null; $errors = $null; [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors) | Out-Null; if($errors.Count -gt 0) { [Console]::Error.WriteLine(($errors | ForEach-Object { $_.Message }) -join [Environment]::NewLine); exit 1 }'
+        ], { input: script, encoding: 'utf8' })
+        expect(parsed.stderr).toBe('')
+        expect(parsed.status).toBe(0)
+        return 'OK\n'
+      })
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      seedExactInventory(exactScanner)
+
+      await expect(exactScanner.killExactProcess({
+        pid: 4242,
+        processStartedAt: 1_700_000_000_000
+      })).resolves.toBe(true)
+    })
+
+    it('does not delete a replacement generation committed while exact termination is pending', async () => {
+      let finishExecution!: (value: string) => void
+      const execute = vi.fn().mockImplementation(() => new Promise<string>((resolve) => {
+        finishExecution = resolve
+      }))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      const original: ProcessInfo = {
+        pid: 4242,
+        name: 'node.exe',
+        command: 'node original.js',
+        cpu: 0,
+        memory: 1,
+        status: 'running',
+        startTime: 1_700_000_000_000,
+        startTimeReal: 1_700_000_000_000,
+        type: 'dev-server'
+      }
+      const replacement: ProcessInfo = {
+        ...original,
+        command: 'node replacement.js',
+        startTime: 1_700_000_000_001,
+        startTimeReal: 1_700_000_000_001
+      }
+      ;(exactScanner as any).processes.set(original.pid, original)
+      ;(exactScanner as any).inventoryProcesses.set(original.pid, original)
+
+      const termination = exactScanner.killExactProcess({
+        pid: original.pid,
+        processStartedAt: original.startTimeReal!
+      })
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce())
+      ;(exactScanner as any).processes.set(replacement.pid, replacement)
+      ;(exactScanner as any).inventoryProcesses.set(replacement.pid, replacement)
+      finishExecution('OK\n')
+
+      await expect(termination).resolves.toBe(true)
+      expect((exactScanner as any).processes.get(replacement.pid)).toBe(replacement)
+      expect((exactScanner as any).inventoryProcesses.get(replacement.pid)).toBe(replacement)
+    })
+
+    it('fails closed before side effects when durable process-tree lineage is unavailable', async () => {
+      const execute = vi.fn().mockResolvedValue('OK\n')
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+
+      await expect(exactScanner.killExactProcess(
+        { pid: 4242, processStartedAt: 1_700_000_000_000 },
+        { force: true, tree: true }
+      )).rejects.toMatchObject({
+        name: 'ProcessTerminationError',
+        code: 'E_NOT_READY',
+        pid: 4242,
+        message: expect.stringContaining('durable process lineage')
+      })
+      expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('stops on Windows process priority errors and pins the exact handle', async () => {
+      const execute = vi.fn().mockResolvedValue('OK\n')
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+
+      await expect(exactScanner.setProcessPriority(
+        { pid: 4242, processStartedAt: 1_700_000_000_000 },
+        'High'
+      )).resolves.toBe(true)
+
+      const [script] = execute.mock.calls[0]
+      expect(script).toContain("$ErrorActionPreference = 'Stop'")
+      expect(script.indexOf("$ErrorActionPreference = 'Stop'")).toBeLessThan(
+        script.indexOf('$p = [System.Diagnostics.Process]::GetProcessById(')
+      )
+      expect(script).toContain('$processHandle = $p.SafeHandle')
+      expect(script.indexOf('$processHandle = $p.SafeHandle')).toBeLessThan(
+        script.indexOf('$actualStartedAt = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds()')
+      )
+      expect(script.indexOf('$actualStartedAt = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds()')).toBeLessThan(
+        script.indexOf('$p.PriorityClass =')
+      )
+    })
+
+    it('rejects a process priority result that only contains the OK marker as a substring', async () => {
+      const execute = vi.fn().mockResolvedValue('NOT_OK\n')
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+
+      await expect(exactScanner.setProcessPriority(
+        { pid: 4242, processStartedAt: 1_700_000_000_000 },
+        'BelowNormal'
+      )).resolves.toBe(false)
+    })
+
+    it('never posts a raw-PID main-window close during exact termination', async () => {
+      const execute = vi.fn().mockResolvedValue('OK\n')
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      seedExactInventory(exactScanner)
+
+      await expect(exactScanner.killExactProcess(
+        { pid: 4242, processStartedAt: 1_700_000_000_000 },
+        { force: false }
+      )).resolves.toBe(true)
+
+      const [script] = execute.mock.calls[0]
+      expect(script).not.toContain('.CloseMainWindow()')
+      expect(script).toContain('$targetHandle = $target.SafeHandle')
+      expect(script).toContain('$target.Kill()')
+    })
+
+    it('fails with a typed generation error instead of falling through to a raw PID kill', async () => {
+      const execute = vi.fn().mockRejectedValue(new Error(
+        'PROCESS_GENERATION_MISMATCH expected=1700000000000 actual=1700000000001'
+      ))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      seedExactInventory(exactScanner)
+
+      await expect(exactScanner.killExactProcess({
+        pid: 4242,
+        processStartedAt: 1_700_000_000_000
+      })).rejects.toMatchObject({
+        name: 'ProcessGenerationMismatchError',
+        pid: 4242,
+        expected: 1_700_000_000_000,
+        actual: 1_700_000_000_001
+      })
+    })
+
+    it('maps a natural exit between the cached check and GetProcessById to a typed missing generation', async () => {
+      const execute = vi.fn().mockImplementation(async (script: string) => {
+        expect(script).toContain('catch [System.ArgumentException]')
+        expect(script).toContain('PROCESS_GENERATION_MISSING pid=4242')
+        throw new Error('PROCESS_GENERATION_MISSING pid=4242')
+      })
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      seedExactInventory(exactScanner)
+
+      await expect(exactScanner.killExactProcess({
+        pid: 4242,
+        processStartedAt: 1_700_000_000_000
+      })).rejects.toMatchObject({
+        name: 'ProcessGenerationMissingError',
+        code: 'PROCESS_GENERATION_MISSING',
+        pid: 4242,
+        expected: 1_700_000_000_000
+      })
+    })
+
+    it.each([
+      ['PROCESS_EXIT_TIMEOUT pid=4242', 'E_TIMEOUT', 4242]
+    ])('keeps scanner caches and surfaces typed failure for %s', async (message, code, failurePid) => {
+      const execute = vi.fn().mockRejectedValue(new Error(message))
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      const processInfo: ProcessInfo = {
+        pid: 4242,
+        name: 'node.exe',
+        command: 'node dev-server.js',
+        cpu: 0,
+        memory: 1,
+        status: 'running',
+        startTime: 1_700_000_000_000,
+        startTimeReal: 1_700_000_000_000,
+        type: 'dev-server'
+      }
+      ;(exactScanner as any).processes.set(processInfo.pid, processInfo)
+      ;(exactScanner as any).inventoryProcesses.set(processInfo.pid, processInfo)
+      ;(exactScanner as any).recordProcessHistory({
+        pid: processInfo.pid,
+        processStartedAt: processInfo.startTimeReal
+      }, 1, 1)
+
+      await expect(exactScanner.killExactProcess({
+        pid: processInfo.pid,
+        processStartedAt: processInfo.startTimeReal!
+      }, { force: true })).rejects.toMatchObject({
+        name: 'ProcessTerminationError',
+        code,
+        pid: failurePid,
+        message: expect.stringContaining(code)
+      })
+      expect((exactScanner as any).processes.has(processInfo.pid)).toBe(true)
+      expect((exactScanner as any).inventoryProcesses.has(processInfo.pid)).toBe(true)
+      expect(exactScanner.getProcessHistory({
+        pid: processInfo.pid,
+        processStartedAt: processInfo.startTimeReal!
+      })).toEqual({
+        target: {
+          kind: 'process',
+          pid: processInfo.pid,
+          processStartedAt: processInfo.startTimeReal
+        },
+        available: true,
+        revision: 1,
+        cpuHistory: [1],
+        memoryHistory: [1]
+      })
+    })
+
+    it.each([
+      [new PowerShellGatewayTimeoutError(10_000, 'kill-exact-process'), 'E_TIMEOUT'],
+      [new Error('System.UnauthorizedAccessException: Access is denied'), 'E_ACCESS']
+    ])('preserves gateway termination failure %s as %s', async (failure, code) => {
+      const execute = vi.fn().mockRejectedValue(failure)
+      const exactScanner = new SystemProcessScanner(mockPortScanner, { execute } as never)
+      seedExactInventory(exactScanner)
+
+      await expect(exactScanner.killExactProcess({
+        pid: 4242,
+        processStartedAt: 1_700_000_000_000
+      })).rejects.toMatchObject({
+        name: 'ProcessTerminationError',
+        code,
+        pid: 4242
+      })
     })
   })
 
@@ -485,6 +1273,37 @@ describe('SystemProcessScanner', () => {
     })  })
 
   describe('scan', () => {
+    it('uses a supplied port snapshot instead of rescanning all ports', async () => {
+      vi.spyOn(scanner as any, 'getRawProcesses').mockResolvedValue([
+        {
+          pid: 4242,
+          ppid: 0,
+          name: 'node.exe',
+          commandLine: 'node dev-server.js',
+          workingDir: 'D:\\Desktop\\CREATOR ONE\\devhub',
+          memoryMB: 128,
+          cpuPercent: 4
+        }
+      ])
+
+      const result = await scanner.scan({
+        portSnapshot: [{
+          pid: 4242,
+          port: 3000,
+          processName: 'node.exe',
+          state: 'LISTENING',
+          protocol: 'TCP',
+          localAddress: '127.0.0.1',
+          foreignAddress: '*',
+          source: 'systeminformation'
+        }]
+      })
+
+      expect(mockPortScanner.scanAll).not.toHaveBeenCalled()
+      expect(result.success).toBe(true)
+      expect(result.data?.[0]?.port).toBe(3000)
+    })
+
     it('should return error result on failure', async () => {
       vi.spyOn(scanner as any, 'getRawProcesses').mockRejectedValue(new Error('Failed'))
 
@@ -511,7 +1330,7 @@ describe('SystemProcessScanner', () => {
           ppid: 0,
           name: 'node.exe',
           commandLine: 'C:\\Program Files\\nodejs\\node.exe',
-          workingDir: 'C:\\Program Files\\nodejs',
+          workingDir: '',
           memoryMB: 256
         })
       ])
@@ -520,6 +1339,11 @@ describe('SystemProcessScanner', () => {
         expect.stringContaining('Get-CimInstance Win32_Process'),
         expect.objectContaining({ label: 'get-raw-processes' })
       )
+      const query = executePowerShell.mock.calls[0]?.[0] as string
+      expect(query.match(/Win32_Process -Property ([\w,]+) -OperationTimeoutSec 3/)?.[1].split(',')).toEqual([
+        'ProcessId', 'ParentProcessId', 'Name', 'CommandLine', 'WorkingSetSize',
+        'KernelModeTime', 'UserModeTime', 'ThreadCount', 'HandleCount', 'Priority', 'CreationDate'
+      ])
       expect(executePowerShell).toHaveBeenNthCalledWith(
         2,
         expect.stringContaining('Get-Process'),
@@ -734,8 +1558,8 @@ describe('SystemProcessScanner', () => {
       const secondSample = new Map<number, number>([[1234, 5.0]])
       const result = (scanner as any).calculateCpuFromDelta(secondSample)
 
-      // Should clamp to 0, not return negative
-      expect(result.get(1234)).toBe(0)
+      // A reset counter is not a measured zero; it must warm up from the new baseline.
+      expect(result.has(1234)).toBe(false)
     })
 
     it('should handle empty input gracefully', () => {
@@ -745,6 +1569,120 @@ describe('SystemProcessScanner', () => {
       expect(result.size).toBe(0)
       // lastCpuSampleTime should remain 0 since no data was provided
       expect((scanner as any).lastCpuSampleTime).toBe(0)
+    })
+  })
+
+  describe('getProcessTree', () => {
+    it('returns nested descendants from one bounded process snapshot', async () => {
+      const executePowerShell = vi.spyOn(scanner as any, 'executePowerShell').mockResolvedValue([
+        '"ProcessId","ParentProcessId","Name","CommandLine","WorkingSetSize"',
+        '"200","100","cmd.exe","cmd /K codex.bat","1048576"',
+        '"300","200","node.exe","node codex.js","2097152"'
+      ].join('\n'))
+
+      const children = await scanner.getProcessTree(100)
+
+      expect(executePowerShell).toHaveBeenCalledWith(
+        expect.stringContaining('System.Collections.Generic.Queue[UInt32]'),
+        expect.objectContaining({ label: 'process-tree', timeoutMs: 15000 })
+      )
+      expect(children.map(child => ({ pid: child.pid, ppid: child.ppid, name: child.name }))).toEqual([
+        { pid: 200, ppid: 100, name: 'cmd.exe' },
+        { pid: 300, ppid: 200, name: 'node.exe' }
+      ])
+    })
+  })
+
+  describe('cleanupZombies exact generation contract', () => {
+    it('uses one exact termination path and reports a typed access failure instead of a false success', async () => {
+      const zombie: ProcessInfo = {
+        pid: 4242,
+        name: 'node.exe',
+        command: 'node dev-server.js',
+        cpu: 0,
+        memory: 1,
+        status: 'running',
+        startTime: 1_000,
+        startTimeReal: 1_000,
+        type: 'dev-server'
+      }
+      vi.spyOn(scanner, 'findZombieProcesses').mockReturnValue([zombie])
+      vi.spyOn(scanner, 'getCachedInventorySnapshot').mockReturnValue([zombie])
+      const killExactProcess = vi.spyOn(scanner, 'killExactProcess').mockResolvedValue(false)
+
+      const result = await scanner.cleanupZombies([{ pid: zombie.pid, processStartedAt: zombie.startTimeReal! }])
+
+      expect(result).toEqual({
+        cleaned: 0,
+        failures: [{
+          target: { kind: 'process', pid: zombie.pid, processStartedAt: zombie.startTimeReal },
+          code: 'E_ACCESS',
+          reason: expect.any(String)
+        }]
+      })
+      expect(killExactProcess).toHaveBeenCalledTimes(1)
+      expect(killExactProcess).toHaveBeenCalledWith(
+        { pid: zombie.pid, processStartedAt: zombie.startTimeReal },
+        { force: false }
+      )
+    })
+
+    it.each([
+      ['E_TIMEOUT', 'Exact process termination timed out.'],
+      ['E_REMAINING', 'An exact-generation process remained after termination.']
+    ])('preserves typed %s failures and never counts an unconfirmed exit as cleaned', async (code, reason) => {
+      const zombie: ProcessInfo = {
+        pid: 4242,
+        name: 'node.exe',
+        command: 'node dev-server.js',
+        cpu: 0,
+        memory: 1,
+        status: 'running',
+        startTime: 1_000,
+        startTimeReal: 1_000,
+        type: 'dev-server'
+      }
+      vi.spyOn(scanner, 'findZombieProcesses').mockReturnValue([zombie])
+      vi.spyOn(scanner, 'getCachedInventorySnapshot').mockReturnValue([zombie])
+      vi.spyOn(scanner, 'killExactProcess').mockRejectedValue(Object.assign(new Error(reason), { code }))
+
+      await expect(scanner.cleanupZombies([{ pid: zombie.pid, processStartedAt: zombie.startTimeReal! }])).resolves.toEqual({
+        cleaned: 0,
+        failures: [{
+          target: { kind: 'process', pid: zombie.pid, processStartedAt: zombie.startTimeReal },
+          code,
+          reason
+        }]
+      })
+    })
+
+    it('reports a naturally exited exact generation as stale instead of access denied', async () => {
+      const zombie: ProcessInfo = {
+        pid: 4242,
+        name: 'node.exe',
+        command: 'node dev-server.js',
+        cpu: 0,
+        memory: 1,
+        status: 'running',
+        startTime: 1_000,
+        startTimeReal: 1_000,
+        type: 'dev-server'
+      }
+      vi.spyOn(scanner, 'findZombieProcesses').mockReturnValue([zombie])
+      vi.spyOn(scanner, 'getCachedInventorySnapshot').mockReturnValue([zombie])
+      vi.spyOn(scanner, 'killExactProcess').mockRejectedValue(Object.assign(
+        new Error('Process generation ended before termination.'),
+        { code: 'PROCESS_GENERATION_MISSING' }
+      ))
+
+      await expect(scanner.cleanupZombies([{ pid: zombie.pid, processStartedAt: zombie.startTimeReal! }])).resolves.toEqual({
+        cleaned: 0,
+        failures: [{
+          target: { kind: 'process', pid: zombie.pid, processStartedAt: zombie.startTimeReal },
+          code: 'E_STALE',
+          reason: 'Process generation changed during zombie cleanup.'
+        }]
+      })
     })
   })
 

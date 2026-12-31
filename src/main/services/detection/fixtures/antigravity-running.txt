@@ -1,0 +1,7 @@
+agy> add a health-check endpoint
+
+⠹ Working (3s)
+analyzing repository structure
+Running tool: write_file src/routes/health.ts
+validating typecheck
+Step 3/4 running tests

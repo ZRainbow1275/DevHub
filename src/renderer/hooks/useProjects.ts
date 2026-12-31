@@ -1,15 +1,285 @@
-import { useEffect, useCallback, useRef, useMemo } from 'react'
+import { useEffect, useCallback, useMemo } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { useProjectStore } from '../stores/projectStore'
-import { Project } from '@shared/types'
+import type { Project, ProjectWatcherEvent } from '@shared/types'
 
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
+const pendingProjectOperations = new Set<string>()
+let projectRuntimeOwners = 0
+let projectRefreshInFlight: Promise<void> | null = null
+let projectRefreshRerunRequested = false
+let projectRefreshIntentRevision = 0
+let projectRefreshFeedbackTimer: ReturnType<typeof setTimeout> | null = null
+let projectWatcherStartInFlight: Promise<void> | null = null
+let projectWatcherStarted = false
+let projectWatcherUnavailable = false
+const unavailableProjectConfigs = new Set<string>()
+const MIN_REFRESH_FEEDBACK_MS = 320
+const UPDATED_FEEDBACK_MS = 480
+
+function startProjectRefreshFeedback(): number {
+  if (projectRefreshFeedbackTimer) {
+    clearTimeout(projectRefreshFeedbackTimer)
+    projectRefreshFeedbackTimer = null
+  }
+  useProjectStore.getState().setProjectRefreshState('refreshing')
+  return performance.now()
+}
+
+function finishProjectRefreshFeedback(intentRevision: number, startedAt: number): void {
+  const activeWatcherFailure = (): 'project-config-unavailable' | 'project-watcher-unavailable' | null => (
+    projectWatcherUnavailable
+      ? 'project-watcher-unavailable'
+      : unavailableProjectConfigs.size > 0
+        ? 'project-config-unavailable'
+        : null
+  )
+  const publishReady = () => {
+    projectRefreshFeedbackTimer = null
+    if (projectRuntimeOwners === 0 || intentRevision !== projectRefreshIntentRevision) return
+    const watcherFailure = activeWatcherFailure()
+    if (watcherFailure) {
+      useProjectStore.getState().setProjectRefreshState('degraded', watcherFailure)
+      return
+    }
+    useProjectStore.getState().setProjectRefreshState('ready')
+  }
+  const publishUpdated = () => {
+    projectRefreshFeedbackTimer = null
+    if (projectRuntimeOwners === 0 || intentRevision !== projectRefreshIntentRevision) return
+    const watcherFailure = activeWatcherFailure()
+    if (watcherFailure) {
+      useProjectStore.getState().setProjectRefreshState('degraded', watcherFailure)
+      return
+    }
+    useProjectStore.getState().setProjectRefreshState('updated')
+    projectRefreshFeedbackTimer = setTimeout(publishReady, UPDATED_FEEDBACK_MS)
+  }
+  const remaining = MIN_REFRESH_FEEDBACK_MS - (performance.now() - startedAt)
+  if (remaining <= 0) publishUpdated()
+  else projectRefreshFeedbackTimer = setTimeout(publishUpdated, remaining)
+}
+
+function activeProjectWatcherFailure(): 'project-config-unavailable' | 'project-watcher-unavailable' | null {
+  if (projectWatcherUnavailable) return 'project-watcher-unavailable'
+  return unavailableProjectConfigs.size > 0 ? 'project-config-unavailable' : null
+}
+
+function publishProjectWatcherDegraded(
+  error: 'project-config-unavailable' | 'project-watcher-unavailable',
+  dirPath?: string
+): void {
+  if (error === 'project-watcher-unavailable') projectWatcherUnavailable = true
+  else if (dirPath) unavailableProjectConfigs.add(dirPath.toLocaleLowerCase())
+  if (projectRefreshFeedbackTimer) {
+    clearTimeout(projectRefreshFeedbackTimer)
+    projectRefreshFeedbackTimer = null
+  }
+  if (projectRuntimeOwners > 0) useProjectStore.getState().setProjectRefreshState('degraded', error)
+}
+
+function applyProjectWatcherAvailability(events: ProjectWatcherEvent[]): {
+  failures: ProjectWatcherEvent[]
+  hasAppliedChange: boolean
+} {
+  const failures = events.filter(event => event.unavailableReason)
+  for (const event of events) {
+    const key = event.dirPath.toLocaleLowerCase()
+    if (event.unavailableReason === 'project-watcher-unavailable') {
+      projectWatcherStarted = false
+      projectWatcherUnavailable = true
+    } else if (event.unavailableReason === 'project-config-unavailable') {
+      unavailableProjectConfigs.add(key)
+    } else {
+      unavailableProjectConfigs.delete(key)
+    }
+  }
+  return { failures, hasAppliedChange: failures.length < events.length }
+}
+
+export function commitProjectMutation(commit: () => void): void {
+  if (projectRefreshInFlight) {
+    projectRefreshIntentRevision += 1
+    projectRefreshRerunRequested = true
+    if (projectRefreshFeedbackTimer) {
+      clearTimeout(projectRefreshFeedbackTimer)
+      projectRefreshFeedbackTimer = null
+    }
+    if (projectRuntimeOwners > 0) {
+      useProjectStore.getState().setProjectRefreshState('refreshing')
+    }
+  }
+  commit()
+}
+
+function requestProjectRefresh(rerunIfBusy: boolean): Promise<void> {
+  if (!isElectron || projectRuntimeOwners === 0) return Promise.resolve()
+  if (projectRefreshInFlight) {
+    if (rerunIfBusy) {
+      projectRefreshIntentRevision += 1
+      projectRefreshRerunRequested = true
+      startProjectRefreshFeedback()
+    }
+    return projectRefreshInFlight
+  }
+
+  projectRefreshIntentRevision += 1
+  startProjectRefreshFeedback()
+  const run = async () => {
+    do {
+      projectRefreshRerunRequested = false
+      const intentRevision = projectRefreshIntentRevision
+      const feedbackStartedAt = performance.now()
+      try {
+        const projects = await window.devhub.projects.list()
+        if (projectRuntimeOwners === 0) return
+        if (intentRevision !== projectRefreshIntentRevision) {
+          projectRefreshRerunRequested = true
+          continue
+        }
+        useProjectStore.getState().setProjects(projects)
+        const registeredPaths = new Set(projects.map(project => project.path.toLocaleLowerCase()))
+        for (const failedPath of unavailableProjectConfigs) {
+          if (!registeredPaths.has(failedPath)) unavailableProjectConfigs.delete(failedPath)
+        }
+        finishProjectRefreshFeedback(intentRevision, feedbackStartedAt)
+      } catch {
+        if (projectRuntimeOwners === 0) return
+        if (intentRevision !== projectRefreshIntentRevision) {
+          projectRefreshRerunRequested = true
+          continue
+        }
+        useProjectStore.getState().setProjectRefreshState('degraded', 'project-refresh-failed')
+        console.warn('Failed to refresh projects')
+      }
+    } while (projectRuntimeOwners > 0 && projectRefreshRerunRequested)
+  }
+
+  projectRefreshInFlight = run().finally(() => {
+    projectRefreshInFlight = null
+  })
+  return projectRefreshInFlight
+}
+
+function ensureProjectWatcherStarted(): Promise<void> {
+  if (!isElectron || projectWatcherStarted) return Promise.resolve()
+  if (projectWatcherStartInFlight) return projectWatcherStartInFlight
+  const watcher = window.devhub.projects.watcher
+  if (!watcher?.start) return Promise.resolve()
+
+  const start = (async () => {
+    let active = false
+    try {
+      const status = await watcher.status?.()
+      active = status?.running === true || status?.idle === true
+    } catch {
+      // start() is idempotent and remains the authoritative recovery path.
+    }
+    if (!active) {
+      const result = await watcher.start()
+      if (!result.running && !result.idle) throw new Error('project watcher did not start')
+    }
+    projectWatcherStarted = true
+    projectWatcherUnavailable = false
+  })()
+  const tracked = start.finally(() => {
+    if (projectWatcherStartInFlight === tracked) projectWatcherStartInFlight = null
+  })
+  projectWatcherStartInFlight = tracked
+  return tracked
+}
+
+async function requestProjectRuntimeRefresh(
+  rerunIfBusy: boolean,
+  revalidateConfigFailures = false
+): Promise<void> {
+  if (!isElectron || projectRuntimeOwners === 0) return
+  let watcherFailed = false
+  try {
+    await ensureProjectWatcherStarted()
+  } catch {
+    watcherFailed = true
+    console.warn('Failed to start project watcher')
+  }
+  if (revalidateConfigFailures && unavailableProjectConfigs.size > 0) {
+    startProjectRefreshFeedback()
+    try {
+      const events = await window.devhub.projects.watcher?.revalidate?.()
+      if (events) applyProjectWatcherAvailability(events)
+    } catch {
+      publishProjectWatcherDegraded('project-watcher-unavailable')
+    }
+  }
+  await requestProjectRefresh(rerunIfBusy)
+  if (projectRuntimeOwners === 0) return
+  const watcherFailure = activeProjectWatcherFailure()
+  if (!watcherFailed && watcherFailure) {
+    useProjectStore.getState().setProjectRefreshState('degraded', watcherFailure)
+    return
+  }
+  if (!watcherFailed) return
+  if (projectRefreshFeedbackTimer) {
+    clearTimeout(projectRefreshFeedbackTimer)
+    projectRefreshFeedbackTimer = null
+  }
+  useProjectStore.getState().setProjectRefreshState('degraded', 'project-watcher-start-failed')
+}
+
+export function refreshProjects(): Promise<void> {
+  return requestProjectRuntimeRefresh(true, true)
+}
+
+export function useProjectRuntime(): void {
+  useEffect(() => {
+    if (!isElectron) return undefined
+    projectRuntimeOwners += 1
+
+    const unsubscribeStatus = window.devhub.process.onStatusChange?.(({ projectId, status, pid }) => {
+      commitProjectMutation(() => {
+        useProjectStore.getState().updateProject(projectId, {
+          status: status as Project['status'],
+          pid: status === 'running' ? pid : undefined,
+        })
+      })
+    })
+    const unsubscribeWatcher = window.devhub.projects.watcher?.onDetected?.((events) => {
+      if (events.length === 0) return
+      const { failures, hasAppliedChange } = applyProjectWatcherAvailability(events)
+      if (!hasAppliedChange) {
+        const failure = activeProjectWatcherFailure()
+        if (failure) publishProjectWatcherDegraded(failure, failures[0]?.dirPath)
+        return
+      }
+      console.warn(`[ProjectWatcher] Detected ${events.length} change(s), refreshing project list`)
+      void requestProjectRefresh(true).finally(() => {
+        const failure = activeProjectWatcherFailure()
+        if (failure) useProjectStore.getState().setProjectRefreshState('degraded', failure)
+      })
+    })
+    void requestProjectRuntimeRefresh(false)
+
+    return () => {
+      projectRuntimeOwners = Math.max(0, projectRuntimeOwners - 1)
+      if (projectRuntimeOwners === 0) {
+        projectRefreshIntentRevision += 1
+        projectRefreshRerunRequested = false
+        if (projectRefreshFeedbackTimer) {
+          clearTimeout(projectRefreshFeedbackTimer)
+          projectRefreshFeedbackTimer = null
+        }
+      }
+      unsubscribeStatus?.()
+      unsubscribeWatcher?.()
+    }
+  }, [])
+}
 
 export function useProjects() {
   const {
     projects,
     selectedProjectId,
-    setProjects,
+    refreshState,
+    refreshError,
     addProject,
     updateProject,
     removeProject,
@@ -18,7 +288,8 @@ export function useProjects() {
     useShallow(s => ({
       projects: s.projects,
       selectedProjectId: s.selectedProjectId,
-      setProjects: s.setProjects,
+      refreshState: s.refreshState,
+      refreshError: s.refreshError,
       addProject: s.addProject,
       updateProject: s.updateProject,
       removeProject: s.removeProject,
@@ -28,75 +299,35 @@ export function useProjects() {
 
   const filter = useProjectStore((s) => s.filter)
 
-  // 追踪正在进行的操作，防止竞态条件
-  const pendingOperations = useRef<Set<string>>(new Set())
-
-  // Load projects on mount
-  useEffect(() => {
-    if (isElectron) {
-      window.devhub?.projects?.list()
-        ?.then(setProjects)
-        ?.catch((error: Error) => {
-          console.warn('Failed to load projects:', error.message)
-        })
-    }
-  }, [setProjects])
-
-  // Subscribe to status changes
-  useEffect(() => {
-    if (!isElectron) return
-
-    const unsubscribe = window.devhub?.process?.onStatusChange?.(({ projectId, status }) => {
-      updateProject(projectId, { status: status as Project['status'] })
-    })
-
-    return () => { unsubscribe?.() }
-  }, [updateProject])
-
-  // Subscribe to watcher events (auto-detected project changes)
-  useEffect(() => {
-    if (!isElectron) return
-
-    // 防御性检查：watcher 对象可能在运行时不存在
-    const watcher = window.devhub?.projects?.watcher
-    if (!watcher?.onDetected) return
-
-    const unsubscribe = watcher.onDetected((events) => {
-      // Refresh the full project list when watcher detects changes
-      // This is simpler and safer than trying to incrementally update
-      window.devhub?.projects?.list()
-        .then(setProjects)
-        .catch((error: Error) => {
-          console.warn('Failed to refresh projects after watcher event:', error.message)
-        })
-
-      // Log for debugging (use console.warn since info is restricted)
-      if (events.length > 0) {
-        console.warn(`[ProjectWatcher] Detected ${events.length} change(s), refreshing project list`)
-      }
-    })
-
-    return unsubscribe
-  }, [setProjects])
-
   const handleAddProject = useCallback(async (path: string) => {
     if (!isElectron) return null
     const project = await window.devhub.projects.add(path)
-    addProject(project)
+    commitProjectMutation(() => addProject(project))
     return project
   }, [addProject])
 
   const handleRemoveProject = useCallback(async (id: string) => {
     if (!isElectron) return
+    const removedPath = useProjectStore.getState().projects.find(project => project.id === id)?.path.toLocaleLowerCase()
     await window.devhub.projects.remove(id)
-    removeProject(id)
+    commitProjectMutation(() => {
+      removeProject(id)
+      if (
+        removedPath
+        && unavailableProjectConfigs.delete(removedPath)
+        && !activeProjectWatcherFailure()
+        && useProjectStore.getState().refreshError === 'project-config-unavailable'
+      ) {
+        useProjectStore.getState().setProjectRefreshState('ready')
+      }
+    })
   }, [removeProject])
 
   const handleUpdateProject = useCallback(async (id: string, updates: Partial<Project>) => {
     if (!isElectron) return null
     const updated = await window.devhub.projects.update(id, updates)
     if (updated) {
-      updateProject(id, updates)
+      commitProjectMutation(() => updateProject(id, updated))
     }
     return updated
   }, [updateProject])
@@ -105,21 +336,22 @@ export function useProjects() {
     if (!isElectron) return
 
     // 防止重复操作
-    if (pendingOperations.current.has(id)) {
+    if (pendingProjectOperations.has(id)) {
       console.warn(`Operation already in progress for project: ${id}`)
       return
     }
 
-    pendingOperations.current.add(id)
-    updateProject(id, { status: 'running' })
+    pendingProjectOperations.add(id)
+    commitProjectMutation(() => updateProject(id, { status: 'running' }))
 
     try {
       await window.devhub.process.start(id, script)
+      commitProjectMutation(() => updateProject(id, { status: 'running' }))
     } catch (error) {
-      updateProject(id, { status: 'error' })
+      commitProjectMutation(() => updateProject(id, { status: 'error' }))
       throw error
     } finally {
-      pendingOperations.current.delete(id)
+      pendingProjectOperations.delete(id)
     }
   }, [updateProject])
 
@@ -127,18 +359,18 @@ export function useProjects() {
     if (!isElectron) return
 
     // 防止重复操作
-    if (pendingOperations.current.has(id)) {
+    if (pendingProjectOperations.has(id)) {
       console.warn(`Operation already in progress for project: ${id}`)
       return
     }
 
-    pendingOperations.current.add(id)
+    pendingProjectOperations.add(id)
 
     try {
       await window.devhub.process.stop(id)
-      updateProject(id, { status: 'stopped' })
+      commitProjectMutation(() => updateProject(id, { status: 'stopped' }))
     } finally {
-      pendingOperations.current.delete(id)
+      pendingProjectOperations.delete(id)
     }
   }, [updateProject])
 
@@ -156,7 +388,7 @@ export function useProjects() {
         const script = p.defaultScript || p.scripts[0]
         if (script) {
           return window.devhub.process.start(p.id, script).then(() => {
-            updateProject(p.id, { status: 'running' })
+            commitProjectMutation(() => updateProject(p.id, { status: 'running' }))
           })
         }
         return Promise.resolve()
@@ -178,7 +410,7 @@ export function useProjects() {
     const results = await Promise.allSettled(
       groupProjects.map(p =>
         window.devhub.process.stop(p.id).then(() => {
-          updateProject(p.id, { status: 'stopped' })
+          commitProjectMutation(() => updateProject(p.id, { status: 'stopped' }))
         })
       )
     )
@@ -200,7 +432,7 @@ export function useProjects() {
         const script = p.defaultScript || p.scripts[0]
         if (script) {
           return window.devhub.process.start(p.id, script).then(() => {
-            updateProject(p.id, { status: 'running' })
+            commitProjectMutation(() => updateProject(p.id, { status: 'running' }))
           })
         }
         return Promise.resolve()
@@ -222,7 +454,7 @@ export function useProjects() {
     const results = await Promise.allSettled(
       tagProjects.map(p =>
         window.devhub.process.stop(p.id).then(() => {
-          updateProject(p.id, { status: 'stopped' })
+          commitProjectMutation(() => updateProject(p.id, { status: 'stopped' }))
         })
       )
     )
@@ -275,6 +507,9 @@ export function useProjects() {
     filteredProjects,
     selectedProject,
     selectedProjectId,
+    refreshState,
+    refreshError,
+    refreshProjects,
     selectProject,
     addProject: handleAddProject,
     removeProject: handleRemoveProject,

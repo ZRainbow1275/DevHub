@@ -22,6 +22,18 @@ export interface ShimControlBridge {
   }>
 }
 
+// source: 03-spec §5.2/§5.3 + finding #37 — ConsoleBridge inject bridge for the 'console-input' mode.
+// charDelayMs is forwarded (bounded by consoleInjectRequestSchema .max(1000)) so callers can slow
+// per-char pacing for TUIs that drop characters; appendEnter lets a caller stage text without submitting.
+export interface ConsoleInjectBridge {
+  inject: (input: { pid: number; text: string; appendEnter?: boolean; charDelayMs?: number }) => Promise<{
+    ok: boolean
+    charsWritten?: number
+    error?: string
+    errorKind?: string
+  }>
+}
+
 export interface InjectModeExecutionContext {
   action: InjectActionV2
   chunks: InjectChunk[]
@@ -33,6 +45,7 @@ export interface InjectModeExecutionContext {
     writeText: (text: string) => void
     paste: () => Promise<{ success: boolean; error?: string }>
   }
+  consoleBridge?: ConsoleInjectBridge
 }
 
 export interface InjectModeExecutionResult {

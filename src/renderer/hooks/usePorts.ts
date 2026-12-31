@@ -1,20 +1,34 @@
-import { useEffect, useCallback, useRef } from 'react'
+import { useEffect, useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { usePortStore } from '../stores/portStore'
+import { useScannerStore } from '../stores/scannerStore'
 import { PortInfo, PortTopologyData, PortFocusData, PortDetailIncrementalResult } from '@shared/types-extended'
+import {
+  createPortDetailTargetKey,
+  type PortDetailRequest,
+  type PortDetailTarget,
+  type PortReleaseRequest,
+  type PortTargetResolutionResult
+} from '@shared/schemas/r8-runtime'
 
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
+let portScanRevision = 0
 
 export function usePorts() {
+  const scannerPorts = useScannerStore(state => state.ports)
+  const scannerPortsReady = useScannerStore(state => state.scannerStatus.ports.ready)
   const {
     ports,
     conflicts,
     isScanning,
     lastScanTime,
     selectedPort,
+    selectedPortTarget,
+    selectionRevision,
     setPorts,
     setScanning,
     selectPort,
+    selectPortTarget,
     addConflict,
     resolveConflict,
     removePort,
@@ -29,9 +43,12 @@ export function usePorts() {
       isScanning: s.isScanning,
       lastScanTime: s.lastScanTime,
       selectedPort: s.selectedPort,
+      selectedPortTarget: s.selectedPortTarget,
+      selectionRevision: s.selectionRevision,
       setPorts: s.setPorts,
       setScanning: s.setScanning,
       selectPort: s.selectPort,
+      selectPortTarget: s.selectPortTarget,
       addConflict: s.addConflict,
       resolveConflict: s.resolveConflict,
       removePort: s.removePort,
@@ -44,17 +61,34 @@ export function usePorts() {
 
   const updatePortDetail = usePortStore((s) => s.updatePortDetail)
 
+  useEffect(() => {
+    if (scannerPortsReady) setPorts(scannerPorts)
+  }, [scannerPorts, scannerPortsReady, setPorts])
+
   const scan = useCallback(async (): Promise<PortInfo[]> => {
     if (!isElectron) return []
+    const revision = ++portScanRevision
     setScanning(true)
     try {
-      const result = await window.devhub.port?.scan?.() ?? []
-      setPorts(result)
-      return result
+      const scanner = window.devhub.scanner
+      if (!scanner?.retryScanner) {
+        console.error('Port scan failed: E_NOT_READY')
+        return usePortStore.getState().ports
+      }
+      const result = await scanner.retryScanner('ports')
+      if (!result.success) {
+        console.error('Port scan failed:', result.error ?? 'E_SCAN_FAILED')
+        return usePortStore.getState().ports
+      }
+      if (revision !== portScanRevision) return usePortStore.getState().ports
+      return usePortStore.getState().ports
+    } catch (error) {
+      console.error('Port scan failed:', error instanceof Error ? error.message : 'E_SCAN_FAILED')
+      return usePortStore.getState().ports
     } finally {
-      setScanning(false)
+      if (revision === portScanRevision) setScanning(false)
     }
-  }, [setPorts, setScanning])
+  }, [setScanning])
 
   const scanCommon = useCallback(async (): Promise<PortInfo[]> => {
     if (!isElectron) return []
@@ -66,12 +100,32 @@ export function usePorts() {
     return window.devhub.port?.check?.(port) ?? null
   }, [])
 
-  const releasePort = useCallback(async (port: number): Promise<boolean> => {
+  const resolvePortTarget = useCallback(async (
+    port: PortInfo,
+    expectedTarget?: PortDetailTarget
+  ): Promise<PortTargetResolutionResult> => {
+    const requestId = crypto.randomUUID()
+    const unavailable = (): PortTargetResolutionResult => ({
+      requestId,
+      observedAt: Date.now(),
+      status: 'scanner-not-ready',
+      target: null,
+      retryable: true
+    })
+    if (!isElectron || !window.devhub.port?.resolveTarget) return unavailable()
+    const result = await window.devhub.port.resolveTarget({ port, requestId, expectedTarget })
+    if (result.requestId !== requestId) {
+      throw Object.assign(new Error('E_PROTOCOL:port target resolution request mismatch'), { code: 'E_PROTOCOL' })
+    }
+    return result
+  }, [])
+
+  const releasePort = useCallback(async (request: PortReleaseRequest): Promise<boolean> => {
     if (!isElectron) return false
-    const success = await window.devhub.port?.release?.(port) ?? false
+    const success = await window.devhub.port?.release?.(request) ?? false
     if (success) {
-      removePort(port)
-      resolveConflict(port)
+      removePort(request.target)
+      resolveConflict(request.target.port)
     }
     return success
   }, [removePort, resolveConflict])
@@ -98,33 +152,31 @@ export function usePorts() {
     return window.devhub.port?.getPortFocusData?.(port) ?? null
   }, [])
 
-  // Track the last queried port for cancellation
-  const lastQueriedPortRef = useRef<number | null>(null)
-
-  const getPortDetailIncremental = useCallback(async (port: number): Promise<PortDetailIncrementalResult> => {
-    if (!isElectron) return { data: null, source: 'cache', isStale: true }
-
-    // Cancel previous query if different port
-    const prevPort = lastQueriedPortRef.current
-    if (prevPort !== null && prevPort !== port) {
-      window.devhub.port?.cancelPortQuery?.(prevPort)
+  const getPortDetailIncremental = useCallback(async (request: PortDetailRequest): Promise<PortDetailIncrementalResult> => {
+    const fallback = (): PortDetailIncrementalResult => ({
+      target: request.target,
+      requestId: request.requestId,
+      revision: 0,
+      data: null,
+      source: 'cache',
+      isStale: true
+    })
+    if (!isElectron) return fallback()
+    const result = await window.devhub.port?.getPortDetailIncremental?.(request) ?? fallback()
+    if (
+      result.requestId !== request.requestId
+      || createPortDetailTargetKey(result.target) !== createPortDetailTargetKey(request.target)
+    ) {
+      throw Object.assign(new Error('E_PROTOCOL:port detail response identity mismatch'), { code: 'E_PROTOCOL' })
     }
-    lastQueriedPortRef.current = port
-
-    try {
-      const result = await window.devhub.port?.getPortDetailIncremental?.(port) ?? { data: null, source: 'cache', isStale: true }
-      if (result.data) {
-        updatePortDetail(port, result.data)
-      }
-      return result
-    } catch {
-      return { data: null, source: 'cache', isStale: true }
-    }
+    return result.data
+      ? { ...result, data: updatePortDetail(request.target, result.data, result.revision) }
+      : result
   }, [updatePortDetail])
 
-  const cancelPortQuery = useCallback(async (port: number): Promise<boolean> => {
+  const cancelPortQuery = useCallback(async (request: PortDetailRequest): Promise<boolean> => {
     if (!isElectron) return false
-    return window.devhub.port?.cancelPortQuery?.(port) ?? false
+    return window.devhub.port?.cancelPortQuery?.(request) ?? false
   }, [])
 
   useEffect(() => {
@@ -149,13 +201,17 @@ export function usePorts() {
     isScanning,
     lastScanTime,
     selectedPort,
+    selectedPortTarget,
+    selectionRevision,
     scan,
     scanCommon,
     checkPort,
+    resolvePortTarget,
     releasePort,
     findAvailable,
     detectConflicts,
     selectPort,
+    selectPortTarget,
     getPortByNumber,
     getCommonPorts,
     getActiveConflicts,

@@ -1,23 +1,44 @@
 import { EventEmitter } from 'events'
 import os from 'os'
+import { isDeepStrictEqual } from 'node:util'
 import {
-  ProcessInfo, PortInfo, WindowInfo, AITask,
+  ProcessInfo, PortInfo, WindowInfo, AITask, createPortInfoIdentity,
   ScannerDiff, ScannerCacheEntry, SystemSummary, ScannerCacheSnapshot,
-  ScannerType
+  ScannerType, WindowScannerDiff
 } from '@shared/types-extended'
+import {
+  processGenerationInventorySchema,
+  processScanModeStateSchema,
+  type ProcessScanMode,
+  type ProcessScanModeState
+} from '@shared/schemas/system-monitor'
 
 // Re-export shared types for backward compatibility
 export type { ScannerDiff, ScannerCacheSnapshot, SystemSummary, ScannerType }
 export type CacheEntry<T> = ScannerCacheEntry<T>
 
+export interface ProcessInventoryCommit {
+  inventoryMode: ProcessScanMode
+  scanRevision: number
+}
+
+function defaultProcessScanState(): ProcessScanModeState {
+  return {
+    requestedMode: 'dev',
+    effectiveMode: 'dev',
+    inventoryMode: 'dev',
+    revision: 0,
+    scanRevision: 0,
+    pending: false,
+    stale: false,
+    retryable: false
+  }
+}
+
 // ============ ID Extractors ============
 
 function getProcessId(item: ProcessInfo): string {
   return String(item.pid)
-}
-
-function getPortId(item: PortInfo): string {
-  return `${item.port}:${item.pid}:${item.state}`
 }
 
 function getWindowId(item: WindowInfo): string {
@@ -30,10 +51,14 @@ function getAITaskId(item: AITask): string {
 
 // ============ Diff Computation ============
 
-function shallowDiff<T extends Record<string, unknown>>(prev: T, next: T): Partial<T> {
+function shallowDiff<T extends Record<string, unknown>>(
+  prev: T,
+  next: T,
+  valuesEqual: (left: unknown, right: unknown) => boolean = Object.is
+): Partial<T> {
   const changes: Partial<T> = {}
-  for (const key of Object.keys(next) as (keyof T)[]) {
-    if (prev[key] !== next[key]) {
+  for (const key of new Set([...Object.keys(prev), ...Object.keys(next)]) as Set<keyof T>) {
+    if (!valuesEqual(prev[key], next[key])) {
       changes[key] = next[key]
     }
   }
@@ -43,7 +68,8 @@ function shallowDiff<T extends Record<string, unknown>>(prev: T, next: T): Parti
 export function computeDiff<T>(
   prev: T[],
   next: T[],
-  getId: (item: T) => string
+  getId: (item: T) => string,
+  valuesEqual?: (left: unknown, right: unknown) => boolean
 ): ScannerDiff<T> {
   const prevMap = new Map(prev.map(x => [getId(x), x]))
   const nextMap = new Map(next.map(x => [getId(x), x]))
@@ -62,7 +88,7 @@ export function computeDiff<T>(
       const nextRecord = x as Record<string, unknown>
       return {
         id: getId(x),
-        changes: shallowDiff(prevRecord, nextRecord) as Partial<T>
+        changes: shallowDiff(prevRecord, nextRecord, valuesEqual) as Partial<T>
       }
     })
     .filter(x => Object.keys(x.changes).length > 0)
@@ -79,7 +105,8 @@ export class ScannerCache extends EventEmitter {
     data: [],
     lastUpdated: 0,
     isScanning: false,
-    error: null
+    error: null,
+    processScanState: defaultProcessScanState()
   }
 
   private ports: CacheEntry<PortInfo> = {
@@ -89,7 +116,7 @@ export class ScannerCache extends EventEmitter {
     error: null
   }
 
-  private windows: CacheEntry<WindowInfo> = {
+  private windows: ScannerCacheSnapshot['windows'] = {
     data: [],
     lastUpdated: 0,
     isScanning: false,
@@ -122,6 +149,12 @@ export class ScannerCache extends EventEmitter {
 
   getProcesses(): ProcessInfo[] {
     return this.processes.data
+  }
+
+  getProcessScanState(): ProcessScanModeState {
+    return processScanModeStateSchema.parse(
+      this.processes.processScanState ?? defaultProcessScanState()
+    )
   }
 
   getPorts(): PortInfo[] {
@@ -163,55 +196,141 @@ export class ScannerCache extends EventEmitter {
 
   // ---- Setters (with diff) ----
 
-  updateProcesses(data: ProcessInfo[]): ScannerDiff<ProcessInfo> {
-    const diff = computeDiff(this.processes.data, data, getProcessId)
+  updateProcesses(data: ProcessInfo[], commit?: ProcessInventoryCommit, inventory: ProcessInfo[] = data): ScannerDiff<ProcessInfo> {
+    const currentState = this.getProcessScanState()
+    const recoveredFromError = this.processes.error !== null
+    const inventoryMode = commit?.inventoryMode ?? currentState.inventoryMode
+    const scanRevision = commit?.scanRevision ?? currentState.scanRevision
+
+    // A completed scan from an older intent is never allowed to replace newer rows.
+    if (
+      scanRevision < currentState.revision
+      || scanRevision < currentState.scanRevision
+    ) {
+      return {
+        ...computeDiff(this.processes.data, this.processes.data, getProcessId),
+        processScanState: currentState
+      }
+    }
+
+    const stateAtRevision = scanRevision > currentState.revision
+      ? {
+          ...currentState,
+          requestedMode: inventoryMode,
+          effectiveMode: inventoryMode,
+          revision: scanRevision
+        }
+      : currentState
+    const intentStale = stateAtRevision.requestedMode !== stateAtRevision.effectiveMode
+    const stale = intentStale || stateAtRevision.effectiveMode !== inventoryMode
+    const processScanState = processScanModeStateSchema.parse({
+      ...stateAtRevision,
+      inventoryMode,
+      scanRevision,
+      pending: false,
+      pendingMode: undefined,
+      stale,
+      // A successful inventory refresh can resolve an inventory-only failure,
+      // but it must not turn a non-retryable intent failure (for example a
+      // disabled feature flag) into a retryable transition.
+      retryable: stale && (intentStale ? stateAtRevision.retryable : true),
+      code: stale ? (stateAtRevision.code ?? 'E_INVENTORY_STALE') : undefined,
+      reason: stale ? stateAtRevision.reason : undefined
+    })
+    const processGenerations = processGenerationInventorySchema.parse(inventory
+      .filter(process => process.startTimeReal !== undefined)
+      .map(process => ({ pid: process.pid, processStartedAt: process.startTimeReal })))
+    const stateChanged = !isDeepStrictEqual(currentState, processScanState)
+    const generationsChanged = !isDeepStrictEqual(this.processes.processGenerations, processGenerations)
+    const diff = {
+      ...computeDiff(this.processes.data, data, getProcessId),
+      processScanState,
+      processGenerations
+    }
     this.processes = {
       data,
       lastUpdated: Date.now(),
       isScanning: false,
-      error: null
+      error: null,
+      processScanState,
+      processGenerations
     }
-    if (diff.hasChanges) {
+    if (diff.hasChanges || stateChanged || generationsChanged || recoveredFromError) {
       this.emit('processes:updated', diff)
-      this.emit('summary:updated', this.computeSummary())
+      if (stateChanged) this.emit('processScanState:updated', processScanState)
+      if (diff.hasChanges) this.emit('summary:updated', this.computeSummary())
+      if (recoveredFromError) this.emit('scanner:recovered', { type: 'processes' })
     }
     return diff
   }
 
+  updateProcessScanState(input: ProcessScanModeState): ProcessScanModeState {
+    const next = processScanModeStateSchema.parse(input)
+    const current = this.getProcessScanState()
+    if (
+      next.revision < current.revision
+      || next.scanRevision < current.scanRevision
+      || isDeepStrictEqual(current, next)
+    ) return current
+
+    this.processes = { ...this.processes, processScanState: next }
+    const diff: ScannerDiff<ProcessInfo> = {
+      hasChanges: false,
+      added: [],
+      removed: [],
+      updated: [],
+      processScanState: next
+    }
+    this.emit('processes:updated', diff)
+    this.emit('processScanState:updated', next)
+    return next
+  }
+
   updatePorts(data: PortInfo[]): ScannerDiff<PortInfo> {
-    const diff = computeDiff(this.ports.data, data, getPortId)
+    const recoveredFromError = this.ports.error !== null
+    const diff = computeDiff(this.ports.data, data, createPortInfoIdentity)
     this.ports = {
       data,
       lastUpdated: Date.now(),
       isScanning: false,
       error: null
     }
-    if (diff.hasChanges) {
+    if (diff.hasChanges || recoveredFromError) {
       this.emit('ports:updated', diff)
-      this.emit('summary:updated', this.computeSummary())
+      if (diff.hasChanges) this.emit('summary:updated', this.computeSummary())
+      if (recoveredFromError) this.emit('scanner:recovered', { type: 'ports' })
     }
     return diff
   }
 
-  updateWindows(data: WindowInfo[]): ScannerDiff<WindowInfo> {
-    const diff = computeDiff(this.windows.data, data, getWindowId)
+  updateWindows(data: WindowInfo[], source: 'background' | 'manual' = 'background'): WindowScannerDiff {
+    const recoveredFromError = this.windows.error !== null
+    const diff: WindowScannerDiff = computeDiff(this.windows.data, data, getWindowId, isDeepStrictEqual)
+    // Idle background reads need no event. A manual reply (even unchanged or
+    // empty) is a new baseline, so every renderer must see the same sequence.
+    const publish = diff.hasChanges || recoveredFromError || source === 'manual' || !this.windows.lastUpdated
+    const windowRevision = (this.windows.windowRevision ?? 0) + (publish ? 1 : 0)
+    diff.windowRevision = windowRevision
     this.windows = {
       data,
+      windowRevision,
       lastUpdated: Date.now(),
       isScanning: false,
       error: null
     }
-    if (diff.hasChanges) {
+    if (publish) {
       this.emit('windows:updated', diff)
-      this.emit('summary:updated', this.computeSummary())
+      if (diff.hasChanges) this.emit('summary:updated', this.computeSummary())
+      if (recoveredFromError) this.emit('scanner:recovered', { type: 'windows' })
     }
     return diff
   }
 
   updateAITasks(data: AITask[]): ScannerDiff<AITask> {
-    const diff = computeDiff(this.aiTasks.data, data, getAITaskId)
+    const snapshot = structuredClone(data)
+    const diff = computeDiff(this.aiTasks.data, snapshot, getAITaskId, isDeepStrictEqual)
     this.aiTasks = {
-      data,
+      data: snapshot,
       lastUpdated: Date.now(),
       isScanning: false,
       error: null
@@ -233,7 +352,7 @@ export class ScannerCache extends EventEmitter {
   setError(type: ScannerType, error: string): void {
     this[type].error = error
     this[type].isScanning = false
-    this.emit('error', { type, error })
+    this.emit('scanner:error', { type, error })
   }
 
   // ---- Summary computation ----
@@ -272,9 +391,16 @@ export class ScannerCache extends EventEmitter {
 
   cleanup(): void {
     this.removeAllListeners()
-    this.processes = { data: [], lastUpdated: 0, isScanning: false, error: null }
+    this.processes = {
+      data: [],
+      lastUpdated: 0,
+      isScanning: false,
+      error: null,
+      processScanState: defaultProcessScanState()
+    }
     this.ports = { data: [], lastUpdated: 0, isScanning: false, error: null }
-    this.windows = { data: [], lastUpdated: 0, isScanning: false, error: null }
+    // Invalidate the old diff base even if this cache is started again.
+    this.windows = { data: [], lastUpdated: 0, isScanning: false, error: null, windowRevision: (this.windows.windowRevision ?? 0) + 1 }
     this.aiTasks = { data: [], lastUpdated: 0, isScanning: false, error: null }
   }
 }

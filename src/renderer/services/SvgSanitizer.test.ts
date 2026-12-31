@@ -6,7 +6,8 @@ describe('SvgSanitizer', () => {
     const sanitizer = new SvgSanitizer()
     const result = sanitizer.sanitize('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>')
 
-    expect(result.sanitizedContent).toContain('<svg')
+    expect(result.sanitizedContent).toMatch(/^<svg(?:\s|>)/)
+    expect(result.sanitizedContent).not.toContain('<div')
     expect(result.size).toBeGreaterThan(0)
   })
 

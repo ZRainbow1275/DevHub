@@ -1,4 +1,6 @@
-import { SiCline, SiClineHex, SiCursor, SiCursorHex, SiWindsurf, SiWindsurfHex } from '@icons-pack/react-simple-icons'
+import SiCline, { defaultColor as SiClineHex } from '@icons-pack/react-simple-icons/icons/SiCline.mjs'
+import SiCursor, { defaultColor as SiCursorHex } from '@icons-pack/react-simple-icons/icons/SiCursor.mjs'
+import SiWindsurf, { defaultColor as SiWindsurfHex } from '@icons-pack/react-simple-icons/icons/SiWindsurf.mjs'
 import type { CSSProperties } from 'react'
 import type { AIToolType } from '@shared/types-extended'
 import { BrandLogo, type BrandIconName } from '../icon'
@@ -19,6 +21,8 @@ const TOOL_BRAND_LOGOS: Record<AIToolType, BrandLogoEntry> = {
   'codex': { kind: 'brand-token', brand: 'OpenAI' },
   'claude-code': { kind: 'brand-token', brand: 'Claude' },
   'gemini-cli': { kind: 'brand-token', brand: 'GoogleGemini' },
+  // source: 0602/01-spec §3.1 / 05-spec §6 — antigravity has no brand logo yet, fallback icon.
+  'antigravity': { kind: 'fallback', Icon: GearIcon, className: 'text-text-muted' },
   'cursor': { kind: 'component', Icon: SiCursor, color: SiCursorHex },
   'opencode': { kind: 'asset', src: openCodeLogoUrl },
   'aider': { kind: 'asset', src: aiderLogoUrl },

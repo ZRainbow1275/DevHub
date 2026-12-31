@@ -178,6 +178,48 @@ describe('AppStore Logic Tests', () => {
       expect(settings.window.portPopout).toEqual(DEFAULT_SETTINGS.window.portPopout)
     })
 
+    it('reads the saved low-memory rendering bit at startup without migrating settings', () => {
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'devhub-render-settings-'))
+      const store = createStore(cwd)
+      const appStore = new AppStore(store)
+      expect(appStore.isLowMemoryRenderingEnabled()).toBe(false)
+      appStore.updateSettings({ advanced: { minimizeToTray: true, closePreference: 'tray' } })
+      appStore.updateSettings({ advanced: { lowMemoryRendering: true } })
+      const reopened = new AppStore(createStore(cwd))
+      expect(reopened.isLowMemoryRenderingEnabled()).toBe(true)
+      expect(reopened.getSettings().advanced).toMatchObject({ minimizeToTray: true, closePreference: 'tray', lowMemoryRendering: true })
+      reopened.updateSettings({ advanced: { lowMemoryRendering: false } })
+      expect(new AppStore(createStore(cwd)).isLowMemoryRenderingEnabled()).toBe(false)
+
+      store.set('settings', { theme: 'modern-light', advanced: { lowMemoryRendering: 'true' } } as never)
+      const before = fs.readFileSync(store.path, 'utf8')
+      const legacy = new AppStore(createStore(cwd))
+      expect(legacy.isLowMemoryRenderingEnabled()).toBe(false)
+      expect(fs.readFileSync(store.path, 'utf8')).toBe(before)
+    })
+
+    it.each([
+      { platform: 'win32', arch: 'x64', enabled: true, explicit: false, expected: [['disable-gpu-compositing'], ['js-flags', '--optimize-for-size']] },
+      { platform: 'win32', arch: 'x64', enabled: true, explicit: true, expected: [['disable-gpu-compositing']] },
+      { platform: 'win32', arch: 'x64', enabled: false, explicit: false, expected: [['js-flags', '--optimize-for-size']] },
+      { platform: 'win32', arch: 'x64', enabled: false, explicit: true, expected: [] },
+      { platform: 'win32', arch: 'arm64', enabled: true, explicit: false, expected: [] },
+      { platform: 'linux', arch: 'x64', enabled: true, explicit: false, expected: [] }
+    ])('applies the workbench startup memory policy: $platform $arch enabled=$enabled explicit=$explicit', ({ platform, arch, enabled, explicit, expected }) => {
+      const source = fs.readFileSync(path.resolve(process.cwd(), 'src/main/index.ts'), 'utf8')
+      const policy = source.match(/const appStore = new AppStore\(\)\s+([\s\S]*?)\s+const processManager =/)?.[1]
+      if (!policy) throw new Error('Missing workbench startup policy')
+      const calls: string[][] = []
+      const commandLine = {
+        hasSwitch: (name: string) => name === 'js-flags' && explicit,
+        appendSwitch: (...args: string[]) => { calls.push(args) }
+      }
+      new Function('process', 'app', 'appStore', policy)(
+        { platform, arch }, { commandLine }, { isLowMemoryRenderingEnabled: () => enabled }
+      )
+      expect(calls).toEqual(expected)
+    })
+
     it('应该深度合并部分 port popout 设置而不丢失其他触发字段', () => {
       const appStore = new AppStore(createStore())
 

@@ -1,5 +1,6 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useDashboardLayout } from '../../hooks/useDashboardLayout'
+import { useT } from '../../hooks/useT'
 import type { DetachableViewProps } from '../popout/detachable-registry'
 import { EmptyWidgetState, WidgetFrame } from './WidgetFrame'
 import { WidgetHost } from './WidgetRegistry'
@@ -12,19 +13,35 @@ import { WidgetHost } from './WidgetRegistry'
  * same `WidgetHost` / `WidgetRegistry` render path as the in-grid dashboard. No
  * data is serialized across the window boundary — the widget self-subscribes.
  */
-export function WidgetDetachView({ initialTarget }: DetachableViewProps): React.JSX.Element {
+export function WidgetDetachView({ initialTarget, onContentReady }: DetachableViewProps): React.JSX.Element {
+  const { t } = useT()
   const { layout, loading, error } = useDashboardLayout()
-  const widgetInstanceId = initialTarget?.kind === 'widgetId' ? initialTarget.value : null
+  const strictTarget = initialTarget?.targetIdentity?.kind === 'dashboard-widget'
+    ? initialTarget.targetIdentity
+    : null
+  const widgetInstanceId = strictTarget?.instanceId
+    ?? (initialTarget?.kind === 'widgetId' ? initialTarget.value : null)
 
   const item = useMemo(
-    () => layout.layouts.md.find(candidate => candidate.i === widgetInstanceId) ?? null,
-    [layout.layouts.md, widgetInstanceId]
+    () => layout.layouts.md.find(candidate => (
+      candidate.i === widgetInstanceId
+      && (!strictTarget || candidate.widgetId === strictTarget.widgetId)
+    )) ?? null,
+    [layout.layouts.md, strictTarget, widgetInstanceId]
   )
+  const identityMismatch = Boolean(
+    strictTarget
+    && layout.layouts.md.some(candidate => candidate.i === widgetInstanceId && candidate.widgetId !== strictTarget.widgetId)
+  )
+
+  useEffect(() => {
+    if (!loading && !error && item && !identityMismatch) onContentReady?.()
+  }, [error, identityMismatch, item, loading, onContentReady])
 
   if (error) {
     return (
       <div className="h-full bg-surface-950 p-4">
-        <WidgetFrame title="widget" subtitle={widgetInstanceId ?? ''}>
+        <WidgetFrame title={t('common.widget', 'Widget')} subtitle={widgetInstanceId ?? ''}>
           <EmptyWidgetState message={error} />
         </WidgetFrame>
       </div>
@@ -34,8 +51,8 @@ export function WidgetDetachView({ initialTarget }: DetachableViewProps): React.
   if (!widgetInstanceId) {
     return (
       <div className="h-full bg-surface-950 p-4">
-        <WidgetFrame title="widget">
-          <EmptyWidgetState message="未指定要悬浮的 widget。" />
+        <WidgetFrame title={t('common.widget', 'Widget')}>
+          <EmptyWidgetState message={t('dashboard.empty.widgetMissing')} />
         </WidgetFrame>
       </div>
     )
@@ -44,8 +61,18 @@ export function WidgetDetachView({ initialTarget }: DetachableViewProps): React.
   if (loading && !item) {
     return (
       <div className="h-full bg-surface-950 p-4">
-        <WidgetFrame title="widget" subtitle={widgetInstanceId}>
-          <EmptyWidgetState message="正在加载 widget" />
+        <WidgetFrame title={t('common.widget', 'Widget')} subtitle={widgetInstanceId}>
+          <EmptyWidgetState message={t('dashboard.empty.widgetLoading')} />
+        </WidgetFrame>
+      </div>
+    )
+  }
+
+  if (identityMismatch) {
+    return (
+      <div className="h-full bg-surface-950 p-4" data-testid="widget-detach-identity-pending">
+        <WidgetFrame title={t('common.widget', 'Widget')} subtitle={widgetInstanceId ?? ''}>
+          <EmptyWidgetState message={t('popout.identityRequired')} />
         </WidgetFrame>
       </div>
     )
@@ -54,8 +81,8 @@ export function WidgetDetachView({ initialTarget }: DetachableViewProps): React.
   if (!item) {
     return (
       <div className="h-full bg-surface-950 p-4">
-        <WidgetFrame title="widget" subtitle={widgetInstanceId}>
-          <EmptyWidgetState message={`当前布局未包含 widget ${widgetInstanceId}`} />
+        <WidgetFrame title={t('common.widget', 'Widget')} subtitle={widgetInstanceId}>
+          <EmptyWidgetState message={t('dashboard.empty.widgetNotInLayout').replace('{{id}}', widgetInstanceId)} />
         </WidgetFrame>
       </div>
     )

@@ -29,7 +29,7 @@ describe('ProcessTreemapView', () => {
           processRow({ pid: 100, memory: 2048, name: 'alpha.exe' }),
           processRow({ pid: 101, memory: 1024, name: 'beta.exe' })
         ]}
-        selectedPid={null}
+        selectedPid={100}
         onSelectProcess={onSelectProcess}
         onShowDetail={onShowDetail}
       />
@@ -38,11 +38,40 @@ describe('ProcessTreemapView', () => {
     const tile = container.querySelector('[data-testid="treemap-tile-100"]')
     expect(tile).toBeInTheDocument()
     if (!tile) throw new Error('treemap tile 100 was not rendered')
+    expect(tile.querySelector('rect')).toHaveAttribute('stroke', 'var(--color-accent)')
 
     fireEvent.click(tile.querySelector('rect') ?? tile)
 
     expect(onSelectProcess).toHaveBeenCalledWith(100)
     expect(onShowDetail).toHaveBeenCalledWith(100)
+
+    fireEvent.keyDown(tile, { key: 'Enter' })
+
+    expect(onSelectProcess).toHaveBeenLastCalledWith(100)
+    expect(onShowDetail).toHaveBeenLastCalledWith(100)
+    expect(onSelectProcess).toHaveBeenCalledTimes(2)
+  })
+
+  it('renders visible group frames and removes them in flat mode', () => {
+    const { container, getByTestId } = render(
+      <ProcessTreemapView
+        processes={[
+          processRow({ pid: 100, ppid: 10, memory: 2048, name: 'alpha.exe' }),
+          processRow({ pid: 101, ppid: 10, memory: 1024, name: 'beta.exe' }),
+          processRow({ pid: 200, ppid: 20, memory: 512, name: 'gamma.exe' })
+        ]}
+        selectedPid={null}
+        onSelectProcess={vi.fn()}
+        onShowDetail={vi.fn()}
+      />
+    )
+
+    expect([...container.querySelectorAll('[data-treemap-group]')].map(element => element.getAttribute('data-treemap-group')))
+      .toEqual(expect.arrayContaining(['parent:10', 'parent:20']))
+
+    fireEvent.change(getByTestId('treemap-group-by'), { target: { value: 'none' } })
+
+    expect(container.querySelectorAll('[data-treemap-group]')).toHaveLength(0)
   })
 
   it('escapes dirty executable names before writing SVG innerHTML', () => {
@@ -60,7 +89,8 @@ describe('ProcessTreemapView', () => {
 
     expect(tile).toBeInTheDocument()
     expect(container.querySelector('script')).toBeNull()
-    expect(tile?.getAttribute('aria-label')).toContain('&lt;script&gt;')
+    expect(tile?.getAttribute('aria-label')).toContain('<script>')
+    expect(tile?.outerHTML).toContain('&lt;script&gt;')
     expect(container.textContent).toContain(dirtyName)
   })
 })

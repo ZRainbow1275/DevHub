@@ -1,7 +1,9 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { I18nextProvider } from 'react-i18next'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { RecordingReplayPanel } from './RecordingReplayPanel'
 import type { RecordingEvent, RecordingManifest, RecordingReplayState } from '@shared/schemas/r8-runtime'
+import i18n from '../../i18n'
 
 const recordingId = '11111111-1111-4111-8111-111111111111'
 const startedAt = 1_900_000
@@ -73,7 +75,8 @@ const api = {
 }
 
 describe('RecordingReplayPanel', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en-US')
     vi.clearAllMocks()
     Object.defineProperty(window, 'devhub', {
       configurable: true,
@@ -82,7 +85,7 @@ describe('RecordingReplayPanel', () => {
   })
 
   it('loads real recording manifests through preload and syncs all replay tracks from one cursor', async () => {
-    render(<RecordingReplayPanel />)
+    render(<I18nextProvider i18n={i18n}><RecordingReplayPanel /></I18nextProvider>)
 
     expect(await screen.findByText('Replay UI Recording')).toBeInTheDocument()
     expect((await screen.findAllByText('Error: failed')).length).toBeGreaterThanOrEqual(1)

@@ -19,6 +19,7 @@ import {
   type ThumbnailWallViewport,
   type ThumbnailWindowAliasResponse,
   type ThumbnailViewportConfigResponse,
+  type WindowExactTarget,
   type WindowVdInfoResponse
 } from '@shared/schemas/r8-runtime'
 import type { WindowManager } from './WindowManager'
@@ -49,7 +50,11 @@ export type ThumbnailWindowManager = Pick<WindowManager, 'scanWindows' | 'getMon
 }
 
 export interface ThumbnailVirtualDesktopProvider {
-  getWindowInfo(hwnds: readonly number[], monitorIdByHwnd?: ReadonlyMap<number, number>): Promise<WindowVdInfoResponse>
+  getWindowInfo(
+    hwnds: readonly number[],
+    monitorIdByHwnd?: ReadonlyMap<number, number>,
+    targetsByHwnd?: ReadonlyMap<number, WindowExactTarget>
+  ): Promise<WindowVdInfoResponse>
 }
 
 interface ThumbnailCacheEntry {
@@ -57,11 +62,6 @@ interface ThumbnailCacheEntry {
   capturedAt: number
   width: number
   height: number
-}
-
-interface DesktopInfoCacheEntry {
-  desktopId: string | null
-  capturedAt: number
 }
 
 interface ThumbnailSize {
@@ -80,8 +80,6 @@ const DEFAULT_THUMBNAIL_SIZE: ThumbnailSize = {
   width: THUMBNAIL_LIMITS.TILE_W_BY_ZOOM.md,
   height: THUMBNAIL_LIMITS.TILE_H_BY_ZOOM.md
 }
-const DESKTOP_INFO_CACHE_TTL_MS = 30_000
-
 function parseDesktopSourceHwnd(sourceId: string): number | null {
   const match = /^window:([^:]+):/.exec(sourceId)
   if (!match) return null
@@ -96,6 +94,21 @@ function dedupeHwnds(hwnds: readonly number[]): number[] {
 
 function isDataUrl(value: string): boolean {
   return /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value)
+}
+
+function exactTargetCacheKey(target: WindowExactTarget): string {
+  return `${target.hwnd}:${target.ownerPid}:${target.ownerProcessStartedAt}:${target.fingerprintHash}:${target.windowLeaseId}`
+}
+
+function exactWindowInfoCacheKey(windowInfo: WindowInfo): string | null {
+  if (
+    !Number.isSafeInteger(windowInfo.ownerProcessStartedAt)
+    || (windowInfo.ownerProcessStartedAt ?? 0) <= 0
+    || !windowInfo.fingerprintHash
+    || !Number.isSafeInteger(windowInfo.windowLeaseId)
+    || (windowInfo.windowLeaseId ?? 0) <= 0
+  ) return null
+  return `${windowInfo.hwnd}:${windowInfo.pid}:${windowInfo.ownerProcessStartedAt}:${windowInfo.fingerprintHash}:${windowInfo.windowLeaseId}`
 }
 
 function isInside(rect: WindowInfo['rect'], monitor: MonitorInfo): boolean {
@@ -117,8 +130,7 @@ function getDefaultDesktopCapturer(): DesktopCapturerLike | null {
 
 export class ThumbnailService {
   private readonly queue = new PQueue({ concurrency: THUMBNAIL_LIMITS.MAX_PARALLEL_CAPTURES })
-  private readonly cache = new Map<number, ThumbnailCacheEntry>()
-  private readonly desktopInfoCache = new Map<number, DesktopInfoCacheEntry>()
+  private readonly cache = new Map<string, ThumbnailCacheEntry>()
   private readonly capturer: DesktopCapturerLike | null
   private readonly resolver: WindowGroupResolver
   private readonly virtualDesktopProvider: ThumbnailVirtualDesktopProvider | null
@@ -135,30 +147,38 @@ export class ThumbnailService {
     this.resolver = new WindowGroupResolver({ aliasManager: options.aliasManager })
   }
 
-  async captureBatch(input: unknown): Promise<ThumbnailBatchResponse> {
+  async captureBatch(input: unknown, verifiedWindows?: readonly WindowInfo[]): Promise<ThumbnailBatchResponse> {
     const request = thumbnailBatchRequestSchema.parse(input)
-    const windows = await this.resolveWindowsForRequest(request)
+    this.pruneInactiveCaches()
+    const windows = verifiedWindows ?? await this.resolveWindowsForRequest(request)
     const response = await this.captureForWindows(request, windows)
     return thumbnailBatchResponseSchema.parse(response)
   }
 
-  async refresh(input: unknown): Promise<ServiceResult<ThumbnailWallEntry>> {
+  async refresh(input: unknown, verifiedWindow?: WindowInfo): Promise<ServiceResult<ThumbnailWallEntry>> {
     const request = thumbnailRefreshRequestSchema.parse(input)
     const response = await this.captureBatch({
       hwnds: [request.hwnd],
+      targets: [request.target],
       maxAgeMs: 0,
       thumbnailSize: request.thumbnailSize
-    } satisfies ThumbnailBatchRequest)
+    } satisfies ThumbnailBatchRequest, verifiedWindow ? [verifiedWindow] : undefined)
     const entry = response.entries.find(item => item.hwnd === request.hwnd)
     if (!entry) return { success: false, error: `Window not found: ${request.hwnd}` }
     return { success: Boolean(entry.thumbnailDataUrl), data: entry, error: entry.thumbnailDataUrl ? undefined : 'Thumbnail capture unavailable' }
   }
 
+  invalidateExactTargets(targets: readonly WindowExactTarget[]): void {
+    for (const target of targets) {
+      this.cache.delete(exactTargetCacheKey(target))
+    }
+  }
+
   async listGroups(): Promise<ThumbnailGroupsResponse> {
     const windowsResult = await this.windowManager.scanWindows(false)
     const windows = windowsResult.data ?? []
-    const desktopInfo = await this.resolveDesktopInfo(windows)
-    const entries = windows.map((windowInfo, index) => this.buildEntry(windowInfo, index, null, Date.now(), false, desktopInfo.get(windowInfo.hwnd)?.desktopId ?? null))
+    const { entries: desktopInfo } = await this.resolveDesktopInfo(windows)
+    const entries = windows.map((windowInfo, index) => this.buildEntry(windowInfo, index, null, Date.now(), false, desktopInfo.get(windowInfo.hwnd)))
     return thumbnailGroupsResponseSchema.parse({
       groups: this.resolver.buildGroups(entries),
       generatedAt: Date.now()
@@ -197,7 +217,6 @@ export class ThumbnailService {
   dispose(): void {
     this.queue.clear()
     this.cache.clear()
-    this.desktopInfoCache.clear()
   }
 
   private async resolveWindowsForRequest(request: ThumbnailBatchRequest): Promise<WindowInfo[]> {
@@ -215,19 +234,21 @@ export class ThumbnailService {
     const generatedAt = Date.now()
     const hwnds = dedupeHwnds(request.hwnds)
     const windowsByHwnd = new Map(windows.map(windowInfo => [windowInfo.hwnd, windowInfo]))
+    const targetsByHwnd = new Map(request.targets.map(target => [target.hwnd, target]))
     const requestedWindows = hwnds.map(hwnd => windowsByHwnd.get(hwnd)).filter((windowInfo): windowInfo is WindowInfo => Boolean(windowInfo))
     const entries: ThumbnailWallEntry[] = []
-    const desktopInfo = await this.resolveDesktopInfo(requestedWindows)
+    const { entries: desktopInfo, unavailableReason } = await this.resolveDesktopInfo(requestedWindows, targetsByHwnd)
     let cacheHits = 0
     let captured = 0
     let failed = 0
     const uncachedWindows: WindowInfo[] = []
 
     for (const windowInfo of requestedWindows) {
-      const cached = this.getFreshCache(windowInfo.hwnd, request.maxAgeMs, request.thumbnailSize)
+      const target = targetsByHwnd.get(windowInfo.hwnd)!
+      const cached = this.getFreshCache(target, request.maxAgeMs, request.thumbnailSize)
       if (cached) {
         cacheHits += 1
-        entries.push(this.buildEntry(windowInfo, requestedWindows.indexOf(windowInfo), cached, generatedAt, false, desktopInfo.get(windowInfo.hwnd)?.desktopId ?? null))
+        entries.push(this.buildEntry(windowInfo, requestedWindows.indexOf(windowInfo), cached, generatedAt, Boolean(unavailableReason), desktopInfo.get(windowInfo.hwnd)))
       } else {
         uncachedWindows.push(windowInfo)
       }
@@ -237,20 +258,31 @@ export class ThumbnailService {
     const missingNativeWindows = uncachedWindows.filter(windowInfo => !nativeMap.has(windowInfo.hwnd))
     const sourceMap = missingNativeWindows.length > 0 ? await this.captureSourceMap(request.thumbnailSize) : new Map<number, ThumbnailCacheEntry>()
     for (const windowInfo of uncachedWindows) {
+      const target = targetsByHwnd.get(windowInfo.hwnd)!
       const source = nativeMap.get(windowInfo.hwnd) ?? sourceMap.get(windowInfo.hwnd)
       if (source) {
         captured += 1
-        this.cache.set(windowInfo.hwnd, source)
-        entries.push(this.buildEntry(windowInfo, requestedWindows.indexOf(windowInfo), source, generatedAt, false, desktopInfo.get(windowInfo.hwnd)?.desktopId ?? null))
+        this.rememberCache(this.cache, exactTargetCacheKey(target), source)
+        entries.push(this.buildEntry(windowInfo, requestedWindows.indexOf(windowInfo), source, generatedAt, Boolean(unavailableReason), desktopInfo.get(windowInfo.hwnd)))
       } else {
         failed += 1
-        const staleCache = this.cache.get(windowInfo.hwnd) ?? null
-        entries.push(this.buildEntry(windowInfo, requestedWindows.indexOf(windowInfo), staleCache, generatedAt, Boolean(staleCache), desktopInfo.get(windowInfo.hwnd)?.desktopId ?? null))
+        const staleCache = this.cache.get(exactTargetCacheKey(target)) ?? null
+        entries.push(this.buildEntry(windowInfo, requestedWindows.indexOf(windowInfo), staleCache, generatedAt, Boolean(staleCache) || Boolean(unavailableReason), desktopInfo.get(windowInfo.hwnd)))
       }
     }
 
     const source = nativeMap.size > 0 ? 'win32-printwindow' : captured > 0 ? 'electron-desktop-capturer' : cacheHits > 0 ? 'cache' : 'unavailable'
-    return thumbnailBatchResponseSchema.parse({ entries, captured, cacheHits, failed, generatedAt, source })
+    const responseUnavailableReason = unavailableReason
+      ?? (failed > 0 ? 'E_THUMBNAIL_CAPTURE_UNAVAILABLE' : undefined)
+    return thumbnailBatchResponseSchema.parse({
+      entries,
+      captured,
+      cacheHits,
+      failed,
+      generatedAt,
+      source,
+      unavailableReason: responseUnavailableReason
+    })
   }
 
   private async captureNativeMap(windows: readonly WindowInfo[], size = DEFAULT_THUMBNAIL_SIZE): Promise<Map<number, ThumbnailCacheEntry>> {
@@ -314,12 +346,31 @@ export class ThumbnailService {
     }
   }
 
-  private getFreshCache(hwnd: number, maxAgeMs: number, size: ThumbnailSize = DEFAULT_THUMBNAIL_SIZE): ThumbnailCacheEntry | null {
-    const cached = this.cache.get(hwnd)
+  private getFreshCache(target: WindowExactTarget, maxAgeMs: number, size: ThumbnailSize = DEFAULT_THUMBNAIL_SIZE): ThumbnailCacheEntry | null {
+    const cacheKey = exactTargetCacheKey(target)
+    const cached = this.cache.get(cacheKey)
     if (!cached) return null
-    if (cached.width !== size.width || cached.height !== size.height) return null
-    if (Date.now() - cached.capturedAt > maxAgeMs) return null
+    if (cached.width !== size.width || cached.height !== size.height || Date.now() - cached.capturedAt > maxAgeMs) return null
+    this.cache.delete(cacheKey)
+    this.cache.set(cacheKey, cached)
     return cached
+  }
+
+  private rememberCache<T>(cache: Map<string, T>, key: string, value: T): void {
+    cache.delete(key)
+    cache.set(key, value)
+    while (cache.size > THUMBNAIL_LIMITS.LAZY_THRESHOLD) {
+      cache.delete(cache.keys().next().value as string)
+    }
+  }
+
+  private pruneInactiveCaches(): void {
+    const liveWindows = this.windowManager.getCachedWindows?.()
+    if (!liveWindows) return
+    const activeKeys = new Set(liveWindows.map(exactWindowInfoCacheKey).filter((key): key is string => key !== null))
+    for (const key of this.cache.keys()) {
+      if (!activeKeys.has(key)) this.cache.delete(key)
+    }
   }
 
   private buildEntry(
@@ -328,7 +379,7 @@ export class ThumbnailService {
     cache: ThumbnailCacheEntry | null,
     generatedAt: number,
     staleCache: boolean,
-    desktopId: string | null
+    desktopInfo?: { desktopId: string | null; isOnCurrentDesktop: boolean }
   ): ThumbnailWallEntry {
     const resolved = this.resolver.resolveFingerprint(windowInfo, launchOrder)
     return thumbnailWallEntrySchema.parse({
@@ -345,7 +396,8 @@ export class ThumbnailService {
       cwd: resolved.cwd,
       launchOrder: resolved.launchOrder,
       monitorId: this.resolveMonitorId(windowInfo),
-      desktopId
+      desktopId: desktopInfo?.desktopId ?? null,
+      isOnCurrentDesktop: desktopInfo?.isOnCurrentDesktop ?? false
     })
   }
 
@@ -355,33 +407,31 @@ export class ThumbnailService {
     return index >= 0 ? index : 0
   }
 
-  private async resolveDesktopInfo(windows: readonly WindowInfo[]): Promise<Map<number, { desktopId: string | null }>> {
-    if (!this.virtualDesktopProvider || windows.length === 0) return new Map()
-    const now = Date.now()
-    const resolved = new Map<number, { desktopId: string | null }>()
-    const missingWindows: WindowInfo[] = []
-    for (const windowInfo of windows) {
-      const cached = this.desktopInfoCache.get(windowInfo.hwnd)
-      if (cached && now - cached.capturedAt <= DESKTOP_INFO_CACHE_TTL_MS) {
-        resolved.set(windowInfo.hwnd, { desktopId: cached.desktopId })
-      } else {
-        missingWindows.push(windowInfo)
-      }
-    }
-    if (missingWindows.length === 0) return resolved
-
-    const monitorIdByHwnd = new Map(missingWindows.map(windowInfo => [windowInfo.hwnd, this.resolveMonitorId(windowInfo)]))
+  private async resolveDesktopInfo(
+    windows: readonly WindowInfo[],
+    targetsByHwnd?: ReadonlyMap<number, WindowExactTarget>
+  ): Promise<{ entries: Map<number, { desktopId: string | null; isOnCurrentDesktop: boolean }>; unavailableReason?: string }> {
+    if (!this.virtualDesktopProvider || windows.length === 0) return { entries: new Map() }
+    const monitorIdByHwnd = new Map(windows.map(windowInfo => [windowInfo.hwnd, this.resolveMonitorId(windowInfo)]))
     try {
-      const response = await this.virtualDesktopProvider.getWindowInfo(missingWindows.map(windowInfo => windowInfo.hwnd), monitorIdByHwnd)
-      const responseByHwnd = new Map(response.info.map(info => [info.hwnd, info.desktopId]))
-      for (const windowInfo of missingWindows) {
-        const desktopId = responseByHwnd.get(windowInfo.hwnd) ?? null
-        this.desktopInfoCache.set(windowInfo.hwnd, { desktopId, capturedAt: now })
-        resolved.set(windowInfo.hwnd, { desktopId })
+      const response = await this.virtualDesktopProvider.getWindowInfo(
+        windows.map(windowInfo => windowInfo.hwnd),
+        monitorIdByHwnd,
+        targetsByHwnd
+      )
+      const responseByHwnd = new Map(response.info.map(info => [info.hwnd, {
+        desktopId: info.desktopId,
+        isOnCurrentDesktop: info.isOnCurrentDesktop
+      }]))
+      return {
+        entries: new Map(windows.map(windowInfo => [
+          windowInfo.hwnd,
+          responseByHwnd.get(windowInfo.hwnd) ?? { desktopId: null, isOnCurrentDesktop: false }
+        ])),
+        unavailableReason: response.unavailableReason
       }
-      return resolved
     } catch {
-      return resolved
+      return { entries: new Map(), unavailableReason: 'E_VIRTUAL_DESKTOP_QUERY_FAILED' }
     }
   }
 }

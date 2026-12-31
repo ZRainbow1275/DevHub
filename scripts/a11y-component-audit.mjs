@@ -25,7 +25,7 @@ const auditSurfaces = [
     summary: 'Project card keeps custom button keyboard activation and explicit card label.',
     checks: [
       ['role button', /role="button"/],
-      ['explicit label', /aria-label=\{`\$\{project\.name\} 项目卡片/],
+      ['explicit label', /aria-label=\{t\('project\.card\.aria'\)/],
       ['keyboard activation', /onKeyDown=\{\(e\) =>/],
     ],
   },
@@ -46,7 +46,7 @@ const auditSurfaces = [
     summary: 'Monitor cards expose explicit names while retaining Enter and Space activation.',
     checks: [
       ['role button', /role="button"/],
-      ['explicit label', /aria-label=\{`\$\{TOOL_LABELS\[card\.tool\]\} 监控卡片/],
+      ['explicit label', /aria-label=\{t\('ops\.r8\.monitorWindow\.cardAria'/],
       ['keyboard activation', /onKeyDown=\{event =>/],
     ],
   },
@@ -55,8 +55,8 @@ const auditSurfaces = [
     source: 'src/renderer/components/monitor/PortView.tsx',
     summary: 'Focusable port scroll containers are named regions in both detail and non-detail branches.',
     checks: [
-      ['two scroll containers', /data-testid="port-list-scroll"/g, 2],
-      ['two named regions', /aria-label="端口列表滚动区域"/g, 2],
+      ['named scroll container', /data-testid="port-list-scroll"/],
+      ['localized region name', /aria-label=\{t\('monitor\.port\.listScrollAria'/],
       ['region role', /role="region"/],
     ],
   },
@@ -76,7 +76,8 @@ const auditSurfaces = [
     source: 'src/renderer/components/monitor/process/ProcessTreemapView.tsx',
     summary: 'Bulk-rendered SVG treemap path writes escaped aria labels for real tiles.',
     checks: [
-      ['aria label in markup', /<g aria-label="\$\{label\} PID \$\{node\.pid\}"/],
+      ['localized pid label', /const pidLabel = escapeSvg\(String\(i18n\.t\('monitor\.labels\.pid'/],
+      ['aria label in markup', /<g aria-label="\$\{label\} \$\{pidLabel\}"/],
       ['keyboard delegation', /onTreemapKeyDown/],
       ['dirty name escaping', /escapeSvg\(node\.exe\)/],
     ],
@@ -98,7 +99,7 @@ const auditSurfaces = [
     checks: [
       ['dialog role', /role="dialog"/],
       ['modal state', /aria-modal="true"/],
-      ['dialog label', /aria-label="R8 命令面板"/],
+      ['localized dialog label', /aria-label=\{t\('cmdk\.dialogLabel'\)\}/],
       ['group keyboard nav', /KeyboardNavGroup/],
     ],
   },

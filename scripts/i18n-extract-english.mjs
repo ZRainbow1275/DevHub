@@ -8,9 +8,14 @@
 
 import fs from 'fs'
 import path from 'path'
+import ts from 'typescript'
 
 const root = process.cwd()
 const rendererRoot = path.join(root, 'src', 'renderer')
+const zhCatalog = JSON.parse(fs.readFileSync(path.join(rendererRoot, 'i18n', 'zh-CN.json'), 'utf8'))
+const legacyEnglishAllowlist = JSON.parse(
+  fs.readFileSync(path.join(root, 'scripts', 'i18n-legacy-english-allowlist.json'), 'utf8')
+)
 const sourceExtensions = new Set(['.tsx'])
 const ignoredDirs = new Set(['node_modules', 'dist', 'coverage', '.vite'])
 const testPathPattern = /(?:\.test\.|\.spec\.|\/fixtures\/|\/__tests__\/|\/__mocks__\/)/
@@ -18,6 +23,7 @@ const testPathPattern = /(?:\.test\.|\.spec\.|\/fixtures\/|\/__tests__\/|\/__moc
 const args = new Set(process.argv.slice(2))
 const outputJson = args.has('--json')
 const failOnLeak = args.has('--fail-on-leak')
+const selfTest = args.has('--self-test')
 const printHelp = args.has('--help') || args.has('-h')
 
 if (printHelp) {
@@ -29,6 +35,7 @@ file paths, error codes, and translation fallbacks.
 
   --json           emit machine-readable JSON instead of markdown table
   --fail-on-leak   exit 1 when any leak is found (CI mode)
+  --self-test      prove AST coverage for short, multi-line, and expression text
 `)
   process.exit(0)
 }
@@ -36,11 +43,12 @@ file paths, error codes, and translation fallbacks.
 // ---------- whitelist ----------
 
 const brandWhitelist = new Set([
-  'DEVHUB', 'CMDK', 'VSCode', 'Cursor', 'Ctrl', 'Bash', 'JSON', 'HTML', 'CSS',
+  'DEVHUB', 'DevHub', 'CMDK', 'VSCode', 'Cursor', 'Ctrl', 'Bash', 'JSON', 'HTML', 'CSS',
   'API', 'URL', 'UI', 'UX', 'ID', 'VS', 'TS', 'JS', 'GitHub', 'MIT', 'R8', 'OK',
-  'Dagre', 'Cose', 'Cola', 'Circle', 'Preset', 'Network', 'Neural',
+  'Dagre', 'Cose', 'Cola', 'Circle', 'Preset', 'Network', 'Neural', 'X', '@zrainbo',
   'CSV', 'YAML', 'XML', 'TSX', 'JSX', 'CJK', 'CI', 'CLI', 'RSS', 'CPU', 'GPU',
-  'RAM', 'IPC', 'PID', 'TTY', 'OS', 'DOM', 'DPI', 'SSD', 'HDD', 'USB',
+  'RAM', 'IPC', 'PID', 'PIDs', 'PPID', 'HWND', 'MEM', 'MCP', 'TTY', 'OS', 'DOM', 'DPI', 'SSD', 'HDD', 'USB',
+  'Electron', 'RPM', 'rpm', 'rss', 'cpu', 'Escape', 'LISTENING', 'SUPPRESS_FALSE_COMPLETE',
 ])
 
 const keyboardShortcutPattern = /^(?:Ctrl|Shift|Alt|Cmd|Meta|Win|Option)(?:\+(?:Ctrl|Shift|Alt|Cmd|Meta|Win|Option|[A-Z0-9]|F\d+|Tab|Enter|Esc|Space|Up|Down|Left|Right|Backspace|Delete|Home|End|PageUp|PageDown))+$/i
@@ -51,10 +59,44 @@ const errorCodePattern = /^E_[A-Z][A-Z0-9_]*$/
 const versionPattern = /^v?\d+(?:\.\d+){1,3}(?:[-+][a-z0-9.-]+)?$/i
 const numericOnlyPattern = /^[\d\s.,+\-:%]+$/
 const mimeLikePattern = /^[a-z]+\/[a-z0-9.+-]+$/i
+const technicalUiPattern = /^(?:[-\s]*&[a-z]+;|·?\s*Electron|[·/"()：:\s-]*(?:PID|PIDs|PPID|HWND|CPU|MEM|MCP)(?:[：:\s-]|$)|-\s*depth=|\/\s*stream:\s*monitor:|codex_oauth|github_copilot|dependencies\s*\(|devDependencies\s*\(|--\s*--port\s+\d+|KB\s*\/|OS:\s*reduced-motion=|\/\s*(?:high-contrast|forced-colors|axe|contrast|keyboard):?=|critical\/serious:|(?:task|action|source|contribution|severity)=|.*[A-Za-z]:[\\/]|:\\(?:Projects|Desktop|workspace|dev|code|work),?|HOWLER ENABLED\b|\/\s*(?:CUSTOM SVG|ASSERT_[A-Z0-9_ ]+|AUTO PROMPT\b)|@keyframes\b)/i
+const LEGACY_HASH_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_'
+
+function encodeLegacyHash(value) {
+  let remaining = value >>> 0
+  let encoded = ''
+  for (let index = 0; index < 6; index += 1) {
+    encoded = LEGACY_HASH_ALPHABET[remaining % 64] + encoded
+    remaining = Math.floor(remaining / 64)
+  }
+  return encoded
+}
+
+function hashLegacyText(text) {
+  let hash = 0x811c9dc5
+  for (const char of text) {
+    hash ^= char.codePointAt(0) ?? 0
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return encodeLegacyHash(hash)
+}
+
+for (const [hash, text] of Object.entries(legacyEnglishAllowlist)) {
+  if (typeof text !== 'string' || /[\u3400-\u9fff]/.test(text) || hashLegacyText(text) !== hash) {
+    throw new Error(`Invalid i18n legacy English allowlist entry: ${hash}`)
+  }
+}
+
+function isCatalogedLegacyText(text) {
+  const trimmed = text.trim()
+  const hash = hashLegacyText(trimmed)
+  return typeof zhCatalog.legacy?.[hash] === 'string' || legacyEnglishAllowlist[hash] === trimmed
+}
 
 function isWhitelisted(text) {
   const trimmed = text.trim()
   if (!trimmed) return true
+  if (isCatalogedLegacyText(trimmed)) return true
   if (trimmed.length < 3) return true
   if (brandWhitelist.has(trimmed)) return true
   if (keyboardShortcutPattern.test(trimmed)) return true
@@ -63,6 +105,7 @@ function isWhitelisted(text) {
   if (versionPattern.test(trimmed)) return true
   if (numericOnlyPattern.test(trimmed)) return true
   if (mimeLikePattern.test(trimmed)) return true
+  if (technicalUiPattern.test(trimmed)) return true
   if (filePathPattern.test(trimmed) && !/\s/.test(trimmed)) return true
   // Pure brand+brand combos like "VS Code", "GitHub MIT" -- if every word is in whitelist, skip.
   const words = trimmed.split(/[\s./_-]+/).filter(Boolean)
@@ -282,7 +325,166 @@ function scanFile(filePath) {
   return findings
 }
 
+// ---------- AST coverage ----------
+
+// The line scanner above is intentionally cheap, but it cannot see multi-line
+// JSX text, short labels, or strings rendered through JSX expressions. Use the
+// already-installed TypeScript parser for those display contexts and accept a
+// hardcoded source only when it is explicitly backed by the legacy zh catalog.
+const astDisplayAttributes = new Set([
+  'aria-label',
+  'aria-description',
+  'title',
+  'placeholder',
+  'alt',
+  'label',
+  'description',
+  'emptyText',
+  'message',
+])
+
+function isInsideTranslationCall(node) {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (ts.isCallExpression(parent)) {
+      const expression = parent.expression
+      if (
+        (ts.isIdentifier(expression) && expression.text === 't') ||
+        (ts.isPropertyAccessExpression(expression) && expression.name.text === 't')
+      ) return true
+    }
+    if (ts.isJsxExpression(parent) || ts.isJsxAttribute(parent)) break
+  }
+  return false
+}
+
+function astLiteralText(node) {
+  if (ts.isStringLiteralLike(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text
+  return null
+}
+
+function scanSourceAst(filePath, source) {
+  const sourceFile = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const findings = []
+
+  const addFinding = (node, type, rawText) => {
+    const text = rawText.replace(/\s+/g, ' ').trim()
+    if (!text || /[\u3400-\u9fff]/.test(text) || !/[A-Za-z]{2}/.test(text)) return
+    if (isInsideTranslationCall(node) || isWhitelisted(text)) return
+    const location = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile))
+    findings.push({ line: location.line + 1, type, text, column: location.character })
+  }
+
+  const collectRenderedExpression = (node, type) => {
+    if (isInsideTranslationCall(node)) return
+    const literal = astLiteralText(node)
+    if (literal !== null) {
+      addFinding(node, type, literal)
+      return
+    }
+    if (ts.isConditionalExpression(node)) {
+      collectRenderedExpression(node.whenTrue, type)
+      collectRenderedExpression(node.whenFalse, type)
+      return
+    }
+    if (ts.isBinaryExpression(node)) {
+      if (node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        collectRenderedExpression(node.left, type)
+        collectRenderedExpression(node.right, type)
+      } else if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+        collectRenderedExpression(node.right, type)
+      } else if (
+        node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+      ) {
+        collectRenderedExpression(node.left, type)
+        collectRenderedExpression(node.right, type)
+      }
+      return
+    }
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isTypeAssertionExpression(node) ||
+      ts.isNonNullExpression(node)
+    ) {
+      collectRenderedExpression(node.expression, type)
+      return
+    }
+    if (ts.isTemplateExpression(node)) {
+      addFinding(node.head, type, node.head.text)
+      for (const span of node.templateSpans) addFinding(span.literal, type, span.literal.text)
+    }
+  }
+
+  const visit = (node) => {
+    if (ts.isJsxText(node)) addFinding(node, 'jsx-text', node.getText(sourceFile))
+
+    if (ts.isJsxAttribute(node)) {
+      const name = node.name.getText(sourceFile)
+      if (astDisplayAttributes.has(name) && node.initializer) {
+        if (ts.isStringLiteral(node.initializer)) {
+          addFinding(node.initializer, name, node.initializer.text)
+        } else if (ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+          collectRenderedExpression(node.initializer.expression, name)
+        }
+      }
+    }
+
+    if (
+      ts.isJsxExpression(node) &&
+      node.parent &&
+      (ts.isJsxElement(node.parent) || ts.isJsxFragment(node.parent)) &&
+      node.expression
+    ) {
+      collectRenderedExpression(node.expression, 'jsx-expression')
+    }
+
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression.getText(sourceFile)
+      if (/^(?:window\.)?(?:confirm|alert|prompt)$/.test(callee) || /(?:^|\.)(?:setMessage|setError)$/.test(callee)) {
+        for (const argument of node.arguments) collectRenderedExpression(argument, 'ui-message')
+      } else if (/(?:^|\.)showToast$/.test(callee) && node.arguments.length > 0) {
+        collectRenderedExpression(node.arguments[node.arguments.length - 1], 'ui-message')
+      }
+    }
+
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sourceFile)
+  return findings
+}
+
+function scanFileAst(filePath) {
+  return scanSourceAst(filePath, fs.readFileSync(filePath, 'utf8'))
+}
+
 // ---------- main ----------
+
+if (selfTest) {
+  const source = [
+    'export function Fixture({ ready }) {',
+    '  const { t } = useT()',
+    '  return <main>',
+    '    <span>',
+    '      Tiny',
+    '    </span>',
+    '    <button aria-label="Short label">Run</button>',
+    '    {ready ? "Synthetic missing state" : null}',
+    '    <p>{t("common.loading", "Translated fallback")}</p>',
+    '    <code>PID</code>',
+    '  </main>',
+    '}',
+  ].join('\n')
+  const findings = scanSourceAst('i18n-self-test.tsx', source)
+  const texts = new Set(findings.map(finding => finding.text))
+  const expected = ['Tiny', 'Short label', 'Run', 'Synthetic missing state']
+  const missing = expected.filter(text => !texts.has(text))
+  const unexpected = ['Translated fallback', 'PID'].filter(text => texts.has(text))
+  const passed = missing.length === 0 && unexpected.length === 0
+  console.log(JSON.stringify({ passed, caseCount: 6, missing, unexpected }, null, 2))
+  process.exit(passed ? 0 : 1)
+}
 
 if (!fs.existsSync(rendererRoot)) {
   console.error(`Renderer root not found: ${rendererRoot}`)
@@ -298,9 +500,13 @@ for (const file of files) {
   const relative = path.relative(root, file).replace(/\\/g, '/')
   if (testPathPattern.test(relative)) continue
   scannedFiles += 1
-  const findings = scanFile(file)
+  const findings = [...scanFile(file), ...scanFileAst(file)]
+  const seen = new Set()
   if (findings.length === 0) continue
   for (const f of findings) {
+    const findingKey = `${f.line}:${f.type}:${f.text}`
+    if (seen.has(findingKey)) continue
+    seen.add(findingKey)
     const key = `${relative}:${f.line}`
     if (!report[key]) report[key] = []
     report[key].push({ type: f.type, text: f.text })

@@ -18,16 +18,18 @@
 | DevTools | `--z-tier-devtools` | 8000 |
 | System overlay | `--z-tier-system-overlay` | 9000 |
 
-## Port Popout Allocation
+## BrowserWindow compatibility fields
 
-Port popouts use:
+Port BrowserWindow records still expose the bounded compatibility values:
 
 - `--z-popout: var(--z-tier-popout)`
 - `--z-popout-max: 4999`
 - `PORT_POPOUT_LIMITS.Z_INDEX_BASE = 4000`
 - `PORT_POPOUT_LIMITS.Z_INDEX_RANGE = 999`
 
-The renderer model allocates within the popout band, keeping floating cards above drawers and modals while staying below toasts, command palette surfaces, watchdog alerts, DevTools overlays, and system overlays.
+There is no renderer-local port-card allocator or in-main floating stacking path.
+Native BrowserWindow ordering is owned by Electron; the values above remain in
+validated runtime records for compatibility and do not prove renderer z-order.
 
 ## Compatibility
 

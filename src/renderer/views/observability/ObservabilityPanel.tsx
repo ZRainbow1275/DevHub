@@ -6,6 +6,7 @@ import type {
 } from '@shared/schemas/r8-runtime'
 import { MetricChart } from './MetricChart'
 import { TimeCursor } from './TimeCursor'
+import { useT } from '../../hooks/useT'
 
 const METRIC_ORDER: MetricKind[] = [
   'ipc-rpm',
@@ -85,6 +86,7 @@ export function ObservabilityPanel({
   snapshot,
   subscribe
 }: ObservabilityPanelProps) {
+  const { t } = useT()
   const [cursorTs, setCursorTs] = useState<number | null>(null)
   const [streamCount, setStreamCount] = useState(0)
 
@@ -117,7 +119,7 @@ export function ObservabilityPanel({
   if (!snapshot) {
     return (
       <section className="border border-surface-700 bg-surface-900/80 p-4 radius-md" data-testid="observability-panel-empty">
-        <div className="text-sm text-text-muted">Waiting for local observability snapshot.</div>
+        <div className="text-sm text-text-muted">{t('observability.waiting', 'Waiting for local observability snapshot.')}</div>
       </section>
     )
   }
@@ -126,8 +128,8 @@ export function ObservabilityPanel({
     <section className="space-y-4" data-testid="observability-panel">
       <div className="grid grid-cols-2 gap-3">
         <div className="border border-surface-700 bg-surface-900/80 p-3 radius-md">
-          <div className="text-xs uppercase tracking-[0.24em] text-text-muted">Health</div>
-          <div className={`text-xl font-semibold mt-1 ${snapshot.health.overall === 'healthy' ? 'text-success' : snapshot.health.overall === 'degraded' ? 'text-amber-300' : 'text-error'}`}>
+          <div className="text-xs uppercase tracking-[0.24em] text-text-muted">{t('observability.health', 'Health')}</div>
+          <div className={`text-xl font-semibold mt-1 ${snapshot.health.overall === 'healthy' ? 'text-success' : snapshot.health.overall === 'degraded' ? 'text-warning' : 'text-error'}`}>
             {snapshot.health.overall}
           </div>
           <div className="text-xs text-text-muted mt-2">
@@ -135,13 +137,13 @@ export function ObservabilityPanel({
           </div>
         </div>
         <div className="border border-surface-700 bg-surface-900/80 p-3 radius-md">
-          <div className="text-xs uppercase tracking-[0.24em] text-text-muted">Counters</div>
+          <div className="text-xs uppercase tracking-[0.24em] text-text-muted">{t('observability.counters', 'Counters')}</div>
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-text-secondary mt-2">
             <span>IPC {snapshot.globalCounters.totalIpcRequests}</span>
             <span>Rejected {snapshot.globalCounters.totalRateLimited}</span>
-            <span>Notify {snapshot.globalCounters.totalNotifications}</span>
+            <span>{t('observability.notifications')} {snapshot.globalCounters.totalNotifications}</span>
             <span>Violations {snapshot.globalCounters.totalAssertionViolations}</span>
-            <span>Instances {snapshot.globalCounters.activeInstances}</span>
+            <span>{t('observability.instances')} {snapshot.globalCounters.activeInstances}</span>
             <span>Stream {streamCount}</span>
           </div>
         </div>

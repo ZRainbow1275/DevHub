@@ -12,15 +12,22 @@ import {
 import { parseDashboardWidgetConfig } from './dashboard-widget-config'
 
 describe('R8.B dashboard model', () => {
-  it('creates a responsive default layout with eight real widget ids', () => {
+  it('creates a responsive default layout with nine real widget ids including recent work', () => {
     const layout = createDashboardLayout()
 
-    expect(layout.layouts.md).toHaveLength(8)
+    expect(layout.layouts.md).toHaveLength(9)
     expect(layout.layouts.md.map(item => item.widgetId)).toEqual(DEFAULT_WIDGET_IDS)
     for (const breakpoint of DASHBOARD_BREAKPOINTS) {
       expect(layout.layouts[breakpoint].length).toBeGreaterThanOrEqual(6)
       expect(layout.cols[breakpoint]).toBeGreaterThan(0)
     }
+    for (const breakpoint of ['xs', 'sm', 'md'] as const) {
+      expect(layout.layouts[breakpoint].every(item => item.x === 0 && item.w === layout.cols[breakpoint])).toBe(true)
+      expect(layout.layouts[breakpoint]
+        .filter(item => ['process-summary', 'port-summary', 'window-summary', 'ai-task-queue', 'notifications'].includes(item.widgetId))
+        .every(item => item.h >= 5)).toBe(true)
+    }
+    expect(layout.layouts.lg.some(item => item.x > 0)).toBe(true)
   })
 
   it('merges react-grid-layout positions without losing widget identity', () => {

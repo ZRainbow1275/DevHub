@@ -32,8 +32,8 @@ node ./scripts/verify-density-motion-contract.mjs --print-markdown
 | Density | card min | row height | grid gap | project list row | project card min | project card width |
 | --- | --- | --- | --- | --- | --- | --- |
 | compact | 52px | 32px | 8px | 64px | 56px | 220px |
-| standard | 72px | 40px | 12px | 120px | 80px | 240px |
-| comfortable | 100px | 52px | 20px | 144px | 116px | 260px |
+| standard | 72px | 40px | 12px | 144px | 80px | 240px |
+| comfortable | 100px | 52px | 20px | 168px | 116px | 260px |
 
 ## Motion Token Table
 

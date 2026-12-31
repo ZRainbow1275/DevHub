@@ -165,7 +165,7 @@ describe('SettingsDialog data ownership panel', () => {
       </LocaleProvider>
     )
 
-    fireEvent.click(await screen.findByRole('button', { name: /数据\s+OWNERSHIP/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /数据.*数据归属/ }))
 
     await screen.findByTestId('data-ownership-panel')
     await screen.findByText('User skills')

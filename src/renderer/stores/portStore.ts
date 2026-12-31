@@ -1,33 +1,13 @@
 import { create } from 'zustand'
-import {
-  DEFAULT_SETTINGS,
-  type PortPopoutSettings,
-  type PortPopoutTriggerSettings
-} from '@shared/types'
 import { PortInfo, PortFocusData, COMMON_DEV_PORTS } from '@shared/types-extended'
-import { PORT_POPOUT_LIMITS, type PortPopout } from '../components/popout/port-popout-model'
+import { createPortDetailTargetKey, type PortDetailTarget } from '@shared/schemas/r8-runtime'
+
+const MAX_PORT_DETAIL_ENTRIES = 64
 
 interface PortConflict {
   port: number
   resolved: boolean
   timestamp: Date
-}
-
-type PortPopoutTriggerName = keyof PortPopoutTriggerSettings
-type PortPopoutLayoutPresets = Record<string, PortPopout[]>
-
-interface PortPopoutSettingsInput {
-  triggerEnabled?: Partial<PortPopoutTriggerSettings>
-  hoverDelayMs?: number
-  dragThresholdPx?: number
-}
-
-interface PortPopoutSliceState {
-  popouts: PortPopout[]
-  triggerEnabled: PortPopoutTriggerSettings
-  hoverDelayMs: number
-  dragThresholdPx: number
-  layoutPresets: PortPopoutLayoutPresets
 }
 
 interface PortState {
@@ -36,119 +16,95 @@ interface PortState {
   isScanning: boolean
   lastScanTime: Date | null
   selectedPort: number | null
-  popouts: PortPopout[]
-  triggerEnabled: PortPopoutTriggerSettings
-  hoverDelayMs: number
-  dragThresholdPx: number
-  layoutPresets: PortPopoutLayoutPresets
-
+  selectedPortTarget: PortDetailTarget | null
+  selectedPortHint: PortInfo | null
+  selectionRevision: number
   // Actions
   setPorts: (ports: PortInfo[]) => void
   setScanning: (scanning: boolean) => void
   selectPort: (port: number | null) => void
+  selectPortHint: (port: PortInfo | null) => void
+  selectPortTarget: (target: PortDetailTarget | null) => void
+  applySelectionSnapshot: (target: PortDetailTarget | null, revision: number) => boolean
   addConflict: (port: number) => void
   resolveConflict: (port: number) => void
-  removePort: (port: number) => void
+  removePort: (target: PortDetailTarget) => void
 
-  // Port detail cache (port number -> PortFocusData)
-  portDetails: Map<number, PortFocusData>
-  updatePortDetail: (port: number, detail: PortFocusData) => void
-
-  // R8.B Port popout slice
-  setPopouts: (popouts: PortPopout[]) => void
-  updatePopouts: (updater: (current: PortPopout[]) => PortPopout[]) => void
-  resetPopoutSlice: () => void
-  setPopoutSettings: (settings: PortPopoutSettingsInput | PortPopoutSettings | null | undefined) => void
-  setPopoutTriggerEnabled: (trigger: PortPopoutTriggerName, enabled: boolean) => void
-  setPopoutTiming: (timing: Pick<PortPopoutSettingsInput, 'hoverDelayMs' | 'dragThresholdPx'>) => void
-  savePopoutLayoutPreset: (name: string, popouts?: PortPopout[]) => boolean
-  applyPopoutLayoutPreset: (name: string) => boolean
-  deletePopoutLayoutPreset: (name: string) => void
+  // Port detail cache (exact target tuple -> newest revision/data)
+  portDetails: Map<string, { data: PortFocusData; revision: number }>
+  updatePortDetail: (target: PortDetailTarget, detail: PortFocusData, revision: number) => PortFocusData
 
   // Computed
   getPortByNumber: (port: number) => PortInfo | undefined
   getCommonPorts: () => PortInfo[]
   getActiveConflicts: () => PortConflict[]
   isPortInUse: (port: number) => boolean
-  getPopoutById: (id: string) => PortPopout | undefined
-  getOpenPopoutCount: () => number
 }
 
-const DEFAULT_PORT_POPOUT_SETTINGS = DEFAULT_SETTINGS.window.portPopout
-const POPOUT_LAYOUT_PRESET_NAME_MAX_LENGTH = 80
+function isCompleteAvailability(state: PortFocusData['availability']['process']['state']): boolean {
+  return state === 'ready' || state === 'empty'
+}
 
-function cloneTriggerEnabled(triggerEnabled: PortPopoutTriggerSettings): PortPopoutTriggerSettings {
+function isCurrentSectionNewer(
+  current: PortFocusData['availability']['process'],
+  next: PortFocusData['availability']['process']
+): boolean {
+  return current.observedAt > next.observedAt
+}
+
+function invalidatesExactPortIdentity(data: PortFocusData): boolean {
+  const reasons = Object.values(data.availability).map(section => section.unavailableReason)
+  return reasons.some(reason => reason === 'port-target-missing'
+    || reason === 'port-target-reused'
+    || reason === 'process-generation-changed')
+}
+
+export function mergePortFocusData(
+  current: PortFocusData,
+  next: PortFocusData,
+  preferNextAvailability = false
+): PortFocusData {
+  const clearInvalidIdentity = preferNextAvailability && invalidatesExactPortIdentity(next)
+  const keepProcessAvailability = !preferNextAvailability
+    && isCurrentSectionNewer(current.availability.process, next.availability.process)
+  const keepSiblingAvailability = !preferNextAvailability
+    && isCurrentSectionNewer(current.availability.siblingPorts, next.availability.siblingPorts)
+  const keepConnectionAvailability = !preferNextAvailability
+    && isCurrentSectionNewer(current.availability.connections, next.availability.connections)
+  const keepChildrenAvailability = !preferNextAvailability
+    && isCurrentSectionNewer(current.availability.processChildren, next.availability.processChildren)
+  const keepProcessBody = !clearInvalidIdentity && (keepProcessAvailability
+    || (!isCompleteAvailability(next.availability.process.state) && next.process === null && current.process !== null)
+  )
+  const keepSiblingBody = !clearInvalidIdentity && (keepSiblingAvailability
+    || (!isCompleteAvailability(next.availability.siblingPorts.state) && next.siblingPorts.length === 0 && current.siblingPorts.length > 0)
+  )
+  const keepConnectionBody = !clearInvalidIdentity && (keepConnectionAvailability
+    || (!isCompleteAvailability(next.availability.connections.state) && next.connections.length === 0 && current.connections.length > 0)
+  )
+  const keepChildrenBody = !clearInvalidIdentity && (keepChildrenAvailability
+    || (!isCompleteAvailability(next.availability.processChildren.state) && next.processChildren.length === 0 && current.processChildren.length > 0)
+  )
   return {
-    hover: triggerEnabled.hover,
-    click: triggerEnabled.click,
-    drag: triggerEnabled.drag,
-    contextMenu: triggerEnabled.contextMenu
-  }
-}
-
-function clonePortPopouts(popouts: readonly PortPopout[]): PortPopout[] {
-  return popouts.map(popout => ({
-    ...popout,
-    port: { ...popout.port },
-    position: { ...popout.position },
-    size: { ...popout.size },
-    syncPolicy: { ...popout.syncPolicy }
-  }))
-}
-
-function limitPortPopouts(popouts: readonly PortPopout[]): PortPopout[] {
-  return clonePortPopouts(popouts).slice(0, PORT_POPOUT_LIMITS.MAX_TOTAL)
-}
-
-function clampInteger(value: number | undefined, min: number, max: number, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
-  return Math.min(max, Math.max(min, Math.round(value)))
-}
-
-function normalizePopoutLayoutPresetName(name: string): string {
-  return name.trim().slice(0, POPOUT_LAYOUT_PRESET_NAME_MAX_LENGTH)
-}
-
-function createDefaultPopoutSliceState(): PortPopoutSliceState {
-  return {
-    popouts: [],
-    triggerEnabled: cloneTriggerEnabled(DEFAULT_PORT_POPOUT_SETTINGS.triggerEnabled),
-    hoverDelayMs: DEFAULT_PORT_POPOUT_SETTINGS.hoverDelayMs,
-    dragThresholdPx: DEFAULT_PORT_POPOUT_SETTINGS.dragThresholdPx,
-    layoutPresets: {}
-  }
-}
-
-function mergePopoutSettings(
-  current: PortPopoutSliceState,
-  settings: PortPopoutSettingsInput | PortPopoutSettings | null | undefined
-): Pick<PortPopoutSliceState, 'triggerEnabled' | 'hoverDelayMs' | 'dragThresholdPx'> {
-  const triggerEnabled = settings?.triggerEnabled ?? {}
-
-  return {
-    triggerEnabled: {
-      hover: triggerEnabled.hover ?? current.triggerEnabled.hover,
-      click: triggerEnabled.click ?? current.triggerEnabled.click,
-      drag: triggerEnabled.drag ?? current.triggerEnabled.drag,
-      contextMenu: triggerEnabled.contextMenu ?? current.triggerEnabled.contextMenu
+    port: {
+      ...current.port,
+      ...next.port,
+      processName: next.port.processName || current.port.processName,
+      foreignAddress: next.port.foreignAddress || current.port.foreignAddress,
+      projectId: next.port.projectId || current.port.projectId,
+      source: next.port.source || current.port.source
     },
-    hoverDelayMs: clampInteger(
-      settings?.hoverDelayMs,
-      200,
-      3000,
-      current.hoverDelayMs
-    ),
-    dragThresholdPx: clampInteger(
-      settings?.dragThresholdPx,
-      4,
-      32,
-      current.dragThresholdPx
-    )
+    process: keepProcessBody ? current.process : next.process,
+    siblingPorts: keepSiblingBody ? current.siblingPorts : next.siblingPorts,
+    connections: keepConnectionBody ? current.connections : next.connections,
+    processChildren: keepChildrenBody ? current.processChildren : next.processChildren,
+    availability: {
+      process: keepProcessAvailability ? current.availability.process : next.availability.process,
+      siblingPorts: keepSiblingAvailability ? current.availability.siblingPorts : next.availability.siblingPorts,
+      connections: keepConnectionAvailability ? current.availability.connections : next.availability.connections,
+      processChildren: keepChildrenAvailability ? current.availability.processChildren : next.availability.processChildren
+    }
   }
-}
-
-export function getDefaultPortPopoutSliceState(): PortPopoutSliceState {
-  return createDefaultPopoutSliceState()
 }
 
 export const usePortStore = create<PortState>((set, get) => ({
@@ -157,18 +113,72 @@ export const usePortStore = create<PortState>((set, get) => ({
   isScanning: false,
   lastScanTime: null,
   selectedPort: null,
-  ...createDefaultPopoutSliceState(),
+  selectedPortTarget: null,
+  selectedPortHint: null,
+  selectionRevision: 0,
   portDetails: new Map(),
 
   setPorts: (ports) =>
-    set({
-      ports,
-      lastScanTime: new Date()
-    }),
+    set((state) => state.ports === ports
+      ? state
+      : {
+          ports,
+          lastScanTime: new Date()
+        }),
 
   setScanning: (isScanning) => set({ isScanning }),
 
-  selectPort: (selectedPort) => set({ selectedPort }),
+  selectPort: (selectedPort) => set((state) => {
+    if (
+      state.selectedPort === selectedPort
+      && state.selectedPortTarget === null
+      && state.selectedPortHint === null
+    ) return state
+    return {
+      selectedPort,
+      selectedPortTarget: null,
+      selectedPortHint: null,
+      selectionRevision: state.selectionRevision + 1
+    }
+  }),
+
+  selectPortHint: (selectedPortHint) => set((state) => {
+    if (selectedPortHint === null && state.selectedPortHint === null) return state
+    return {
+      selectedPort: selectedPortHint?.port ?? null,
+      selectedPortTarget: null,
+      selectedPortHint: selectedPortHint ? { ...selectedPortHint } : null,
+      selectionRevision: state.selectionRevision + 1
+    }
+  }),
+
+  selectPortTarget: (selectedPortTarget) => set((state) => {
+    const currentKey = state.selectedPortTarget ? createPortDetailTargetKey(state.selectedPortTarget) : null
+    const nextKey = selectedPortTarget ? createPortDetailTargetKey(selectedPortTarget) : null
+    if (currentKey === nextKey && state.selectedPortHint === null) return state
+    return {
+      selectedPort: selectedPortTarget?.port ?? null,
+      selectedPortTarget,
+      selectedPortHint: null,
+      selectionRevision: state.selectionRevision + 1
+    }
+  }),
+
+  applySelectionSnapshot: (selectedPortTarget, selectionRevision) => {
+    const current = get()
+    if (current.selectionRevision > selectionRevision) return false
+    const currentKey = current.selectedPortTarget ? createPortDetailTargetKey(current.selectedPortTarget) : null
+    const nextKey = selectedPortTarget ? createPortDetailTargetKey(selectedPortTarget) : null
+    if (current.selectionRevision === selectionRevision && currentKey !== nextKey) return false
+    if (currentKey === nextKey && current.selectionRevision === selectionRevision) return true
+    set({
+      selectedPort: selectedPortTarget?.port ?? null,
+      selectedPortTarget,
+      selectedPortHint: null,
+      selectionRevision
+    })
+    return true
+  },
 
   addConflict: (port) =>
     set((state) => ({
@@ -185,77 +195,59 @@ export const usePortStore = create<PortState>((set, get) => ({
       )
     })),
 
-  removePort: (port) =>
-    set((state) => ({
-      ports: state.ports.filter((p) => p.port !== port),
-      selectedPort: state.selectedPort === port ? null : state.selectedPort
-    })),
-
-  updatePortDetail: (port, detail) =>
+  removePort: (target) =>
     set((state) => {
-      const next = new Map(state.portDetails)
-      next.set(port, detail)
-      return { portDetails: next }
+      const targetKey = createPortDetailTargetKey(target)
+      const selectedMatches = state.selectedPortTarget !== null
+        && createPortDetailTargetKey(state.selectedPortTarget) === targetKey
+      const hintMatches = state.selectedPortHint !== null
+        && state.selectedPortHint.port === target.port
+        && state.selectedPortHint.protocol === target.protocol
+        && state.selectedPortHint.localAddress === target.localAddress
+        && (target.owner.kind === 'ownerless'
+          ? state.selectedPortHint.pid <= 0
+          : state.selectedPortHint.pid === target.owner.pid)
+      const selectionMatches = selectedMatches || hintMatches
+      const portDetails = new Map(state.portDetails)
+      portDetails.delete(targetKey)
+      return {
+        ports: state.ports.filter((port) => !(
+          port.port === target.port
+          && port.protocol === target.protocol
+          && port.localAddress === target.localAddress
+          && (target.owner.kind === 'ownerless' ? port.pid <= 0 : port.pid === target.owner.pid)
+        )),
+        selectedPort: selectionMatches ? null : state.selectedPort,
+        selectedPortTarget: selectedMatches ? null : state.selectedPortTarget,
+        selectedPortHint: hintMatches ? null : state.selectedPortHint,
+        selectionRevision: selectionMatches ? state.selectionRevision + 1 : state.selectionRevision,
+        portDetails
+      }
     }),
 
-  setPopouts: (popouts) => set({ popouts: limitPortPopouts(popouts) }),
-
-  updatePopouts: (updater) =>
-    set((state) => ({
-      popouts: limitPortPopouts(updater(state.popouts))
-    })),
-
-  resetPopoutSlice: () => set(createDefaultPopoutSliceState()),
-
-  setPopoutSettings: (settings) =>
-    set((state) => mergePopoutSettings(state, settings)),
-
-  setPopoutTriggerEnabled: (trigger, enabled) =>
-    set((state) => ({
-      triggerEnabled: {
-        ...state.triggerEnabled,
-        [trigger]: enabled
-      }
-    })),
-
-  setPopoutTiming: (timing) =>
-    set((state) => ({
-      hoverDelayMs: clampInteger(timing.hoverDelayMs, 200, 3000, state.hoverDelayMs),
-      dragThresholdPx: clampInteger(timing.dragThresholdPx, 4, 32, state.dragThresholdPx)
-    })),
-
-  savePopoutLayoutPreset: (name, popouts) => {
-    const normalizedName = normalizePopoutLayoutPresetName(name)
-    if (!normalizedName) return false
-
-    set((state) => ({
-      layoutPresets: {
-        ...state.layoutPresets,
-        [normalizedName]: limitPortPopouts(popouts ?? state.popouts)
-      }
-    }))
-
-    return true
-  },
-
-  applyPopoutLayoutPreset: (name) => {
-    const normalizedName = normalizePopoutLayoutPresetName(name)
-    const preset = get().layoutPresets[normalizedName]
-    if (!preset) return false
-
-    set({ popouts: limitPortPopouts(preset) })
-    return true
-  },
-
-  deletePopoutLayoutPreset: (name) => {
-    const normalizedName = normalizePopoutLayoutPresetName(name)
-    if (!normalizedName) return
-
+  updatePortDetail: (target, detail, revision) => {
+    let effective = detail
     set((state) => {
-      const layoutPresets = { ...state.layoutPresets }
-      delete layoutPresets[normalizedName]
-      return { layoutPresets }
+      const key = createPortDetailTargetKey(target)
+      const current = state.portDetails.get(key)
+      if (current && current.revision > revision) {
+        effective = current.data
+        return state
+      }
+      if (current) effective = mergePortFocusData(current.data, detail, revision > current.revision)
+      const next = new Map(state.portDetails)
+      next.delete(key)
+      next.set(key, { data: effective, revision })
+      const selectedKey = state.selectedPortTarget
+        ? createPortDetailTargetKey(state.selectedPortTarget)
+        : null
+      for (const candidate of next.keys()) {
+        if (next.size <= MAX_PORT_DETAIL_ENTRIES) break
+        if (candidate !== key && candidate !== selectedKey) next.delete(candidate)
+      }
+      return { portDetails: next }
     })
+    return effective
   },
 
   getPortByNumber: (port) => {
@@ -272,15 +264,5 @@ export const usePortStore = create<PortState>((set, get) => ({
     return get().conflicts.filter((c) => !c.resolved)
   },
 
-  isPortInUse: (port) => {
-    return get().ports.some((p) => p.port === port)
-  },
-
-  getPopoutById: (id) => {
-    return get().popouts.find((popout) => popout.id === id)
-  },
-
-  getOpenPopoutCount: () => {
-    return get().popouts.length
-  }
+  isPortInUse: (port) => get().ports.some((p) => p.port === port)
 }))

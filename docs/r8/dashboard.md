@@ -27,11 +27,11 @@ The default dashboard contains eight lazy-loaded widgets. All widgets read curre
 
 | Widget | Source | Purpose |
 |---|---|---|
-| `process-summary` | `useScannerStore.processes` and `systemSummary` | Process count and top CPU rows |
-| `port-summary` | `useScannerStore.ports` and `systemSummary` | Active port count and protocol grouping |
+| `process-summary` | `useScannerStore` and `useSystemMetrics` (summary scope) | Process count, system CPU, and process CPU sorted with measured values first |
+| `port-summary` | `useScannerStore.ports` and port scanner status | Listening endpoints, counted once per protocol and local address (including port), grouped by protocol |
 | `window-summary` | `useScannerStore.windows` and `systemSummary` | Window count, visible count, visible window rows |
 | `ai-task-queue` | `useScannerStore.aiTasks` and `systemSummary` | Active AI task count and tool grouping |
-| `system-resource` | `useScannerStore.summary` | CPU and memory usage bars |
+| `system-resource` | `useSystemMetrics` (summary scope) | System CPU and memory usage bars |
 | `notifications` | `window.devhub.r8.status.aggregate()` | Notification count and warning/danger badges |
 | `topology-mini` | scanner process/port/window joins | Lightweight node and edge overview |
 | `treemap-mini` | `useScannerStore.processes` | CPU/RSS weighted process ranking |

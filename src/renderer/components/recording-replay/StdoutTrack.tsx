@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { RecordingEvent } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 import { formatDuration } from './Timeline'
 
 interface StdoutTrackProps {
@@ -10,6 +11,7 @@ interface StdoutTrackProps {
 }
 
 export function StdoutTrack({ cursorTs, events, startedAtAbsTs }: StdoutTrackProps) {
+  const { t } = useT()
   const parentRef = useRef<HTMLDivElement | null>(null)
   const rows = events
     .filter((event): event is Extract<RecordingEvent, { kind: 'stdout' }> => event.kind === 'stdout' && event.ts <= cursorTs)
@@ -28,11 +30,11 @@ export function StdoutTrack({ cursorTs, events, startedAtAbsTs }: StdoutTrackPro
   return (
     <section className="border border-surface-800 bg-surface-950 p-3 radius-md" data-testid="stdout-track-section">
       <div className="mb-2 flex items-center justify-between text-xs uppercase tracking-wider text-accent">
-        <span>stdout</span>
+        <span>{t('replay.labels.stdout', 'stdout')}</span>
         <span data-testid="stdout-cursor-ts">{cursorTs}</span>
       </div>
       <div className="h-56 overflow-y-auto bg-black/50 p-2 font-mono text-xs text-text-primary radius-sm" data-testid="stdout-track" ref={parentRef}>
-        {rows.length === 0 ? <div className="text-text-muted">等待 stdout 事件</div> : (
+        {rows.length === 0 ? <div className="text-text-muted">{t('replay.emptyStdout', 'Waiting for stdout events')}</div> : (
           <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}>
             {rowVirtualizer.getVirtualItems().map(virtualRow => {
               const event = rows[virtualRow.index]

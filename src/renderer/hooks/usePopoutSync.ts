@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { DEFAULT_PORT_POPOUT_SYNC_POLICY, type PortPopoutSyncPolicy } from '@shared/types'
 import {
-  PortPopoutViewSyncStateSchema,
-  type PortPopoutViewSyncState
-} from '@shared/types-extended'
+  portDetailViewSyncStateSchema,
+  type PortDetailViewSyncState
+} from '@shared/schemas/r8-runtime'
 
 const PORT_POPOUT_SYNC_MESSAGE_KEY = 'port-view-state'
 const PORT_POPOUT_SYNC_DEBOUNCE_MS = 120
@@ -43,14 +43,15 @@ function canReceive(policy: PortPopoutSyncPolicy, localWindowId: string, sourceW
 }
 
 function applyPolicyToState(
-  current: PortPopoutViewSyncState,
-  incoming: PortPopoutViewSyncState,
+  current: PortDetailViewSyncState,
+  incoming: PortDetailViewSyncState,
   policy: PortPopoutSyncPolicy
-): PortPopoutViewSyncState {
+): PortDetailViewSyncState {
   if (policy.direction === 'isolated') return current
 
   return {
-    selectedPort: policy.selection ? incoming.selectedPort : current.selectedPort,
+    selectedPortTarget: policy.selection ? incoming.selectedPortTarget : current.selectedPortTarget,
+    selectionRevision: policy.selection ? incoming.selectionRevision : current.selectionRevision,
     filter: policy.filters ? incoming.filter : current.filter,
     searchPort: policy.search ? incoming.searchPort : current.searchPort,
     viewMode: policy.sort ? incoming.viewMode : current.viewMode
@@ -58,8 +59,8 @@ function applyPolicyToState(
 }
 
 interface UsePopoutSyncArgs {
-  state: PortPopoutViewSyncState
-  onStateChange: (state: PortPopoutViewSyncState) => void
+  state: PortDetailViewSyncState
+  onStateChange: (state: PortDetailViewSyncState) => void
   policy?: PortPopoutSyncPolicy | null
   debounceMs?: number
 }
@@ -101,7 +102,7 @@ export function usePopoutSync({
       if (message.type !== 'sync' || message.key !== PORT_POPOUT_SYNC_MESSAGE_KEY) return
       if (message.windowId === windowId) return
 
-      const parsed = PortPopoutViewSyncStateSchema.safeParse(message.value)
+      const parsed = portDetailViewSyncStateSchema.safeParse(message.value)
       if (!parsed.success) return
       if (!canReceive(latestPolicyRef.current, windowId, message.windowId)) return
 
@@ -136,7 +137,7 @@ export function usePopoutSync({
         windowId,
         type: 'sync',
         key: PORT_POPOUT_SYNC_MESSAGE_KEY,
-        value: PortPopoutViewSyncStateSchema.parse(state)
+        value: portDetailViewSyncStateSchema.parse(state)
       }).catch(() => undefined)
     }, debounceMs)
 

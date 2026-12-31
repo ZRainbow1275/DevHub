@@ -1,6 +1,8 @@
 import { memo } from 'react'
 import type { ReactNode } from 'react'
 import type { ProcessBatchAction } from '@shared/schemas/r8-runtime'
+import type { TranslationKey } from '../../../i18n/keys'
+import { useT } from '../../../hooks/useT'
 import {
   AlertIcon,
   CheckIcon,
@@ -11,7 +13,6 @@ import {
   ProcessIcon,
   TagIcon
 } from '../../icons'
-import { PROCESS_BATCH_ACTION_LABELS } from './processBatchModel'
 
 interface ProcessBatchToolbarProps {
   selectedCount: number
@@ -32,6 +33,15 @@ const ACTIONS: Array<{ action: ProcessBatchAction; icon: ReactNode; danger?: boo
   { action: 'export-diag', icon: <FolderIcon size={14} /> }
 ]
 
+const ACTION_LABEL_KEYS: Record<ProcessBatchAction, TranslationKey> = {
+  kill: 'monitor.process.batch.actions.kill',
+  focus: 'monitor.process.batch.actions.focus',
+  'inject-text': 'monitor.process.batch.actions.inject-text',
+  tag: 'monitor.process.batch.actions.tag',
+  'add-watchdog': 'monitor.process.batch.actions.add-watchdog',
+  'export-diag': 'monitor.process.batch.actions.export-diag'
+}
+
 export const ProcessBatchToolbar = memo(function ProcessBatchToolbar({
   selectedCount,
   totalCount,
@@ -41,6 +51,7 @@ export const ProcessBatchToolbar = memo(function ProcessBatchToolbar({
   onSelectAll,
   onClearSelection
 }: ProcessBatchToolbarProps) {
+  const { t } = useT()
   const hasSelection = selectedCount > 0
 
   return (
@@ -51,10 +62,12 @@ export const ProcessBatchToolbar = memo(function ProcessBatchToolbar({
     >
       <div className="flex items-center gap-2 whitespace-nowrap text-xs font-bold uppercase tracking-wider text-accent">
         <ProcessIcon size={14} />
-        批量进程
+        {t('monitor.process.batch.title')}
       </div>
       <span data-testid="process-selection-counter" className="whitespace-nowrap text-[11px] text-text-muted">
-        已选 {selectedCount} / {totalCount}
+        {t('monitor.process.batch.selected')
+          .replace('{{selected}}', String(selectedCount))
+          .replace('{{total}}', String(totalCount))}
       </span>
       <button
         data-testid="process-batch-select-all"
@@ -64,7 +77,7 @@ export const ProcessBatchToolbar = memo(function ProcessBatchToolbar({
         className="btn-secondary flex items-center gap-1 whitespace-nowrap px-2 py-1 text-[11px]"
       >
         <CheckIcon size={12} />
-        全选当前过滤
+        {t('monitor.process.batch.selectAll')}
       </button>
       <button
         data-testid="process-batch-clear"
@@ -73,7 +86,7 @@ export const ProcessBatchToolbar = memo(function ProcessBatchToolbar({
         disabled={disabled || !hasSelection}
         className="btn-secondary whitespace-nowrap px-2 py-1 text-[11px]"
       >
-        清除选择
+        {t('monitor.process.batch.clear')}
       </button>
       <div className="flex flex-nowrap items-center gap-2 overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
         {ACTIONS.map(({ action, icon, danger }) => {
@@ -86,7 +99,7 @@ export const ProcessBatchToolbar = memo(function ProcessBatchToolbar({
               type="button"
               onClick={() => onAction(action)}
               disabled={isDisabled}
-              title={disabledReason ?? PROCESS_BATCH_ACTION_LABELS[action]}
+              title={disabledReason ?? t(ACTION_LABEL_KEYS[action])}
               className={`flex items-center gap-1.5 border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors radius-sm ${
                 danger
                   ? 'border-error/40 bg-error/10 text-error hover:bg-error/20'
@@ -94,7 +107,7 @@ export const ProcessBatchToolbar = memo(function ProcessBatchToolbar({
               } ${isDisabled ? 'cursor-not-allowed opacity-45 hover:border-surface-700 hover:text-text-secondary' : ''}`}
             >
               {icon}
-              {PROCESS_BATCH_ACTION_LABELS[action]}
+              {t(ACTION_LABEL_KEYS[action])}
             </button>
           )
         })}

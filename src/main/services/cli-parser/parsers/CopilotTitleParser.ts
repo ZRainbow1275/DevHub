@@ -40,12 +40,10 @@ function eventPhase(phase: TitlePatternRule['phase']): CliOutputEvent['phase'] {
 function eventType(phase: TitlePatternRule['phase']): CliOutputEvent['eventType'] {
   if (phase === 'completed') return 'completion'
   if (phase === 'idle') return 'unknown'
-  return 'progress'
+  return 'phase_marker'
 }
 
 function progress(phase: TitlePatternRule['phase']): number | null {
-  if (phase === 'thinking') return 0.25
-  if (phase === 'editing' || phase === 'running') return 0.55
   if (phase === 'completed') return 1
   return null
 }

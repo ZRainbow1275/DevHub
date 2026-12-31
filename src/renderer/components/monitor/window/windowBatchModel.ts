@@ -8,6 +8,7 @@ import {
   type WindowBatchRequest,
   type WindowBatchResult
 } from '@shared/schemas/r8-runtime'
+import i18n from '../../../i18n'
 
 interface SuccessLike {
   success: boolean
@@ -141,6 +142,17 @@ export async function runSequentialWindowBatch(
 }
 
 export function summarizeWindowBatchProgress(progress: WindowBatchProgress, actionLabel: string): string {
-  if (progress.failed === 0) return `${actionLabel}完成：${progress.completed}/${progress.total}`
-  return `${actionLabel}部分失败：成功 ${progress.completed - progress.failed}/${progress.total}，失败 ${progress.failed}`
+  if (progress.failed === 0) {
+    return String(i18n.t('monitor.window.batch.progressComplete', {
+      action: actionLabel,
+      completed: progress.completed,
+      total: progress.total,
+    }))
+  }
+  return String(i18n.t('monitor.window.batch.progressPartial', {
+    action: actionLabel,
+    succeeded: progress.completed - progress.failed,
+    total: progress.total,
+    failed: progress.failed,
+  }))
 }

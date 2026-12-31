@@ -8,6 +8,7 @@ import {
   processBatchJobRequestSchema,
   processBatchProgressSchema,
   processBatchResultSchema,
+  processBatchRequestSchema,
   processBatchStartResponseSchema,
   processBatchTagArgsSchema,
   processBatchUndoResponseSchema,
@@ -27,7 +28,10 @@ export type ProcessBatchWatchdogTool = 'codex' | 'claude' | 'gemini' | 'cursor' 
 export type ProcessBatchScanner = {
   getAll: (options?: { refresh?: boolean }) => Promise<ProcessInfo[]>
   lookupProcessByPid: (pid: number) => Promise<ProcessInfo | null>
-  killProcess: (pid: number, force?: boolean) => Promise<boolean>
+  killExactProcess: (
+    target: { pid: number; processStartedAt: number },
+    options?: { force?: boolean; tree?: boolean }
+  ) => Promise<boolean>
 }
 
 export type ProcessBatchWindowManager = {
@@ -41,6 +45,7 @@ export type ProcessBatchRuntimeService = {
   registerWatchdogInstance: (input: {
     instanceId: string
     pid: number
+    processStartedAt: number
     tool: ProcessBatchWatchdogTool
     alias?: string
     mode?: 'lenient' | 'strict'
@@ -58,6 +63,8 @@ interface ProcessBatchExecutorOptions {
   windowManager?: ProcessBatchWindowManager
   runtimeService?: ProcessBatchRuntimeService
   now?: () => number
+  jobRetentionMs?: number
+  maxRetainedJobs?: number
 }
 
 interface ProcessBatchTagUndoSnapshot {
@@ -77,9 +84,11 @@ interface ProcessBatchJob {
   completedAt: number | null
   undoDeadlineAt: number | null
   publishTimer: ReturnType<typeof setTimeout> | null
+  cleanupTimer: ReturnType<typeof setTimeout> | null
   lastPublishedAt: number
   undoablePids: Set<number>
   previousTags: Map<number, ProcessBatchTagUndoSnapshot>
+  publish: ProgressPublisher
 }
 
 interface ServiceResultLike {
@@ -149,6 +158,8 @@ export class ProcessBatchExecutor {
   private readonly jobs = new Map<string, ProcessBatchJob>()
   private readonly now: () => number
   private readonly injectTextService: InjectTextService | null
+  private readonly jobRetentionMs: number
+  private readonly maxRetainedJobs: number
 
   constructor(
     private readonly scanner: ProcessBatchScanner,
@@ -157,17 +168,20 @@ export class ProcessBatchExecutor {
   ) {
     this.now = options.now ?? (() => Date.now())
     this.injectTextService = options.windowManager ? new InjectTextService(options.windowManager) : null
+    this.jobRetentionMs = Math.max(0, options.jobRetentionMs ?? PROCESS_BATCH_LIMITS.JOB_RETENTION_MS)
+    this.maxRetainedJobs = Math.max(1, options.maxRetainedJobs ?? PROCESS_BATCH_LIMITS.MAX_RETAINED_JOBS)
   }
 
-  run(request: ProcessBatchRequest): ProcessBatchStartResponse {
-    this.assertConfirmation(request)
+  run(request: ProcessBatchRequest, publish: ProgressPublisher = this.publish): ProcessBatchStartResponse {
+    const validatedRequest = processBatchRequestSchema.parse(request)
+    this.assertConfirmation(validatedRequest)
 
     const jobId = randomUUID()
     const job: ProcessBatchJob = {
       jobId,
-      request,
-      queue: new PQueue({ concurrency: request.action === 'focus' ? 1 : PROCESS_BATCH_LIMITS.PARALLEL }),
-      pendingPids: new Set(request.pids),
+      request: validatedRequest,
+      queue: new PQueue({ concurrency: validatedRequest.action === 'focus' ? 1 : PROCESS_BATCH_LIMITS.PARALLEL }),
+      pendingPids: new Set(validatedRequest.pids),
       results: [],
       cancelled: false,
       completed: false,
@@ -175,15 +189,18 @@ export class ProcessBatchExecutor {
       completedAt: null,
       undoDeadlineAt: null,
       publishTimer: null,
+      cleanupTimer: null,
       lastPublishedAt: 0,
       undoablePids: new Set(),
-      previousTags: new Map()
+      previousTags: new Map(),
+      publish
     }
 
     this.jobs.set(jobId, job)
+    this.pruneRetainedJobs()
     this.publishProgress(job, 'running', true)
 
-    for (const pid of request.pids) {
+    for (const pid of validatedRequest.pids) {
       void job.queue.add(() => this.runOne(job, pid))
     }
 
@@ -212,7 +229,9 @@ export class ProcessBatchExecutor {
         error: 'E_CANCELLED: batch job was cancelled before this PID started'
       }))
     }
-    this.publishProgress(job, 'cancelled', true)
+    // Keep cancellation non-terminal until every in-flight action has settled. This prevents a
+    // terminal snapshot from claiming completion while a dangerous action is still running.
+    this.publishProgress(job, 'running', true)
     return processBatchCancelResponseSchema.parse({ jobId: request.jobId, cancelled: true, skipped: pending.length })
   }
 
@@ -294,23 +313,30 @@ export class ProcessBatchExecutor {
 
   dispose(): void {
     for (const job of this.jobs.values()) {
+      job.cancelled = true
       job.queue.clear()
       if (job.publishTimer) {
         clearTimeout(job.publishTimer)
+        job.publishTimer = null
       }
+      if (job.cleanupTimer) {
+        clearTimeout(job.cleanupTimer)
+        job.cleanupTimer = null
+      }
+      job.publish = () => undefined
     }
     this.jobs.clear()
   }
 
   private assertConfirmation(request: ProcessBatchRequest): void {
-    if (request.confirmed) return
+    if (request.confirmed && (request.action !== 'kill' || request.confirmedBy)) return
     if (request.action === 'inject-text') {
       throw new ProcessBatchExecutionError('E_NEEDS_CONFIRM', 'inject-text requires explicit confirmation')
     }
     if (request.action === 'add-watchdog') {
       throw new ProcessBatchExecutionError('E_NEEDS_CONFIRM', 'add-watchdog requires explicit confirmation')
     }
-    if (request.action === 'kill' && request.pids.length > PROCESS_BATCH_LIMITS.CONFIRM_THRESHOLD_KILL) {
+    if (request.action === 'kill') {
       throw new ProcessBatchExecutionError('E_NEEDS_CONFIRM', `killing ${request.pids.length} processes requires explicit confirmation`)
     }
   }
@@ -323,7 +349,7 @@ export class ProcessBatchExecutor {
         status: 'skipped',
         error: 'E_CANCELLED: batch job was cancelled'
       }))
-      this.publishProgress(job, 'cancelled')
+      this.publishProgress(job, 'running')
       return
     }
 
@@ -347,21 +373,22 @@ export class ProcessBatchExecutor {
         error: error instanceof Error ? error.message : 'unknown error'
       }))
     }
-    this.publishProgress(job, job.cancelled ? 'cancelled' : 'running')
+    this.publishProgress(job, 'running')
   }
 
   private async performProcessAction(job: ProcessBatchJob, pid: number): Promise<unknown> {
+    if (job.cancelled) return skipped('E_CANCELLED: batch job was cancelled before this PID started')
     switch (job.request.action) {
       case 'kill':
-        return this.performKillAction(pid)
+        return this.performKillAction(job, pid)
       case 'focus':
-        return this.performFocusAction(job.request, pid)
+        return this.performFocusAction(job, pid)
       case 'inject-text':
-        return this.performInjectAction(job.request, pid)
+        return this.performInjectAction(job, pid)
       case 'tag':
         return this.performTagAction(job, pid)
       case 'add-watchdog':
-        return this.performWatchdogAction(job.request, pid)
+        return this.performWatchdogAction(job, pid)
       case 'export-diag':
         return this.performDiagnosticExport(pid)
       default:
@@ -369,7 +396,8 @@ export class ProcessBatchExecutor {
     }
   }
 
-  private async performKillAction(pid: number): Promise<ServiceResult<{ killed: boolean; pid: number }>> {
+  private async performKillAction(job: ProcessBatchJob, pid: number): Promise<ServiceResult<{ killed: boolean; pid: number }>> {
+    const request = job.request
     if (pid < PROCESS_BATCH_LIMITS.SYSTEM_PID_THRESHOLD) {
       return serviceFailure(`E_PROTECTED_PID: PID ${pid} is below ${PROCESS_BATCH_LIMITS.SYSTEM_PID_THRESHOLD} and is not eligible for batch kill`)
     }
@@ -382,23 +410,33 @@ export class ProcessBatchExecutor {
       return serviceFailure(`E_PROTECTED_PROCESS: ${processInfo.name} is protected`)
     }
 
-    const killed = await this.scanner.killProcess(pid)
+    const target = request.targets?.find(candidate => candidate.pid === pid)
+    if (!target) return serviceFailure(`E_STALE: exact process generation is missing for PID ${pid}`)
+    if (processInfo.startTimeReal !== undefined && processInfo.startTimeReal !== target.processStartedAt) {
+      return serviceFailure(`E_STALE: process generation changed for PID ${pid}`)
+    }
+    if (job.cancelled) return serviceFailure(`E_CANCELLED: batch job was cancelled before PID ${pid} was terminated`)
+    const killed = await this.scanner.killExactProcess(target, { force: false })
     return killed
       ? { success: true, data: { killed: true, pid } }
       : serviceFailure(`E_KILL_FAILED: process scanner could not terminate PID ${pid}`)
   }
 
-  private async performFocusAction(request: ProcessBatchRequest, pid: number): Promise<unknown> {
+  private async performFocusAction(job: ProcessBatchJob, pid: number): Promise<unknown> {
+    const request = job.request
     const targetWindow = await this.findWindowForPid(pid, request.args)
     if (!targetWindow) return skipped(`E_WINDOW_NOT_FOUND: no visible window for PID ${pid}`)
+    if (job.cancelled) return skipped(`E_CANCELLED: batch job was cancelled before PID ${pid} was focused`)
     return this.options.windowManager?.focusWindow(targetWindow.hwnd) ?? serviceFailure('E_WINDOW_MANAGER_UNAVAILABLE: focus requires WindowManager')
   }
 
-  private async performInjectAction(request: ProcessBatchRequest, pid: number): Promise<unknown> {
+  private async performInjectAction(job: ProcessBatchJob, pid: number): Promise<unknown> {
+    const request = job.request
     const text = extractStringArg(request.args, 'text')
     if (!text) return serviceFailure('E_VALIDATION: inject-text requires args.text')
     const targetWindow = await this.findWindowForPid(pid, request.args)
     if (!targetWindow) return skipped(`E_WINDOW_NOT_FOUND: no visible window for PID ${pid}`)
+    if (job.cancelled) return serviceFailure(`E_CANCELLED: batch job was cancelled before PID ${pid} received text`)
     return this.injectTextService?.execute({
       hwnd: targetWindow.hwnd,
       args: { ...request.args, text },
@@ -413,6 +451,7 @@ export class ProcessBatchExecutor {
     const args = processBatchTagArgsSchema.parse(job.request.args)
     const processInfo = await this.resolveProcessInfo(pid)
     if (!processInfo) return skipped(`E_NOT_FOUND: PID ${pid} is not present in the latest process scan`)
+    if (job.cancelled) return skipped(`E_CANCELLED: batch job was cancelled before PID ${pid} was tagged`)
 
     const previousTag = tagStore.get(processInfo.name, processInfo.workingDir)
     const tag = tagStore.set({
@@ -427,21 +466,30 @@ export class ProcessBatchExecutor {
     return { success: true, data: tag }
   }
 
-  private async performWatchdogAction(request: ProcessBatchRequest, pid: number): Promise<unknown> {
+  private async performWatchdogAction(job: ProcessBatchJob, pid: number): Promise<unknown> {
+    const request = job.request
     const runtimeService = this.options.runtimeService
     if (!runtimeService) return serviceFailure('E_WATCHDOG_UNAVAILABLE: runtime watchdog service is not registered')
 
     const processInfo = await this.resolveProcessInfo(pid)
     if (!processInfo) return skipped(`E_NOT_FOUND: PID ${pid} is not present in the latest process scan`)
 
+    const target = request.targets?.find(candidate => candidate.pid === pid)
+    if (!target) return serviceFailure(`E_STALE: exact process generation is missing for PID ${pid}`)
+    if (processInfo.startTimeReal === undefined || processInfo.startTimeReal !== target.processStartedAt) {
+      return serviceFailure(`E_STALE: process generation changed for PID ${pid}`)
+    }
+
     const tool = inferWatchdogTool(processInfo, request.args)
     if (!tool) return serviceFailure(`E_UNSUPPORTED_TOOL: cannot infer watchdog tool for PID ${pid}; pass args.tool`)
+    if (job.cancelled) return serviceFailure(`E_CANCELLED: batch job was cancelled before PID ${pid} watchdog registration`)
 
     const mode = request.args.mode === 'strict' || request.args.mode === 'lenient' ? request.args.mode : undefined
     const actionPolicy = typeof request.args.actionPolicy === 'string' ? request.args.actionPolicy : undefined
     const instance = runtimeService.registerWatchdogInstance({
       instanceId: `process-${pid}`,
       pid,
+      processStartedAt: target.processStartedAt,
       tool,
       alias: processInfo.name,
       mode,
@@ -571,12 +619,69 @@ export class ProcessBatchExecutor {
 
   private completeJob(job: ProcessBatchJob): void {
     if (job.completed) return
+    for (const pid of job.pendingPids) {
+      this.recordResult(job, processBatchResultSchema.parse({
+        pid,
+        status: 'skipped',
+        error: 'E_CANCELLED: batch job ended before this PID started'
+      }))
+    }
+    job.pendingPids.clear()
     job.completed = true
     job.completedAt = this.now()
     if (job.undoablePids.size > 0) {
       job.undoDeadlineAt = job.completedAt + PROCESS_BATCH_LIMITS.UNDO_WINDOW_MS
     }
     this.publishProgress(job, job.cancelled ? 'cancelled' : 'completed', true)
+    this.scheduleJobCleanup(job)
+    this.pruneRetainedJobs()
+  }
+
+  private scheduleJobCleanup(job: ProcessBatchJob): void {
+    if (job.cleanupTimer) clearTimeout(job.cleanupTimer)
+    const completedAt = job.completedAt
+    if (completedAt === null) return
+    const undoDeadlineAt = job.undoDeadlineAt ?? completedAt
+    const expiresAt = Math.max(completedAt + this.jobRetentionMs, undoDeadlineAt)
+    job.cleanupTimer = setTimeout(() => {
+      job.cleanupTimer = null
+      this.expireJob(job)
+    }, Math.max(0, expiresAt - this.now()))
+    this.unrefTimer(job.cleanupTimer)
+  }
+
+  private expireJob(job: ProcessBatchJob): void {
+    if (this.jobs.get(job.jobId) !== job) return
+    if (!this.isJobExpired(job, this.now())) {
+      this.scheduleJobCleanup(job)
+      return
+    }
+    this.jobs.delete(job.jobId)
+    this.pruneRetainedJobs()
+  }
+
+  private pruneRetainedJobs(): void {
+    if (this.jobs.size <= this.maxRetainedJobs) return
+    const now = this.now()
+    const expired = [...this.jobs.values()]
+      .filter(job => this.isJobExpired(job, now))
+      .sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0))
+    for (const job of expired) {
+      if (this.jobs.size <= this.maxRetainedJobs) break
+      this.expireJob(job)
+    }
+  }
+
+  private isJobExpired(job: ProcessBatchJob, now: number): boolean {
+    if (!job.completed || job.completedAt === null) return false
+    const undoDeadlineAt = job.undoDeadlineAt ?? job.completedAt
+    return now >= Math.max(job.completedAt + this.jobRetentionMs, undoDeadlineAt)
+  }
+
+  private unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+      timer.unref()
+    }
   }
 
   private publishProgress(job: ProcessBatchJob, state: ProcessBatchProgress['state'], force = false): void {
@@ -589,14 +694,14 @@ export class ProcessBatchExecutor {
     const elapsed = now - job.lastPublishedAt
     if (force || elapsed >= PROCESS_BATCH_LIMITS.PROGRESS_PUSH_INTERVAL_MS) {
       job.lastPublishedAt = now
-      this.publish(this.buildProgress(job, state))
+      job.publish(this.buildProgress(job, state))
       return
     }
 
     job.publishTimer = setTimeout(() => {
       job.publishTimer = null
       job.lastPublishedAt = this.now()
-      this.publish(this.buildProgress(job, state))
+      job.publish(this.buildProgress(job, state))
     }, PROCESS_BATCH_LIMITS.PROGRESS_PUSH_INTERVAL_MS - elapsed)
   }
 

@@ -4,13 +4,18 @@ import { initNotificationService, getNotificationService, NotificationService } 
 import { guardProtoPollution, validateObject } from '../utils/validation'
 import { withRateLimit, RATE_LIMITS } from '../utils/rateLimiter'
 import { getPortScanner } from './processHandlers'
+import { getCurrentLocale } from './i18nHandlers'
+import type { NotifyEmitResponse } from '@shared/schemas/notification'
 
 const NOTIFICATION_CONFIG_ALLOWED_FIELDS = ['enabled', 'types', 'sound', 'persistent']
 
 let notificationService: NotificationService | null = null
 
-export function setupNotificationHandlers(mainWindow: BrowserWindow): void {
-  notificationService = initNotificationService(mainWindow)
+export function setupNotificationHandlers(
+  mainWindow: BrowserWindow,
+  emitUnified?: (input: unknown) => Promise<NotifyEmitResponse>
+): void {
+  notificationService = initNotificationService(mainWindow, emitUnified, { getLocale: getCurrentLocale })
 
   ipcMain.handle(IPC_CHANNELS_EXT.NOTIFICATION_GET_CONFIG, withRateLimit(
     IPC_CHANNELS_EXT.NOTIFICATION_GET_CONFIG, RATE_LIMITS.QUERY,

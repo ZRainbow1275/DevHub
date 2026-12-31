@@ -1,1 +1,72 @@
 packages: []
+
+# pnpm 10 install-script allowlist. pnpm 11 uses the equivalent allowBuilds map below.
+onlyBuiltDependencies:
+  - better-sqlite3
+  - electron
+  - esbuild
+  - extract-file-icon
+  - koffi
+  - node-pty
+  - node-window-manager
+  - sharp
+  - sqlite3
+  - win32-displayconfig
+  - wmi-client
+
+ignoredBuiltDependencies:
+  - electron-winstaller
+
+allowBuilds:
+  better-sqlite3: true
+  electron: true
+  electron-winstaller: false
+  esbuild: true
+  extract-file-icon: true
+  koffi: true
+  node-pty: true
+  node-window-manager: true
+  sharp: true
+  sqlite3: true
+  win32-displayconfig: true
+  wmi-client: true
+
+overrides:
+  '@babel/core@7.28.6': 7.29.7
+  '@xmldom/xmldom@0.8.11': 0.8.13
+  ajv@6.12.6: 6.14.0
+  ajv@8.20.0>fast-uri: 3.1.5
+  better-queue@3.8.12>uuid: 11.1.1
+  brace-expansion@1.1.12: 1.1.13
+  brace-expansion@2.0.2: 2.0.3
+  conf@10.2.0>ajv: 8.20.0
+  electron-builder-squirrel-windows: 26.15.3
+  esbuild@0.27.7: 0.28.1
+  flatted@3.3.3: 3.4.2
+  form-data@4.0.5: 4.0.6
+  gray-matter@4.0.3>js-yaml: 3.15.1
+  lodash@4.17.21: 4.18.1
+  minimatch@3.1.2: 3.1.4
+  minimatch@5.1.6: 5.1.8
+  minimatch@9.0.5: 9.0.7
+  monaco-editor@0.55.1>dompurify: 3.4.13
+  node-gyp@12.4.0>tar: 7.5.22
+  node-gyp@12.4.0>undici: 6.28.0
+  picomatch@2.3.1: 2.3.2
+  picomatch@4.0.3: 4.0.4
+  postcss@8.5.6: 8.5.10
+  rollup@4.55.1: 4.59.0
+  tar@7.5.15: 7.5.22
+  tmp@0.2.5: 0.2.7
+  tmp@0.2.6: 0.2.7
+  win32-displayconfig@0.1.0>node-gyp: 12.4.0
+
+patchedDependencies:
+  file-type@16.5.4: patches/file-type@16.5.4.patch
+  node-pty@1.1.0: patches/node-pty@1.1.0.patch
+  win32-displayconfig@0.1.0: patches/win32-displayconfig@0.1.0.patch
+
+auditConfig:
+  ignoreGhsas:
+    # The upstream fix is backported in patches/file-type@16.5.4.patch and executable-verified before audit.
+    - GHSA-5v7r-6r5c-r473

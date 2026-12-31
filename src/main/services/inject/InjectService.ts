@@ -14,7 +14,7 @@ import { InjectChunker } from './InjectChunker'
 import { InjectFailureClassifier } from './InjectFailureClassifier'
 import { InjectModeSelector } from './InjectModeSelector'
 import { FocusPollingGuard, type FocusPollingSession, type ForegroundWindowProvider } from './FocusPollingGuard'
-import { InjectModeRegistry, type ShimControlBridge } from './modes'
+import { InjectModeRegistry, type ConsoleInjectBridge, type ShimControlBridge } from './modes'
 import { InjectScenarioRegistry, type InjectScenarioBuildOptions, type InjectScenarioAction } from './scenarios'
 
 export interface InjectTargetResolution {
@@ -52,6 +52,9 @@ export interface InjectServiceOptions {
   foregroundWindowProvider?: ForegroundWindowProvider
   focusPollingIntervalMs?: number
   shimControlBridge?: ShimControlBridge
+  consoleBridge?: ConsoleInjectBridge
+  // source: 03-spec §5.3 — true when a SHIM is installed for the action's target alias (keeps pty).
+  shimInstalledForAction?: (action: InjectActionV2) => boolean
   screenshotBridge?: InjectScreenshotBridge
   chunkIntervalMs?: number
   now?: () => number
@@ -106,7 +109,8 @@ export class InjectService {
     if (target.whitelistGate && target.whitelistGate !== 'allowed') return this.failed(action, 'permission', 'E_INJECT_BLOCKED:' + target.whitelistGate, 'disabled', 0)
     if (target.strictModeGate === 'requires-explicit-confirm') return this.failed(action, 'permission', 'E_PERMISSION_DENIED:strict mode requires explicit confirmation', 'disabled', 0)
     const chunks = this.chunker.chunk(action.text)
-    const plan = this.selector.select(action)
+    const shimInstalled = this.options.shimInstalledForAction?.(action) ?? false
+    const plan = this.selector.select(action, { shimInstalled })
     const modes = [plan.mode, ...plan.fallback.filter(mode => mode !== plan.mode)].slice(0, 4)
     const startedAt = this.now()
     const screenshotBefore = await this.captureScreenshot(action, target.target, 'before')
@@ -117,7 +121,12 @@ export class InjectService {
     let lastError = 'E_RUNTIME:inject failed'
     for (const mode of modes) {
       attemptCount += 1
-      const focusSession = await this.focusPollingGuard.start(this.targetHwnd(target.target))
+      // ConsoleBridge/PTY write in the background and must not require the external terminal to own
+      // foreground focus while the user is typing in DevHub. Foreground-only modes keep the target HWND
+      // guard; background modes merely guard against a focus change during the write.
+      const focusSession = await this.focusPollingGuard.start(
+        mode === 'console-input' || mode === 'pty' ? null : this.targetHwnd(target.target)
+      )
       const focusStartError = focusSession.failureReason()
       if (focusStartError) {
         focusSession.stop()
@@ -129,7 +138,8 @@ export class InjectService {
         target: target.target,
         typeSendInputChunks: chunksToType => this.typeSendInputChunks(chunksToType, focusSession),
         shimControlBridge: this.options.shimControlBridge,
-        clipboardBridge: this.options.clipboardBridge
+        clipboardBridge: this.options.clipboardBridge,
+        consoleBridge: this.options.consoleBridge
       })
       const focusError = focusSession.failureReason()
       focusSession.stop()

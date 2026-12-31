@@ -1,5 +1,6 @@
 export { CodexParser } from './CodexParser'
 export { GeminiParser } from './GeminiParser'
+export { AntigravityParser } from './AntigravityParser'
 export { ClaudeParser } from './ClaudeParser'
 export { CursorTitleParser } from './CursorTitleParser'
 export { CopilotTitleParser } from './CopilotTitleParser'

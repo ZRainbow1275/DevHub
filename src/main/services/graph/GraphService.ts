@@ -3,6 +3,11 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Project } from '@shared/types'
 import type { AITask, PortInfo, ProcessInfo, ScannerCacheSnapshot, WindowInfo } from '@shared/types-extended'
+import {
+  parsePortTopologyScopeTargetId,
+  portMatchesTopologyTarget,
+  portTopologyTargetOwnerIsCurrent,
+} from '@shared/topology/scope'
 import { NetworkTopologyBuilder } from './NetworkTopologyBuilder'
 import {
   graphExportRequestSchema,
@@ -168,6 +173,12 @@ export class GraphService {
     const targets = new Set(slice.targetIds.map(String))
     const processIds = new Set<number>()
     const explicitProjectIds = new Set<string>()
+    const exactPortTargets = slice.scope === 'port'
+      ? slice.targetIds.map(parsePortTopologyScopeTargetId).filter(target => target !== null)
+      : []
+    const legacyPortTargets = slice.scope === 'port'
+      ? new Set(slice.targetIds.filter(targetId => parsePortTopologyScopeTargetId(targetId) === null).map(String))
+      : new Set<string>()
 
     if (slice.scope === 'process') {
       for (const id of targets) {
@@ -178,7 +189,11 @@ export class GraphService {
 
     if (slice.scope === 'port') {
       for (const port of data.ports) {
-        if (targets.has(String(port.port))) processIds.add(port.pid)
+        const exactMatch = exactPortTargets.some(target => (
+          portMatchesTopologyTarget(port, target)
+          && portTopologyTargetOwnerIsCurrent(target, data.processes)
+        ))
+        if ((exactMatch || legacyPortTargets.has(String(port.port))) && port.pid > 0) processIds.add(port.pid)
       }
     }
 
@@ -207,7 +222,13 @@ export class GraphService {
     }
 
     const processes = data.processes.filter(process => processIds.has(process.pid))
-    const ports = data.ports.filter(port => processIds.has(port.pid) || (slice.scope === 'port' && targets.has(String(port.port))))
+    const ports = data.ports.filter(port => processIds.has(port.pid) || (slice.scope === 'port' && (
+      legacyPortTargets.has(String(port.port))
+      || exactPortTargets.some(target => (
+        portMatchesTopologyTarget(port, target)
+        && portTopologyTargetOwnerIsCurrent(target, data.processes)
+      ))
+    )))
     const windows = data.windows.filter(windowInfo => processIds.has(windowInfo.pid) || (slice.scope === 'window' && targets.has(String(windowInfo.hwnd))))
     const projectIds = new Set<string>(explicitProjectIds)
     for (const process of processes) if (process.projectId) projectIds.add(process.projectId)

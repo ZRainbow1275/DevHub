@@ -3,7 +3,12 @@ import { I18nextProvider } from 'react-i18next'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { R8CommandPalette } from './R8CommandPalette'
 import i18n from '../../i18n'
-import { PORT_POPOUT_REQUEST_EVENT, type PortPopoutRequestDetail } from '../popout/port-popout-events'
+
+const LOCALIZED_COMMAND_TITLES = {
+  notifications: '打开通知抽屉',
+  processTree: '切到进程树视图',
+  themeConstructivism: '切换主题：构成主义指挥台'
+} as const
 
 describe('R8CommandPalette', () => {
   beforeEach(async () => {
@@ -57,7 +62,7 @@ describe('R8CommandPalette', () => {
 
     expect(await screen.findByTestId('command-palette')).toBeInTheDocument()
     expect(await screen.findByTestId('cmdk-group-navigation')).toBeInTheDocument()
-    expect(await screen.findByRole('listbox', { name: '跳转 commands' })).toBeInTheDocument()
+    expect(await screen.findByRole('listbox', { name: '跳转命令' })).toBeInTheDocument()
     expect(document.querySelector('[data-icon-token="lucide:Search"]')).toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
@@ -86,57 +91,6 @@ describe('R8CommandPalette', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
     await waitFor(() => expect(returnFocusButton).toHaveFocus())
     returnFocusButton.remove()
-  })
-
-  it('invokes the backend BrowserWindow popout command for `popout <port>` queries', async () => {
-    const onClose = vi.fn()
-    const received: PortPopoutRequestDetail[] = []
-    const listener = (event: Event) => {
-      received.push((event as CustomEvent<PortPopoutRequestDetail>).detail)
-    }
-    window.addEventListener(PORT_POPOUT_REQUEST_EVENT, listener)
-
-    renderPalette(onClose)
-
-    fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
-      target: { value: 'popout 3000' }
-    })
-
-    fireEvent.click(await screen.findByTestId('cmdk-port-popout-trigger'))
-
-    await waitFor(() => expect(window.devhub.r8.command.invoke).toHaveBeenCalledWith('popout.port', { port: 3000 }))
-    expect(received).toEqual([])
-    expect(onClose).toHaveBeenCalledTimes(1)
-
-    window.removeEventListener(PORT_POPOUT_REQUEST_EVENT, listener)
-  })
-
-  it('keeps the renderer port popout fallback when the backend command rejects', async () => {
-    vi.mocked(window.devhub.r8.command.invoke).mockImplementation(async (commandId: string) => {
-      if (commandId === 'popout.port') throw new Error('backend popout unavailable')
-      return { success: true, commandId }
-    })
-    const onClose = vi.fn()
-    const received: PortPopoutRequestDetail[] = []
-    const listener = (event: Event) => {
-      received.push((event as CustomEvent<PortPopoutRequestDetail>).detail)
-    }
-    window.addEventListener(PORT_POPOUT_REQUEST_EVENT, listener)
-
-    renderPalette(onClose)
-
-    fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
-      target: { value: 'popout 3001' }
-    })
-
-    fireEvent.click(await screen.findByTestId('cmdk-port-popout-trigger'))
-
-    await waitFor(() => expect(window.devhub.r8.command.invoke).toHaveBeenCalledWith('popout.port', { port: 3001 }))
-    await waitFor(() => expect(window.devhub.r8.command.invoke).toHaveBeenCalledWith('monitor.port'))
-    await waitFor(() => expect(received).toEqual([{ port: 3001, trigger: 'cmdk' }]))
-    expect(onClose).toHaveBeenCalledTimes(1)
-
-    window.removeEventListener(PORT_POPOUT_REQUEST_EVENT, listener)
   })
 
   it('shows persisted recent command history and invokes the selected command', async () => {
@@ -189,9 +143,9 @@ describe('R8CommandPalette', () => {
       { category: 'monitor', title: 'Open AI tasks' },
       { category: 'ai-action', title: 'Open AI task actions' },
       { category: 'port', title: 'Block public port' },
-      { category: 'process', title: 'View process tree' },
+      { category: 'process', title: LOCALIZED_COMMAND_TITLES.processTree },
       { category: 'window', title: 'Focus active window' },
-      { category: 'settings', title: '切换主题：Constructivism Command' }
+      { category: 'settings', title: LOCALIZED_COMMAND_TITLES.themeConstructivism }
     ] as const
 
     for (const sourceGroup of sourceGroups) {
@@ -204,31 +158,31 @@ describe('R8CommandPalette', () => {
     {
       prefix: '>',
       label: '动作范围',
-      visible: ['打开通知 Drawer', 'Open AI log', 'Open AI tasks', 'Export diagnostics'],
-      hidden: ['Open AI task actions', 'Block public port', 'View process tree', 'Focus active window', '切换主题：Constructivism Command', 'Open settings']
+      visible: [LOCALIZED_COMMAND_TITLES.notifications, 'Open AI log', 'Open AI tasks', 'Export diagnostics'],
+      hidden: ['Open AI task actions', 'Block public port', LOCALIZED_COMMAND_TITLES.processTree, 'Focus active window', LOCALIZED_COMMAND_TITLES.themeConstructivism, 'Open settings']
     },
     {
       prefix: '@',
       label: 'AI 范围',
       visible: ['Open AI log', 'Open AI tasks', 'Open AI task actions'],
-      hidden: ['打开通知 Drawer', 'Export diagnostics', 'Block public port', 'View process tree', 'Focus active window', '切换主题：Constructivism Command', 'Open settings']
+      hidden: [LOCALIZED_COMMAND_TITLES.notifications, 'Export diagnostics', 'Block public port', LOCALIZED_COMMAND_TITLES.processTree, 'Focus active window', LOCALIZED_COMMAND_TITLES.themeConstructivism, 'Open settings']
     },
     {
       prefix: '#',
       label: '对象范围',
-      visible: ['Block public port', 'View process tree', 'Focus active window'],
-      hidden: ['打开通知 Drawer', 'Open AI log', 'Open AI tasks', 'Open AI task actions', 'Export diagnostics', '切换主题：Constructivism Command', 'Open settings']
+      visible: ['Block public port', LOCALIZED_COMMAND_TITLES.processTree, 'Focus active window'],
+      hidden: [LOCALIZED_COMMAND_TITLES.notifications, 'Open AI log', 'Open AI tasks', 'Open AI task actions', 'Export diagnostics', LOCALIZED_COMMAND_TITLES.themeConstructivism, 'Open settings']
     },
     {
       prefix: '!',
       label: '确认范围',
       visible: ['Block public port'],
-      hidden: ['打开通知 Drawer', 'Open AI log', 'Open AI tasks', 'Open AI task actions', 'Export diagnostics', 'View process tree', 'Focus active window', '切换主题：Constructivism Command', 'Open settings']
+      hidden: [LOCALIZED_COMMAND_TITLES.notifications, 'Open AI log', 'Open AI tasks', 'Open AI task actions', 'Export diagnostics', LOCALIZED_COMMAND_TITLES.processTree, 'Focus active window', LOCALIZED_COMMAND_TITLES.themeConstructivism, 'Open settings']
     }
   ])('filters command categories with the $prefix scope prefix', async ({ prefix, label, visible, hidden }) => {
     const onClose = vi.fn()
     renderPalette(onClose)
-    expect(await screen.findByText('打开通知 Drawer')).toBeInTheDocument()
+    expect(await screen.findByText(LOCALIZED_COMMAND_TITLES.notifications)).toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
       target: { value: prefix }
@@ -246,20 +200,20 @@ describe('R8CommandPalette', () => {
   it('uses Fuse search for typo-tolerant command filtering', async () => {
     const onClose = vi.fn()
     renderPalette(onClose)
-    expect(await screen.findByText('打开通知 Drawer')).toBeInTheDocument()
+    expect(await screen.findByText(LOCALIZED_COMMAND_TITLES.notifications)).toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
       target: { value: 'notificaton' }
     })
 
-    expect(await screen.findByText('打开通知 Drawer')).toBeInTheDocument()
+    expect(await screen.findByText(LOCALIZED_COMMAND_TITLES.notifications)).toBeInTheDocument()
     expect(screen.queryByText('Open settings')).not.toBeInTheDocument()
   })
 
   it('finds the global flow graph command by pinyin keyword', async () => {
     const onClose = vi.fn()
     renderPalette(onClose)
-    expect(await screen.findByText('打开通知 Drawer')).toBeInTheDocument()
+    expect(await screen.findByText(LOCALIZED_COMMAND_TITLES.notifications)).toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
       target: { value: 'liucheng' }
@@ -274,7 +228,7 @@ describe('R8CommandPalette', () => {
   it.each(['图', 'topology', '关系'])('finds topology commands by %s keyword', async (keyword) => {
     const onClose = vi.fn()
     renderPalette(onClose)
-    expect(await screen.findByText('打开通知 Drawer')).toBeInTheDocument()
+    expect(await screen.findByText(LOCALIZED_COMMAND_TITLES.notifications)).toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
       target: { value: keyword }
@@ -289,11 +243,11 @@ describe('R8CommandPalette', () => {
     renderPalette(onClose)
     const findThemeOption = async () => {
       const options = await screen.findAllByRole('option')
-      const option = options.find(item => item.textContent?.includes('切换主题：Constructivism Command'))
+      const option = options.find(item => item.textContent?.includes(LOCALIZED_COMMAND_TITLES.themeConstructivism))
       expect(option).toBeDefined()
       return option as HTMLElement
     }
-    expect(await screen.findByText('打开通知 Drawer')).toBeInTheDocument()
+    expect(await screen.findByText(LOCALIZED_COMMAND_TITLES.notifications)).toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText(/命令|command/i), {
       target: { value: '主题' }

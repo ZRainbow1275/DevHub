@@ -1,0 +1,3 @@
+codex-cli 0.137.0
+
+D:\Desktop\CREATOR ONE\devhub>

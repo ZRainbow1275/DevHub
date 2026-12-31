@@ -57,4 +57,60 @@ describe('useGlobalShortcuts', () => {
 
     expect(handler).not.toHaveBeenCalled()
   })
+
+  it('gives a duplicate shortcut id exactly one renderer owner and promotes the fallback on unmount', () => {
+    const first = vi.fn()
+    const second = vi.fn()
+    const firstView = render(
+      <ShortcutHarness shortcuts={[{ id: 'process-module-help-f1', keys: ['F1'], handler: first }]} />
+    )
+    render(
+      <ShortcutHarness shortcuts={[{ id: 'process-module-help-f1', keys: ['F1'], handler: second }]} />
+    )
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'F1' }))
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).not.toHaveBeenCalled()
+
+    firstView.unmount()
+    window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'F1' }))
+    expect(second).toHaveBeenCalledTimes(1)
+  })
+
+  it('gives an active high-priority owner control and restores the fallback when it becomes inactive', () => {
+    const drawer = vi.fn()
+    const main = vi.fn()
+    render(
+      <ShortcutHarness shortcuts={[{
+        id: 'process-module-help-f1',
+        keys: ['F1'],
+        handler: drawer,
+        priority: 10
+      }]} />
+    )
+    const mainView = render(
+      <ShortcutHarness shortcuts={[{
+        id: 'process-module-help-f1',
+        keys: ['F1'],
+        handler: main,
+        priority: 100
+      }]} />
+    )
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'F1' }))
+    expect(main).toHaveBeenCalledTimes(1)
+    expect(drawer).not.toHaveBeenCalled()
+
+    mainView.rerender(
+      <ShortcutHarness shortcuts={[{
+        id: 'process-module-help-f1',
+        keys: ['F1'],
+        handler: main,
+        enabled: false,
+        priority: 100
+      }]} />
+    )
+    window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'F1' }))
+    expect(drawer).toHaveBeenCalledTimes(1)
+  })
 })

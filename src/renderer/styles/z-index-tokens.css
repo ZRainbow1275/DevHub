@@ -40,10 +40,6 @@
   padding-top: var(--drawer-safe-top);
   padding-right: var(--drawer-safe-right);
   padding-bottom: var(--drawer-safe-bottom);
-  transition:
-    padding-top var(--motion-drawer, 200ms) cubic-bezier(.4, 0, .2, 1),
-    padding-right var(--motion-drawer, 200ms) cubic-bezier(.4, 0, .2, 1),
-    padding-bottom var(--motion-drawer, 200ms) cubic-bezier(.4, 0, .2, 1);
 }
 
 .monitor-card[data-r8a-port-card="true"] {

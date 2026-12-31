@@ -47,7 +47,12 @@ Object.defineProperty(window, 'matchMedia', {
 
 class BrowserWindowMock {
   static instances: BrowserWindowMock[] = []
+  static nextWebContentsId = 1_000
+  static getAllWindows() {
+    return BrowserWindowMock.instances.filter(window => !window.isDestroyed())
+  }
   readonly webContents = {
+    id: BrowserWindowMock.nextWebContentsId++,
     setWindowOpenHandler: vi.fn(),
     on: vi.fn(),
     once: vi.fn(),
@@ -55,15 +60,32 @@ class BrowserWindowMock {
   }
 
   private destroyed = false
+  private minimized = false
+  private readonly eventHandlers = new Map<string, Set<(...args: unknown[]) => void>>()
   private readonly onceHandlers = new Map<string, () => void>()
   readonly options: unknown
   readonly show = vi.fn()
   readonly focus = vi.fn()
   readonly setAlwaysOnTop = vi.fn()
+  readonly setMenuBarVisibility = vi.fn()
   readonly setOpacity = vi.fn()
   readonly setBounds = vi.fn()
+  readonly getBounds = vi.fn(() => ({ x: 0, y: 0, width: 1180, height: 760 }))
+  readonly minimize = vi.fn(() => {
+    if (this.minimized) return
+    this.minimized = true
+    this.emit('minimize')
+  })
+  readonly restore = vi.fn(() => {
+    if (!this.minimized) return
+    this.minimized = false
+    this.emit('restore')
+  })
+  readonly maximize = vi.fn(() => { this.maximized = true })
+  readonly unmaximize = vi.fn(() => { this.maximized = false })
   readonly loadURL = vi.fn(async () => undefined)
   readonly loadFile = vi.fn(async () => undefined)
+  private maximized = false
 
   constructor(options: unknown) {
     this.options = options
@@ -76,13 +98,39 @@ class BrowserWindowMock {
     return this
   }
 
+  on(event: string, handler: (...args: unknown[]) => void) {
+    const handlers = this.eventHandlers.get(event) ?? new Set()
+    handlers.add(handler)
+    this.eventHandlers.set(event, handlers)
+    return this
+  }
+
+  removeListener(event: string, handler: (...args: unknown[]) => void) {
+    this.eventHandlers.get(event)?.delete(handler)
+    return this
+  }
+
+  private emit(event: string, ...args: unknown[]) {
+    this.eventHandlers.get(event)?.forEach(handler => handler(...args))
+  }
+
   close() {
+    this.emit('close', { defaultPrevented: false })
     this.destroyed = true
+    this.emit('closed')
     this.onceHandlers.get('closed')?.()
   }
 
   isDestroyed() {
     return this.destroyed
+  }
+
+  isMaximized() {
+    return this.maximized
+  }
+
+  isMinimized() {
+    return this.minimized
   }
 }
 
@@ -148,7 +196,13 @@ const mockDevhub = {
     update: vi.fn(),
     scan: vi.fn(),
     scanDirectory: vi.fn(),
-    discover: vi.fn()
+    discover: vi.fn(),
+    startScan: vi.fn(),
+    cancelScan: vi.fn(),
+    getScanStatus: vi.fn(),
+    onScanProgress: vi.fn().mockReturnValue(() => undefined),
+    onScanFinished: vi.fn().mockReturnValue(() => undefined),
+    onAutoDiscovered: vi.fn().mockReturnValue(() => undefined)
   },
   process: {
     start: vi.fn(),
@@ -158,6 +212,7 @@ const mockDevhub = {
   },
   logs: {
     subscribe: vi.fn(),
+    unsubscribe: vi.fn(),
     onEntry: vi.fn(),
     clear: vi.fn()
   },

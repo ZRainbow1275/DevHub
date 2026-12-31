@@ -1,6 +1,11 @@
 import { z } from 'zod'
 import type { Project } from '../types'
 import type { PortInfo, ProcessInfo, WindowInfo } from '../types-extended'
+import {
+  createPortDetailTargetKey,
+  popoutPortTargetSchema,
+  type PortDetailTarget,
+} from '../schemas/r8-runtime'
 
 export const topologyScopeKindSchema = z.enum(['project', 'process', 'port', 'window'])
 
@@ -84,8 +89,42 @@ function projectNodeId(projectId: string): string {
   return `project-${projectId}`
 }
 
-function portNodeId(port: PortInfo): string {
-  return `port-${port.port}-${port.pid}-${port.protocol}`
+export function createPortTopologyNodeId(
+  port: Pick<PortInfo, 'port' | 'pid' | 'protocol' | 'localAddress'>
+): string {
+  return `port-${port.port}-${port.pid}-${port.protocol}-${encodeURIComponent(port.localAddress)}`
+}
+
+export function createPortTopologyScopeTargetId(target: PortDetailTarget): string {
+  return createPortDetailTargetKey(target)
+}
+
+export function parsePortTopologyScopeTargetId(targetId: TopologyScope['targetId']): PortDetailTarget | null {
+  if (typeof targetId !== 'string') return null
+  try {
+    const parsed = popoutPortTargetSchema.safeParse(JSON.parse(targetId))
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
+  }
+}
+
+export function portMatchesTopologyTarget(port: PortInfo, target: PortDetailTarget): boolean {
+  return port.port === target.port
+    && port.protocol === target.protocol
+    && port.localAddress === target.localAddress
+    && (target.owner.kind === 'process' ? port.pid === target.owner.pid : port.pid <= 0)
+}
+
+export function portTopologyTargetOwnerIsCurrent(
+  target: PortDetailTarget,
+  processes: readonly ProcessInfo[]
+): boolean {
+  if (target.owner.kind === 'ownerless') return true
+  const processOwner = target.owner
+  const owner = processes.find(process => process.pid === processOwner.pid)
+  return Number.isSafeInteger(owner?.startTimeReal)
+    && owner?.startTimeReal === processOwner.processStartedAt
 }
 
 function windowNodeId(hwnd: number): string {
@@ -161,7 +200,7 @@ function toProcessNode(process: ProcessInfo, depth: number, root = false): Scope
 
 function toPortNode(port: PortInfo, depth: number, root = false): ScopedTopologyNode {
   return {
-    id: portNodeId(port),
+    id: createPortTopologyNodeId(port),
     kind: 'port',
     label: `:${port.port}`,
     depth,
@@ -222,9 +261,9 @@ function addProcessNeighborhood(
   for (const port of snapshot.ports.filter(candidate => candidate.pid === process.pid)) {
     addNode(nodes, toPortNode(port, depth + 1))
     addEdge(edges, {
-      id: `edge-${processNodeId(process.pid)}-${portNodeId(port)}`,
+      id: `edge-${processNodeId(process.pid)}-${createPortTopologyNodeId(port)}`,
       source: processNodeId(process.pid),
-      target: portNodeId(port),
+      target: createPortTopologyNodeId(port),
       kind: 'process-binds-port',
       weight: port.state === 'LISTENING' ? 0.9 : 0.55,
     })
@@ -277,23 +316,28 @@ export function buildScopedTopologyGraph(
   }
 
   if (scope.kind === 'port') {
-    const ports = snapshot.ports.filter(candidate => candidate.port === Number(scope.targetId))
-    const rootPort = ports.find(candidate => candidate.state === 'LISTENING') ?? ports[0]
+    const exactTarget = parsePortTopologyScopeTargetId(scope.targetId)
+    const ports = exactTarget
+      ? snapshot.ports.filter(candidate => portMatchesTopologyTarget(candidate, exactTarget))
+      : snapshot.ports.filter(candidate => candidate.port === Number(scope.targetId))
+    const rootPort = exactTarget
+      ? (portTopologyTargetOwnerIsCurrent(exactTarget, snapshot.processes) ? ports[0] : undefined)
+      : ports.find(candidate => candidate.state === 'LISTENING') ?? ports[0]
     if (rootPort) {
       addNode(nodes, toPortNode(rootPort, 0, true))
       const owner = snapshot.processes.find(candidate => candidate.pid === rootPort.pid)
       if (owner) {
         addNode(nodes, toProcessNode(owner, 1))
         addEdge(edges, {
-          id: `edge-${portNodeId(rootPort)}-${processNodeId(owner.pid)}`,
-          source: portNodeId(rootPort),
+          id: `edge-${createPortTopologyNodeId(rootPort)}-${processNodeId(owner.pid)}`,
+          source: createPortTopologyNodeId(rootPort),
           target: processNodeId(owner.pid),
           kind: 'port-owned-by-process',
           weight: 0.9,
         })
         if (scope.depth >= 2) addProcessNeighborhood(nodes, edges, owner, snapshot, 1)
       }
-      for (const extraPort of ports.filter(candidate => candidate !== rootPort)) {
+      for (const extraPort of (exactTarget ? [] : ports.filter(candidate => candidate !== rootPort))) {
         addNode(nodes, toPortNode(extraPort, 1))
       }
     }

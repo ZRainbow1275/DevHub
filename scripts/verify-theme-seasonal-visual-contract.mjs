@@ -67,13 +67,14 @@ function contrastRatio(foreground, background) {
 
 function requireToken(declarations, token, palette) {
   const value = declarations.get(token)
-  assert(Boolean(value), `missing ${token} for high-contrast palette ${palette}`)
+  assert(Boolean(value), `missing ${token} for palette ${palette}`)
   return value
 }
 
 const themeLanguage = read('src/renderer/theme/theme-language.ts')
 const settingsDialog = read('src/renderer/components/settings/SettingsDialog.tsx')
 const colorsCss = read('src/renderer/styles/tokens/colors.css')
+const globalsCss = read('src/renderer/styles/globals.css')
 const tokensCss = read('src/renderer/styles/tokens/theme-tokens.css')
 const sparkline = read('src/renderer/components/monitor/process/ProcessSparkline.tsx')
 const dagCanvas = read('src/renderer/components/dag-editor/DagCanvas.tsx')
@@ -89,6 +90,7 @@ assert(settingsDialog.includes('HOLIDAY_THEME_DEFINITIONS.map'), 'settings panel
 assert(settingsDialog.includes('data-testid="holiday-theme-list"'), 'settings panel missing holiday list marker')
 assert(settingsDialog.includes('holidayFocusMode'), 'missing focus work mode setting')
 assert(settingsDialog.includes('holidayDecorationsEnabled'), 'missing holiday enable setting')
+assert(globalsCss.includes('background-color: color-mix(in srgb, var(--success) 20%, transparent)'), 'running badge background changed; update its contrast check')
 
 const requiredPaletteTokens = [
   '--chart-series-1',
@@ -110,6 +112,24 @@ for (const palette of ['constructivism', 'modern-light', 'warm-light', 'cyberpun
   assert(block.length > 0, `missing data-palette block for ${palette}`)
   for (const token of requiredPaletteTokens) {
     assert(block.includes(token), `missing ${token} in ${palette}`)
+  }
+
+  const textDeclarations = parseDeclarations(themeBlock(colorsCss, palette))
+  for (const surface of ['--surface-800', '--surface-900', '--surface-950']) {
+    const background = requireToken(textDeclarations, surface, palette)
+    for (const token of ['--text-tertiary', '--text-muted', '--success']) {
+      const ratio = contrastRatio(requireToken(textDeclarations, token, palette), background)
+      assert(ratio >= 4.5, `${palette} ${token} contrast ${ratio.toFixed(2)} is below 4.5:1 against ${surface}`)
+    }
+    // Running badges use the same text color over its existing 20% sRGB tint.
+    const success = requireToken(textDeclarations, '--success', palette)
+    const foreground = parseHexColor(success)
+    const canvas = parseHexColor(background)
+    const tintedBackground = `#${['r', 'g', 'b'].map(channel =>
+      Math.round((foreground[channel] * 0.2 + canvas[channel] * 0.8) * 255).toString(16).padStart(2, '0')
+    ).join('')}`
+    const badgeRatio = contrastRatio(success, tintedBackground)
+    assert(badgeRatio >= 4.5, `${palette} running badge contrast ${badgeRatio.toFixed(2)} is below 4.5:1 against tinted ${surface}`)
   }
 }
 

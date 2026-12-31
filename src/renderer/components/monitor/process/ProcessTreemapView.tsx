@@ -5,6 +5,8 @@ import { useContainerSize } from '../../../hooks/useContainerSize'
 import { useProcessTreemap } from '../../../hooks/useProcessTreemap'
 import { formatBytes } from '../../../utils/formatNumber'
 import { processTagColorValue } from './ProcessTagBadge'
+import { useT } from '../../../hooks/useT'
+import i18n from '../../../i18n'
 
 const SVG_ESCAPE_MAP: Record<string, string> = {
   '&': '&amp;',
@@ -14,6 +16,16 @@ const SVG_ESCAPE_MAP: Record<string, string> = {
   "'": '&#39;'
 }
 const TREEMAP_LABEL_LIMIT = 80
+
+type Translate = ReturnType<typeof useT>['t']
+
+interface TreemapGroupBounds {
+  id: string
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
 
 function escapeSvg(value: string): string {
   return value.replace(/[&<>"']/g, character => SVG_ESCAPE_MAP[character] ?? character)
@@ -30,6 +42,51 @@ function processFallbackForNode(node: TreemapNode): ProcessInfo {
     status: 'running',
     type: 'other'
   }
+}
+
+function formatTreemapMemory(valueMb: number): string {
+  return formatBytes(valueMb)
+}
+
+function treemapGroupLabel(groupId: string, t: Translate): string {
+  if (groupId.startsWith('parent:')) {
+    return `${t('monitor.labels.parent', 'Parent')} · PID ${groupId.slice('parent:'.length)}`
+  }
+  if (groupId.startsWith('exe:')) return groupId.slice('exe:'.length)
+  return groupId === 'ai-tool:true'
+    ? t('monitor.labels.aiTool', 'AI tool')
+    : t('monitor.process.groups.type.other', 'Other')
+}
+
+function treemapGroupMarkup(nodes: TreemapNode[], groupBy: TreemapLayout['groupBy'], t: Translate): string {
+  if (groupBy === 'none') return ''
+  const groups = new Map<string, TreemapGroupBounds>()
+  for (const node of nodes) {
+    if (!node.parent) continue
+    const current = groups.get(node.parent)
+    if (current) {
+      current.x0 = Math.min(current.x0, node.x0)
+      current.y0 = Math.min(current.y0, node.y0)
+      current.x1 = Math.max(current.x1, node.x1)
+      current.y1 = Math.max(current.y1, node.y1)
+    } else {
+      groups.set(node.parent, { id: node.parent, x0: node.x0, y0: node.y0, x1: node.x1, y1: node.y1 })
+    }
+  }
+
+  return [...groups.values()].map(group => {
+    const x = Math.max(1, group.x0 - 1)
+    const y = Math.max(1, group.y0 - 17)
+    const width = Math.max(0, group.x1 - x + 1)
+    const height = Math.max(0, group.y1 - y + 1)
+    if (width < 2 || height < 2) return ''
+    const id = escapeSvg(group.id)
+    const label = escapeSvg(treemapGroupLabel(group.id, t).slice(0, 48))
+    const text = width >= 54
+      ? `<text class="fill-text-muted text-[10px] font-semibold tracking-wide" x="${x + 5}" y="${y + 12}">${label}</text>`
+      : ''
+    return `<g aria-hidden="true" data-treemap-group="${id}" pointer-events="none"><rect fill="rgba(255,255,255,0.018)" height="${height}" rx="2" stroke="rgba(255,255,255,0.18)" stroke-dasharray="3 2" width="${width}" x="${x}" y="${y}"></rect>${text}</g>`
+  }).join('')
 }
 
 function tileFill(node: TreemapNode, tag: ProcessTag | undefined, colorBy: TreemapLayout['colorBy']): string {
@@ -61,12 +118,13 @@ function treemapTileMarkup({
   const stroke = selected ? 'var(--color-accent)' : 'rgba(255,255,255,0.16)'
   const strokeWidth = selected ? 3 : 1
   const label = escapeSvg(node.exe)
-  const subtitle = showLabel ? escapeSvg(tag ? `${tag.tag} / ${formatBytes(node.value)}` : formatBytes(node.value)) : ''
+  const subtitle = showLabel ? escapeSvg(tag ? `${tag.tag} · ${formatTreemapMemory(node.value)}` : formatTreemapMemory(node.value)) : ''
   const textMarkup = showLabel
     ? `<text class="fill-text-primary text-[11px] font-semibold" x="${node.x0 + 6}" y="${node.y0 + 16}">${label}</text><text class="fill-text-muted text-[10px]" x="${node.x0 + 6}" y="${node.y0 + 30}">${subtitle}</text>`
     : ''
 
-  return `<g aria-label="${label} PID ${node.pid}" data-testid="treemap-tile-${node.pid}" data-treemap-pid="${node.pid}" role="button" tabindex="0"><rect fill="${fill}" height="${height}" stroke="${stroke}" stroke-width="${strokeWidth}" width="${width}" x="${node.x0}" y="${node.y0}"></rect>${textMarkup}</g>`
+  const pidLabel = escapeSvg(String(i18n.t('monitor.labels.pid', { defaultValue: 'PID {{pid}}', pid: node.pid })))
+  return `<g aria-label="${label} ${pidLabel}" data-testid="treemap-tile-${node.pid}" data-treemap-pid="${node.pid}" role="button" tabindex="0"><rect fill="${fill}" height="${height}" stroke="${stroke}" stroke-width="${strokeWidth}" width="${width}" x="${node.x0}" y="${node.y0}"></rect>${textMarkup}</g>`
 }
 
 function canRenderTreemapLabel(node: TreemapNode): boolean {
@@ -94,6 +152,7 @@ export function ProcessTreemapView({
   onShowDetail: (pid: number) => void
   getProcessTag?: (process: ProcessInfo) => ProcessTag | undefined
 }) {
+  const { t } = useT()
   const [groupBy, setGroupBy] = useState<TreemapLayout['groupBy']>('parent')
   const [colorBy, setColorBy] = useState<TreemapLayout['colorBy']>('exe')
   const containerRef = useRef<HTMLDivElement>(null)
@@ -118,6 +177,7 @@ export function ProcessTreemapView({
       })
     }).join('')
   }, [colorBy, getProcessTag, layout.nodes, processByPid, selectedPid])
+  const groupMarkup = useMemo(() => treemapGroupMarkup(layout.nodes, groupBy, t), [groupBy, layout.nodes, t])
   const activateTile = (pid: number) => {
     onSelectProcess(pid)
     onShowDetail(pid)
@@ -135,35 +195,60 @@ export function ProcessTreemapView({
   }
 
   return (
-    <div className="h-full overflow-hidden" ref={containerRef} data-testid="process-treemap">
-      <div className="flex items-center justify-between gap-3 border-b border-surface-700 bg-surface-900 px-3 py-2">
-        <div className="text-xs text-text-muted">
-          RSS proportional tiles: {layout.nodes.length} / {processes.length}{layout.truncated ? '，已截断 Top 500' : ''}
+    <div className="flex h-full flex-col overflow-hidden" ref={containerRef} data-testid="process-treemap">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-surface-700 bg-surface-900 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-3 text-xs text-text-muted">
+          <strong className="border-l-2 border-accent pl-2 text-text-primary">
+            {t('settings.process.views.treemap', 'Treemap')}
+          </strong>
+          <span className="font-mono">RSS {formatTreemapMemory(layout.totalRss)}</span>
+          <span className="whitespace-nowrap">
+            {layout.nodes.length}/{processes.length} {t('monitor.tab.process', 'Process')}{layout.truncated ? ` · ${t('monitor.process.treemap.topLimit', 'Top 500')}` : ''}
+          </span>
         </div>
-        <div className="flex items-center gap-2 text-xs">
-          <select className="bg-surface-800 px-2 py-1 text-text-secondary" value={groupBy} onChange={event => setGroupBy(event.target.value as TreemapLayout['groupBy'])}>
-            <option value="parent">parent</option>
-            <option value="exe">exe</option>
-            <option value="ai-tool">ai-tool</option>
-            <option value="none">none</option>
-          </select>
-          <select className="bg-surface-800 px-2 py-1 text-text-secondary" value={colorBy} onChange={event => setColorBy(event.target.value as TreemapLayout['colorBy'])}>
-            <option value="exe">exe</option>
-            <option value="rss">rss</option>
-            <option value="cpu">cpu</option>
-            <option value="ai-tool">ai-tool</option>
-            <option value="tag">tag</option>
-          </select>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <label className="flex items-center gap-1.5 text-text-muted">
+            <span>{t('settings.process.layout.groupBy', 'Group by')}</span>
+            <select
+              aria-label={t('settings.process.layout.groupBy', 'Group by')}
+              className="border border-surface-700 bg-surface-800 px-2 py-1 text-text-secondary"
+              data-testid="treemap-group-by"
+              value={groupBy}
+              onChange={event => setGroupBy(event.target.value as TreemapLayout['groupBy'])}
+            >
+              <option value="parent">{t('monitor.labels.parent', 'Parent')}</option>
+              <option value="exe">{t('monitor.labels.executable', 'EXE')}</option>
+              <option value="ai-tool">{t('monitor.labels.aiTool', 'AI tool')}</option>
+              <option value="none">{t('settings.process.groups.none', 'No grouping')}</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5 text-text-muted">
+            <span>{t('monitor.process.treemap.colorBy', 'Color by')}</span>
+            <select
+              aria-label={t('monitor.process.treemap.colorBy', 'Color by')}
+              className="border border-surface-700 bg-surface-800 px-2 py-1 text-text-secondary"
+              data-testid="treemap-color-by"
+              value={colorBy}
+              onChange={event => setColorBy(event.target.value as TreemapLayout['colorBy'])}
+            >
+              <option value="exe">{t('monitor.labels.executable', 'EXE')}</option>
+              <option value="rss">RSS</option>
+              <option value="cpu">{t('settings.process.sort.cpu', 'CPU')}</option>
+              <option value="ai-tool">{t('monitor.labels.aiTool', 'AI tool')}</option>
+              <option value="tag">{t('settings.process.columns.tag', 'Tag')}</option>
+            </select>
+          </label>
         </div>
       </div>
       <svg
-        className="h-[calc(100%-37px)] w-full bg-surface-950"
+        className="min-h-0 w-full flex-1 bg-surface-950"
         height={height}
         onClick={onTreemapClick}
         onKeyDown={onTreemapKeyDown}
         viewBox={`0 0 ${width} ${height}`}
         width={width}
       >
+        <g dangerouslySetInnerHTML={{ __html: groupMarkup }} />
         <g dangerouslySetInnerHTML={{ __html: tileMarkup }} />
       </svg>
     </div>

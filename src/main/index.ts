@@ -1,16 +1,30 @@
-import { app, BrowserWindow, shell, Tray, Menu, nativeImage, session } from 'electron'
+import { app, BrowserWindow, shell, Tray, Menu, nativeImage, screen, session } from 'electron'
+import { IPC_CHANNELS } from '@shared/types'
 import type { AIMonitorState, AITask, AIWindowAlias, PortInfo, ProcessInfo, ScannerCacheSnapshot, WindowInfo } from '@shared/types-extended'
 import type { CliOutputEvent, GraphKind, ParserStrategy } from '@shared/schemas/r8-runtime'
-import { mkdirSync } from 'fs'
 import os from 'os'
-import { isAbsolute, join, resolve } from 'path'
+import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
-import { registerIpcHandlers, cleanupIpcHandlers, getR8RuntimeServiceForTests } from './ipc'
+import {
+  registerIpcHandlers,
+  cleanupIpcHandlers,
+  getR8RuntimeServiceForTests,
+  getOwnedRuntimeWork,
+  holdDrainedWorkbenchOwners,
+  restorePinnedPopoutsAfterScannerHydration
+} from './ipc'
+import { isDevObservabilityEnabled } from './ipc/devObservabilityHandlers'
+import { checkoutWorkbenchRenderer } from './ipc/workbenchRendererCheckout'
 import { AppStore } from './store/AppStore'
 import { ProcessManager } from './services/ProcessManager'
+import { MainWindowClosePolicy } from './services/MainWindowClosePolicy'
+import { connectWin32ResidentSeat, NATIVE_RESIDENT_ENV, type Win32ResidentSeat } from './services/integrations/Win32ResidentSeat'
 import { ToolMonitor } from './services/ToolMonitor'
 import { ProjectScanner } from './services/ProjectScanner'
 import { getNotificationService } from './services/NotificationService'
+import { getUnifiedNotificationService } from './services/notification/NotificationService'
+import { holdMonitorForPark } from './services/monitor/holdMonitorForPark'
+import { requiresFullMonitor } from './services/monitor/ResidentMonitorSettings'
 import { BackgroundScannerManager } from './services/BackgroundScannerManager'
 import { ScannerCache } from './services/ScannerCache'
 import { SystemProcessScanner } from './services/SystemProcessScanner'
@@ -25,27 +39,33 @@ import { MetricsCollector } from './services/observability/MetricsCollector'
 import { setRateLimitObserver } from './utils/rateLimiter'
 import { installSafeConsole } from './utils/safeConsole'
 import { reconcileAutoStartOnBoot } from './utils/autoStart'
+import { DEVHUB_APP_ID, DEVHUB_TOAST_ACTIVATOR_CLSID, resolveDevhubIconPath, resolveDevhubWindowsAppDetails } from './utils/appIcon'
+import { isAllowedRendererRequestUrl } from './utils/security'
+import { applyWorkbenchTileBudget } from './utils/workbenchTileBudget'
 import type { StatusAggregatorPublishResult } from './services/StatusAggregator'
 import { GraphService } from './services/graph/GraphService'
+import { NATIVE_MONITOR_MODE_ENV, isResidentNotificationsLaunch, takeResidentNotificationHandoff } from './residentEntryArgs'
 
 installSafeConsole()
 
-if (process.env.DEVHUB_R8_POPOUT_PROCESS_REUSE === '1') {
-  app.commandLine.appendSwitch('process-per-site')
-}
-
-const explicitUserDataPath = process.env.DEVHUB_USER_DATA_DIR?.trim()
-if (explicitUserDataPath) {
-  const userDataPath = isAbsolute(explicitUserDataPath) ? explicitUserDataPath : resolve(explicitUserDataPath)
-  mkdirSync(userDataPath, { recursive: true })
-  app.setPath('userData', userDataPath)
-}
-
 let mainWindow: BrowserWindow | null = null
-let splashWindow: BrowserWindow | null = null
 let tray: Tray | null = null
+const residentClaim = process.env[NATIVE_RESIDENT_ENV]
+const nativeMonitorMode = process.env[NATIVE_MONITOR_MODE_ENV] === '1'
+delete process.env[NATIVE_RESIDENT_ENV]
+delete process.env[NATIVE_MONITOR_MODE_ENV]
+let residentNotificationHandoff = takeResidentNotificationHandoff(process.env)
+let residentSeat: Win32ResidentSeat | null = null
+let residentPoll: NodeJS.Timeout | undefined
+let parkOnQuit = false
+let parkMonitorCheck: (() => boolean) | undefined
 const pendingProtocolUris: string[] = []
 const DEVHUB_PROTOCOL_SCHEME = 'devhub'
+const DEVHUB_ICON_PATH = resolveDevhubIconPath(__dirname)
+const DEVHUB_WINDOWS_APP_DETAILS = resolveDevhubWindowsAppDetails(__dirname)
+const MANAGED_TERMINAL_DISPOSAL_TIMEOUT_MS = 7_000
+// The registry is serial: leave room for the remaining bounded entries and PowerShell cleanup.
+const MAIN_PROCESS_FORCE_EXIT_TIMEOUT_MS = MANAGED_TERMINAL_DISPOSAL_TIMEOUT_MS + 10_000
 
 interface MainProcessShutdownResult {
   killedChildren: number
@@ -266,12 +286,6 @@ async function buildGlobalTopologyFixtureForTests(input: TopologyFixtureForTests
   }
 }
 
-// 单实例锁：防止启动多个窗口
-const gotTheLock = app.requestSingleInstanceLock()
-if (!gotTheLock) {
-  app.quit()
-}
-
 function isDevhubProtocolUri(value: string): boolean {
   try {
     const url = new URL(value)
@@ -288,6 +302,7 @@ function extractDevhubProtocolUri(argv: readonly string[]): string | null {
 function focusMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return
   if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
   mainWindow.focus()
 }
 
@@ -308,8 +323,75 @@ function flushPendingProtocolUris(): void {
 
 // Initialize services
 const appStore = new AppStore()
+if (process.platform === 'win32' && process.arch === 'x64') {
+  if (appStore.isLowMemoryRenderingEnabled()) {
+    app.commandLine.appendSwitch('disable-gpu-compositing')
+  }
+  // Keep ordinary dual-window rendering within budget without turning off GPU compositing.
+  if (!app.commandLine.hasSwitch('js-flags')) {
+    app.commandLine.appendSwitch('js-flags', '--optimize-for-size')
+  }
+}
 const processManager = new ProcessManager()
 const toolMonitor = new ToolMonitor()
+const closePolicy = new MainWindowClosePolicy({
+  getPreference: () => appStore.getSettings().advanced.closePreference,
+  savePreference: choice => { appStore.updateSettings({ advanced: { ...appStore.getSettings().advanced, closePreference: choice } }) },
+  getOwnedWork: () => {
+    const names = new Map(appStore.getProjects().map(project => [project.id, project.name]))
+    const projects = processManager.getOwnedWork().map(work => ({ ...work, title: names.get(work.title) ?? work.title }))
+    return [...projects, ...getOwnedRuntimeWork()]
+  },
+  prompt: request => {
+    if (!mainWindow || mainWindow.isDestroyed()) throw new Error('E_WINDOW_UNAVAILABLE:close confirmation')
+    focusMainWindow()
+    mainWindow.webContents.send(IPC_CHANNELS.WINDOW_CLOSE_CONFIRM, request)
+  },
+  ensureTray: () => residentSeat?.isAvailable() || createTray(),
+  hide: () => {
+    if (!mainWindow || mainWindow.isDestroyed()) throw new Error('E_WINDOW_UNAVAILABLE')
+    mainWindow.hide()
+  },
+  quit: mode => {
+    if (mode === 'park' && mainWindow && !mainWindow.isDestroyed() && appStore.getSettings().window.saveLayoutOnExit) {
+      appStore.saveBounds(mainWindow.getNormalBounds())
+    }
+    parkOnQuit = mode === 'park'
+    try { app.quit() } catch (error) { parkOnQuit = false; throw error }
+  },
+  get nativeResidentHandoff() {
+    if (!residentSeat) return undefined
+    return {
+      waitForTray: async () => residentSeat?.isAvailable() ? residentSeat : null,
+      checkoutWorkbench: () => checkoutWorkbenchRenderer(() => mainWindow),
+      holdDrainedWorkbench: () => holdDrainedWorkbenchOwners(processManager),
+      prepareMonitoring: async () => {
+        const notifications = getUnifiedNotificationService()
+        const canTransfer = () => {
+          if (!nativeMonitorMode) return true
+          const runtime = getR8RuntimeServiceForTests()
+          if (!runtime || notifications.hasRuntimeOverrides || scannerAITaskTracker.getActiveTasks().length > 0) return false
+          const watchdog = runtime.getWatchdogStatus()
+          return !(watchdog.enabled && watchdog.monitoredInstances.some(instance => instance.state !== 'dead'))
+            && !requiresFullMonitor(appStore.getSettings(), flag => runtime.getFeatureFlag(flag))
+        }
+        if (!canTransfer()) return null
+        const lease = await holdMonitorForPark(scannerManager, notifications, getPowerShellGateway())
+        if (lease && !canTransfer()) { lease.release(); return null }
+        parkMonitorCheck = lease?.isCurrent
+        return lease
+      }
+    }
+  }
+})
+
+function requestWindowClose(origin: 'close' | 'quit'): void {
+  void closePolicy.request(origin).then(result => {
+    if (result.status !== 'failed') return
+    focusMainWindow()
+    mainWindow?.webContents.send(IPC_CHANNELS.WINDOW_CLOSE_RESULT, result)
+  })
+}
 let metricsCollector: MetricsCollector | null = null
 
 // Initialize background scanner infrastructure
@@ -319,6 +401,16 @@ const scannerProcessScanner = new SystemProcessScanner(scannerPortScanner)
 const scannerWindowManager = new WindowManagerService()
 const scannerAliasManager = new AIAliasManager()
 const scannerAITaskTracker = new AITaskTracker(scannerProcessScanner, scannerAliasManager)
+toolMonitor.setProcessSnapshotProvider(async () => {
+  const status = scannerCache.getScanStatus().processes
+  const enumeration = scannerProcessScanner.getRawProcessEnumerationSnapshot()
+  const commandLineSource = enumeration?.source === 'cache'
+    ? enumeration.cachedSource
+    : enumeration?.source
+  if (status.lastUpdated <= 0 || status.error || commandLineSource !== 'cim') return null
+  const inventory = await scannerProcessScanner.getInventorySnapshot()
+  return inventory.length > 0 ? inventory : null
+})
 
 const scannerManager = new BackgroundScannerManager(scannerCache)
 scannerManager.setScanners({
@@ -339,10 +431,13 @@ scannerRegistry.register('backgroundScannerManager', scannerManager)
 
 const disposalRegistry = getDisposalRegistry()
 disposalRegistry.register({
+  name: 'ipc-handlers',
+  dispose: () => cleanupIpcHandlers(),
+  timeoutMs: MANAGED_TERMINAL_DISPOSAL_TIMEOUT_MS
+})
+disposalRegistry.register({
   name: 'background-scanner-manager',
-  dispose: () => {
-    scannerManager.stopAll()
-  }
+  dispose: () => scannerManager.stopAll()
 })
 disposalRegistry.register({
   name: 'tool-monitor',
@@ -378,14 +473,8 @@ disposalRegistry.register({
   name: 'process-manager',
   dispose: () => processManager.stopAll()
 })
-disposalRegistry.register({
-  name: 'ipc-handlers',
-  dispose: () => cleanupIpcHandlers()
-})
 
-const shouldExposeRuntimeTestHooks = !app.isPackaged
-  || process.env.ENABLE_DEV_OBS === '1'
-  || process.argv.includes('--enable-dev-obs')
+const shouldExposeRuntimeTestHooks = isDevObservabilityEnabled()
 
 async function disposeMainProcessRuntime(): Promise<MainProcessShutdownResult> {
   // 停止新的观测写入，再执行统一 disposal 链，避免退出阶段继续产生噪音。
@@ -531,8 +620,11 @@ if (shouldExposeRuntimeTestHooks) {
     buildGlobalTopologyFixtureForTests,
     disposeRuntimeForTests: () => disposeMainProcessRuntime(),
     driveAITaskProgressScenarioForTests: async (options) => {
-      await scannerAITaskTracker.scanForAITasks()
-      const target = scannerAITaskTracker.getActiveTasks().find((task) => task.pid === options.pid)
+      let target = scannerAITaskTracker.getAllTasks().find((task) => task.pid === options.pid)
+      if (!target) {
+        await scannerAITaskTracker.scanForAITasks()
+        target = scannerAITaskTracker.getAllTasks().find((task) => task.pid === options.pid)
+      }
       if (!target) {
         throw new Error('AI progress probe target PID was not detected by AITaskTracker: ' + options.pid)
       }
@@ -559,13 +651,14 @@ if (shouldExposeRuntimeTestHooks) {
     },
     emitTaskCompleteNotificationForTests: async (options) => {
       const notificationService = getNotificationService()
-      notificationService.notifyTaskComplete(
+      await notificationService.notifyTaskComplete(
         options.toolName ?? 'Claude Code',
         options.durationMs ?? 120_000,
         options.alias,
         options.taskId,
         options.windowHwnd,
-        options.pid
+        options.pid,
+        `runtime-test:${options.taskId ?? options.toolName ?? 'Claude Code'}:${Date.now()}`
       )
       return notificationService.getHistory(1)[0] ?? null
     },
@@ -625,77 +718,39 @@ if (shouldExposeRuntimeTestHooks) {
   }
 }
 
-// ============ Splash Window ============
-
-function sendSplashProgress(percent: number, text: string): void {
-  if (splashWindow && !splashWindow.isDestroyed()) {
-    splashWindow.webContents.send('splash:progress', { percent, text })
-  }
-}
-
-function createSplashWindow(): void {
-  const splashPreloadPath = join(__dirname, '../../resources/splash-preload.js')
-  const splashHtmlPath = join(__dirname, '../../resources/splash.html')
-
-  splashWindow = new BrowserWindow({
-    width: 400,
-    height: 300,
-    frame: false,
-    transparent: true,
-    alwaysOnTop: true,
-    resizable: false,
-    center: true,
-    skipTaskbar: true,
-    show: false,
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-      preload: splashPreloadPath
-    }
-  })
-
-  splashWindow.loadFile(splashHtmlPath)
-  splashWindow.once('ready-to-show', () => {
-    splashWindow?.show()
-  })
-}
-
-function closeSplashWindow(): void {
-  if (splashWindow && !splashWindow.isDestroyed()) {
-    splashWindow.webContents.send('splash:fadeOut')
-    setTimeout(() => {
-      if (splashWindow && !splashWindow.isDestroyed()) {
-        splashWindow.destroy()
-      }
-      splashWindow = null
-    }, 250)
-  }
-}
-
 // ============ Main Window ============
 
 function createWindow(): void {
   const preloadPath = join(__dirname, '../preload/index.cjs')
+  const savedBounds = residentSeat && appStore.getSettings().window.saveLayoutOnExit ? appStore.getBounds() : undefined
+  const restoreBounds = savedBounds && screen.getAllDisplays().some(({ workArea }) => (
+    Math.min(savedBounds.x + savedBounds.width, workArea.x + workArea.width) - Math.max(savedBounds.x, workArea.x) >= 160 &&
+    Math.min(savedBounds.y + savedBounds.height, workArea.y + workArea.height) - Math.max(savedBounds.y, workArea.y) >= 80
+  )) ? savedBounds : undefined
 
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
     minWidth: 720,
     minHeight: 600,
+    ...restoreBounds,
     show: false,
+    icon: DEVHUB_ICON_PATH,
     frame: false, // Custom title bar
     backgroundColor: '#1A1A1A',
     titleBarStyle: 'hidden',
     webPreferences: {
       preload: preloadPath,
+      additionalArguments: isDevObservabilityEnabled() ? ['--enable-dev-obs'] : [],
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false
     }
   })
 
-  // Note: show is handled by the splash→main transition in app.whenReady()
-  // mainWindow.show() is called after splash closes
+  if (process.platform === 'win32') {
+    mainWindow.setAppDetails(DEVHUB_WINDOWS_APP_DETAILS)
+  }
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
     try {
@@ -722,25 +777,20 @@ function createWindow(): void {
     event.preventDefault()
   })
 
-  let revealScheduled = false
+  const createdWindow = mainWindow
+  let revealed = false
   const revealMainWindow = (): void => {
-    if (revealScheduled) return
-    revealScheduled = true
-    sendSplashProgress(100, 'Ready')
-    // Small delay so the user sees "Ready" before transition
-    setTimeout(() => {
-      closeSplashWindow()
-      mainWindow?.show()
-    }, 300)
+    if (revealed || createdWindow !== mainWindow || createdWindow.isDestroyed() || closePolicy.quitApproved) return
+    revealed = true
+    if (!createdWindow.isVisible()) createdWindow.show()
+    if (process.platform === 'win32' && mainWindow === createdWindow && !createdWindow.isDestroyed()) {
+      getUnifiedNotificationService(mainWindow).installWindowsActivationHandler(app.isPackaged, undefined, { waitForStartupRenderer: true })
+    }
   }
 
-  mainWindow.once('ready-to-show', revealMainWindow)
-  mainWindow.webContents.once('did-finish-load', () => {
-    setTimeout(() => {
-      if (!mainWindow?.isVisible()) {
-        revealMainWindow()
-      }
-    }, 300)
+  createdWindow.once('ready-to-show', revealMainWindow)
+  createdWindow.webContents.once('did-finish-load', () => {
+    if (!revealed) setTimeout(revealMainWindow, 300)
   })
 
   // Load the app
@@ -750,47 +800,44 @@ function createWindow(): void {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
 
-  // 窗口关闭行为 - 直接关闭，不最小化到托盘
-  mainWindow.on('close', () => {
+  createdWindow.on('close', (event) => {
+    if (!closePolicy.quitApproved) {
+      event.preventDefault()
+      requestWindowClose('close')
+      return
+    }
     const currentSettings = appStore.getSettings()
-    if (currentSettings.window.saveLayoutOnExit && !mainWindow!.isMinimized()) {
-      const bounds = mainWindow!.getBounds()
+    if (currentSettings.window.saveLayoutOnExit && !createdWindow.isMinimized()) {
+      const bounds = createdWindow.getBounds()
       // Persist bounds so next launch can restore window position/size
       appStore.saveBounds(bounds)
     }
   })
 }
 
-function createTray(): void {
-  const iconPath = join(__dirname, '../../resources/icon.png')
-  const icon = nativeImage.createFromPath(iconPath)
-
-  tray = new Tray(icon.resize({ width: 16, height: 16 }))
-
-  const contextMenu = Menu.buildFromTemplate([
-    {
-      label: '显示 DevHub',
-      click: () => {
-        mainWindow?.show()
-        mainWindow?.focus()
-      }
-    },
-    { type: 'separator' },
-    {
-      label: '退出',
-      click: () => {
-        app.quit()
-      }
-    }
-  ])
-
-  tray.setToolTip('DevHub - 开发项目管理器')
-  tray.setContextMenu(contextMenu)
-
-  tray.on('double-click', () => {
-    mainWindow?.show()
-    mainWindow?.focus()
-  })
+function createTray(): boolean {
+  if (tray && !tray.isDestroyed()) return true
+  let createdTray: Tray | null = null
+  try {
+    const icon = nativeImage.createFromPath(DEVHUB_ICON_PATH)
+    if (icon.isEmpty()) throw new Error('E_ICON_UNAVAILABLE:tray')
+    createdTray = new Tray(icon.resize({ width: 16, height: 16 }))
+    createdTray.setToolTip('DevHub - 开发项目管理器')
+    createdTray.setContextMenu(Menu.buildFromTemplate([
+      { label: '显示 DevHub', click: focusMainWindow },
+      { type: 'separator' },
+      { label: '退出', click: () => requestWindowClose('quit') }
+    ]))
+    createdTray.on('double-click', focusMainWindow)
+    tray = createdTray
+    return true
+  } catch (error) {
+    if (createdTray && !createdTray.isDestroyed()) createdTray.destroy()
+    if (tray && !tray.isDestroyed()) tray.destroy()
+    tray = null
+    console.error('Tray initialization failed:', error instanceof Error ? error.message : error)
+    return false
+  }
 }
 
 // 第二实例尝试启动时聚焦已有窗口，并接收 devhub:// 外部 URI
@@ -810,12 +857,36 @@ app.on('open-url', (event, url) => {
 
 // App lifecycle
 app.whenReady().then(async () => {
-  // Set app user model id for windows notifications
-  electronApp.setAppUserModelId('com.devhub.app')
+  applyWorkbenchTileBudget(app.commandLine, () => screen.getAllDisplays())
 
-  // Stage 1: Show splash immediately
-  createSplashWindow()
-  sendSplashProgress(10, 'Initializing application...')
+  // Set app user model id for windows notifications
+  electronApp.setAppUserModelId(DEVHUB_APP_ID)
+  if (process.platform === 'win32') app.setToastActivatorCLSID(DEVHUB_TOAST_ACTIVATOR_CLSID)
+
+  if (residentClaim && app.isPackaged && process.platform === 'win32' && process.arch === 'x64') {
+    const bound = await connectWin32ResidentSeat(residentClaim, process.ppid, join(process.resourcesPath, 'helpers', 'devhub-resident-win32-x64.exe'))
+    if (bound) {
+      residentSeat = bound
+      residentPoll = setInterval(() => {
+        if (isQuitting) return
+        if (!bound.isParentLive()) {
+          clearInterval(residentPoll)
+          residentSeat = null
+          bound.dispose()
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible() && !createTray()) focusMainWindow()
+          return
+        }
+        if (!mainWindow || mainWindow.isDestroyed()) return
+        if (bound.takeQuit()) requestWindowClose('quit')
+        else if (bound.takeShow()) focusMainWindow()
+      }, 200)
+      residentPoll.unref()
+    }
+  }
+
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    callback({ cancel: !isAllowedRendererRequestUrl(details.url) })
+  })
 
   // Optimize shortcuts
   app.on('browser-window-created', (_, window) => {
@@ -835,17 +906,16 @@ app.whenReady().then(async () => {
     })
   })
 
-  // Stage 2: Load configuration
-  sendSplashProgress(25, 'Loading configuration...')
   const settings = appStore.getSettings()
 
   // Align the OS login item with the persisted auto-start preference. Guarded /
   // no-op on unsupported platforms (Linux) and never throws.
   reconcileAutoStartOnBoot(settings.advanced.autoStartOnBoot)
 
-  // Stage 3: Create main window (hidden) and init scanners
-  sendSplashProgress(40, 'Starting scan engine...')
+  // The main renderer also owns the initialization progress view.
   createWindow()
+  let mainWindowPresented = false
+  mainWindow?.once('show', () => { mainWindowPresented = true })
   metricsCollector = new MetricsCollector({
     getMainWindow: () => mainWindow,
     scannerManager
@@ -854,12 +924,17 @@ app.whenReady().then(async () => {
   metricsCollector.start()
 
   // Only create tray if minimizeToTray is enabled
-  if (settings.advanced.minimizeToTray) {
+  if (settings.advanced.minimizeToTray && !residentSeat?.isAvailable()) {
     createTray()
   }
 
   // Register IPC handlers AFTER window is created
+  let initialScansSettled = false
   scannerManager.setMainWindowGetter(() => mainWindow)
+  const startupWindow = mainWindow
+  const notificationSeat = isResidentNotificationsLaunch(process.argv, nativeMonitorMode, residentSeat !== null) ? residentSeat : null
+  const notificationReceipt = residentNotificationHandoff
+  residentNotificationHandoff = undefined
   registerIpcHandlers(
     appStore,
     processManager,
@@ -872,24 +947,40 @@ app.whenReady().then(async () => {
       windowManager: scannerWindowManager,
       aiTaskTracker: scannerAITaskTracker,
       aliasManager: scannerAliasManager,
+      canStartSupplementalMetrics: () => {
+        if (process.platform !== 'win32') return true
+        // Initial AI reconciliation still has native work after the Windows scan.
+        return mainWindowPresented && initialScansSettled
+      },
       metricsCollector: metricsCollector ?? undefined,
       scannerCache
-    }
+    },
+    closePolicy,
+    notificationSeat ? async window => {
+      if (window !== startupWindow || isQuitting) return null
+      const receipt = residentSeat === notificationSeat && notificationSeat.isParentLive() ? notificationReceipt : undefined
+      try {
+        return await getUnifiedNotificationService(window).resumeResidentNotificationActivation(
+          receipt, entry => scannerAITaskTracker.restoreNotificationCompletion(entry)
+        )
+      } catch (error) {
+        console.warn('Resident notification activation failed:', error instanceof Error ? error.message : String(error))
+        return null
+      }
+    } : undefined
   )
-  mainWindow?.webContents.once('did-finish-load', () => {
+  startupWindow?.webContents.once('did-finish-load', () => {
     setTimeout(flushPendingProtocolUris, 250)
   })
   flushPendingProtocolUris()
 
-  // Wire up splash progress reporting from scanner manager (MUST be before startAll)
-  scannerManager.onProgress((_stage: string, percent: number, text: string) => {
-    sendSplashProgress(percent, text)
-  })
-
-  // Start background scanners (non-blocking) — onProgress registered above before this call
-  scannerManager.startAll().catch((err) => {
-    console.error('Failed to start background scanners:', err)
-  })
+  // Start background scanners without competing with the supplemental probes.
+  scannerManager.startAll()
+    .finally(() => { initialScansSettled = true })
+    .then(() => restorePinnedPopoutsAfterScannerHydration())
+    .catch((err) => {
+      console.error('Failed to start background scanners or restore pinned popouts:', err)
+    })
 
   // Auto-discover projects on first launch
   if (appStore.getProjects().length === 0 && !settings.firstLaunchDone) {
@@ -897,11 +988,21 @@ app.whenReady().then(async () => {
     mainWindow!.webContents.once('did-finish-load', () => {
       // 延迟发送，确保 React useEffect listener 已挂载
       setTimeout(() => {
-        projectScanner.scanCommonLocations(settings.scan.scanDrives).then((results) => {
-          if (results.length > 0 && mainWindow) {
-            mainWindow.webContents.send('projects:auto-discovered', results)
+        projectScanner.scanAssets({
+          mode: 'common',
+          scanDrives: settings.scan.scanDrives,
+          scanRoots: settings.scan.scanRoots,
+          excludePaths: settings.scan.excludePaths,
+          maxDepth: settings.scan.maxScanDepth,
+          lastScanAt: settings.scan.lastScanAt,
+        }).then((report) => {
+          if (report.results.length > 0 && mainWindow) {
+            mainWindow.webContents.send('projects:auto-discovered', report.results)
           }
-          appStore.updateSettings({ firstLaunchDone: true })
+          appStore.updateSettings({
+            firstLaunchDone: true,
+            scan: { ...appStore.getSettings().scan, lastScanAt: report.progress.completedAt },
+          })
         }).catch((err) => {
           console.error('Auto-discovery failed:', err)
           appStore.updateSettings({ firstLaunchDone: true })
@@ -912,19 +1013,9 @@ app.whenReady().then(async () => {
 
   if (settings.notification.enabled) {
     toolMonitor.start(appStore.getTools(), settings.scan.checkInterval, (tool) => {
-      // 通过 NotificationService 发送通知（自动去重，与 AITaskTracker 协调）
-      const notificationService = getNotificationService()
-      notificationService.notify(
-        'task-complete',
-        'DevHub',
-        `${tool.displayName} 任务已完成`,
-        {
-          icon: join(__dirname, '../../resources/icon.png'),
-          dedupKey: `task-complete:${tool.displayName}`
-        }
-      )
-
-      // Notify renderer
+      // ToolMonitor only knows whether any process for a tool exists. It cannot identify a task
+      // generation, so publishing an OS completion notification here produces startup/probe false
+      // positives. AITaskTracker is the sole task-completion notification owner.
       mainWindow?.webContents.send('tool:complete', tool)
     })
   }
@@ -946,21 +1037,36 @@ app.on('window-all-closed', () => {
 let isQuitting = false
 app.on('before-quit', (event) => {
   if (isQuitting) return
+  if (!closePolicy.quitApproved && mainWindow && !mainWindow.isDestroyed()) {
+    event.preventDefault()
+    requestWindowClose('quit')
+    return
+  }
   isQuitting = true
   event.preventDefault()
 
+  let parked = false
   const forceExitTimer = setTimeout(() => {
     console.error('Main process shutdown exceeded force-exit timeout')
-    app.exit(0)
-  }, 6000)
+    app.exit(parkOnQuit ? 1 : 0)
+  }, MAIN_PROCESS_FORCE_EXIT_TIMEOUT_MS)
   forceExitTimer.unref?.()
 
   void disposeMainProcessRuntime()
+    .then(({ report, killedChildren }) => {
+      if (!parkOnQuit) return
+      parked = killedChildren === 0 && report.failed.length === 0 && report.timedOut.length === 0 &&
+        report.remainingAfter.length === 0 && parkMonitorCheck?.() === true && residentSeat?.markParked() === true
+      if (!parked) console.warn('Workbench did not complete parking; keeping the native tray recovery path')
+    })
     .catch((error) => {
       console.error('Main process shutdown failed:', error)
     })
     .finally(() => {
       clearTimeout(forceExitTimer)
-      app.exit(0)
+      clearInterval(residentPoll)
+      residentSeat?.dispose()
+      // The native tray retains its recovery path on a nonzero workbench exit.
+      app.exit(parkOnQuit && !parked ? 1 : 0)
     })
 })

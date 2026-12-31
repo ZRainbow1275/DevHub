@@ -11,7 +11,10 @@ function signalSnapshot(instanceId: string, percent: number, confidence: number)
       process_cpu_io: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false },
       task_queue: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false },
       watchdog: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false },
-      user_feedback: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false }
+      user_feedback: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false },
+      console_content: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false },
+      spinner_present: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false },
+      ever_active: { weight: 0, rawValue: 0, confidence: 0, contributionPct: 0, weightedValue: 0, effectiveWeight: 0, decayedConfidence: 0, ageMs: 0, stale: false }
     },
     fusedProgress: { instanceId, percent, source: 'fusion', confidence, observedAt: 1 },
     fusedAt: 1,

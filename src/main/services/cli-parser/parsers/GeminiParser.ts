@@ -26,7 +26,10 @@ interface GeminiParseState {
   partialBuffer: string
 }
 
-const DEFAULT_RULE_INPUTS: readonly GeminiPatternRuleInput[] = [
+// source: 01-spec §3.3 — legacy R8 rules (deprecated; preserved for parity/rollback). The bare-word
+// completion ('done'/'completed'/'finished') and the `partial_text` `.` (any non-empty line) were
+// startup-false-complete sources.
+export const DEFAULT_RULE_INPUTS_R8: readonly GeminiPatternRuleInput[] = [
   { kind: 'thinking', regex: '\\bthinking\\b|思考中|reasoning', flags: 'i', confidence: 0.85, ansiStrip: true },
   { kind: 'tool_call', regex: '\\[tool:\\s*([^\\]]+)\\]', flags: 'i', confidence: 0.9, ansiStrip: true },
   { kind: 'tool_call', regex: '\\b(?:calling|running)\\s+tool[:\\s]+([A-Za-z0-9_.:-]+)', flags: 'i', confidence: 0.88, ansiStrip: true },
@@ -35,6 +38,34 @@ const DEFAULT_RULE_INPUTS: readonly GeminiPatternRuleInput[] = [
   { kind: 'rate_limit', regex: 'rate limit|quota|429', flags: 'i', confidence: 0.86, ansiStrip: true },
   { kind: 'safety_block', regex: 'safety|blocked|policy', flags: 'i', confidence: 0.84, ansiStrip: true },
   { kind: 'partial_text', regex: '.', flags: '', confidence: 0.42, ansiStrip: true }
+]
+
+// source: 01-spec §3.3 — strict default rules. Completion requires a full finished phrase (not a
+// bare word in a startup banner); partial_text requires meaningful content (>=3 word chars) rather
+// than any non-empty line. The bare 'gemini>' idle prompt is NOT a completion.
+const DEFAULT_RULE_INPUTS: readonly GeminiPatternRuleInput[] = [
+  // source: 01-spec §3.3 / review idx5 — completion MUST carry a real time unit anchored to the token
+  // end. The old `done\s+in\s+[\d.]+\s*[ms]?` made the unit OPTIONAL (and `[ms]` was a single-char class
+  // that never matched a full 'ms'), so it false-completed on progress/ETA prose ('done in 5 hours of
+  // work remaining', 'done in 3 steps', 'finished in 3 of 10 tasks'). Require a compact unit (ms|s|m|h,
+  // longest-first) followed by a whitespace/EOL boundary so only true completion lines ('done in 500ms',
+  // 'finished in 4.2s') match.
+  // source: 0602 code-review finding #6 — `task\s+complete(?:d)?(?![a-z])` and
+  // `all\s+tasks?\s+complete(?:d)?(?![a-z])` carry an explicit right boundary so `task completely` /
+  // `task completion` do NOT flip to completed (while `task complete` / `task completed` still do).
+  // source: 0602 code-review finding #7 — completion is checked BEFORE thinking so a line carrying BOTH a
+  // thinking token and a genuine completion phrase ('reasoning ... done in 1.2s') is classified completed,
+  // not thinking. Because the completion regex is the STRICT finished-phrase form (a bare 'thinking'/
+  // 'reasoning' line has no finished phrase), this reorder cannot reintroduce the startup-false-complete
+  // the strict regex guards against.
+  { kind: 'completion', regex: '\\b(done\\s+in\\s+[\\d.]+\\s*(?:ms|s|m|h)(?=\\s|$)|completed\\s+successfully|task\\s+complete(?:d)?(?![a-z])|build\\s+complete|finished\\s+in\\s+[\\d.]+\\s*(?:ms|s|m|h)(?=\\s|$)|all\\s+tasks?\\s+complete(?:d)?(?![a-z]))\\b|任务完成|全部完成', flags: 'i', confidence: 0.8, ansiStrip: true },
+  { kind: 'thinking', regex: '\\bthinking\\b|思考中|reasoning', flags: 'i', confidence: 0.85, ansiStrip: true },
+  { kind: 'tool_call', regex: '\\[tool:\\s*([^\\]]+)\\]', flags: 'i', confidence: 0.9, ansiStrip: true },
+  { kind: 'tool_call', regex: '\\b(?:calling|running)\\s+tool[:\\s]+([A-Za-z0-9_.:-]+)', flags: 'i', confidence: 0.88, ansiStrip: true },
+  { kind: 'tool_result', regex: 'tool result|工具结果', flags: 'i', confidence: 0.82, ansiStrip: true },
+  { kind: 'rate_limit', regex: 'rate limit|quota|429', flags: 'i', confidence: 0.86, ansiStrip: true },
+  { kind: 'safety_block', regex: 'safety|blocked|policy', flags: 'i', confidence: 0.84, ansiStrip: true },
+  { kind: 'partial_text', regex: '\\w{3,}', flags: '', confidence: 0.42, ansiStrip: true }
 ]
 
 function stripAnsi(line: string): string {
@@ -69,7 +100,7 @@ function eventTypeForKind(kind: GeminiPatternKind): CliOutputEvent['eventType'] 
   if (kind === 'tool_call' || kind === 'tool_result') return 'tool-use'
   if (kind === 'completion') return 'completion'
   if (kind === 'rate_limit' || kind === 'safety_block') return 'error'
-  if (kind === 'thinking') return 'progress'
+  if (kind === 'thinking') return 'phase_marker'
   if (kind === 'partial_text') return 'message-out'
   return 'unknown'
 }
@@ -151,6 +182,27 @@ export class GeminiParser implements IParser {
     if (!match.rule || kind === 'partial_text' || kind === 'unknown') {
       state.partialBuffer = (state.partialBuffer + line).slice(-4096)
       const fallbackEvent = this.fallback.parseChunk(line, context)[0]
+      // source: review idx3 — a line that is empty after ANSI strip (e.g. a bare control sequence like
+      // ESC[2J / ESC[H, common in the gemini-cli TUI) survives the parseChunk trim+Boolean filter but
+      // the LineBasedStrategy fallback drops it (length===0), so `[0]` is undefined. Spreading
+      // `undefined.payload` threw a TypeError that the upstream catch swallowed (degrading the whole
+      // tail to title-only). Synthesize a minimal schema-valid working event instead of crashing.
+      if (!fallbackEvent) {
+        return cliOutputEventSchema.parse({
+          tool: 'gemini',
+          stream: context.stream,
+          line,
+          progress: null,
+          confidence: 0.4,
+          phase: 'working',
+          observedAt: context.observedAt,
+          eventType: 'message-out',
+          rawSource: 'line',
+          instanceId: context.session.instanceId,
+          sessionId: context.session.sessionId,
+          payload: { kind, ruleVersion: this.ruleVersion }
+        })
+      }
       return { ...fallbackEvent, payload: { ...fallbackEvent.payload, kind, ruleVersion: this.ruleVersion } }
     }
 
@@ -163,7 +215,7 @@ export class GeminiParser implements IParser {
       tool: 'gemini',
       stream: context.stream,
       line,
-      progress: kind === 'thinking' ? 0.25 : kind === 'completion' ? 1 : null,
+      progress: kind === 'completion' ? 1 : null,
       confidence: match.rule.confidence,
       phase: phaseForKind(kind),
       observedAt: context.observedAt,

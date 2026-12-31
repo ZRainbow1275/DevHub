@@ -12,11 +12,11 @@ const TOOL_LABELS: Record<MonitorTool, string> = {
 
 type MonitorPrefsDraft = Pick<MonitorWindowState, 'alwaysOnTop' | 'opacity'>
 
-const MONITOR_POPOUT_LAYOUTS: { value: MonitorPopoutLayout; label: string }[] = [
-  { value: 'compact', label: '紧凑' },
-  { value: 'progress-only', label: '仅进度' },
-  { value: 'events-only', label: '仅事件' }
-]
+const MONITOR_POPOUT_LAYOUTS = [
+  { value: 'compact', labelKey: 'ops.r8.monitorWindow.layoutCompact', fallback: 'Compact' },
+  { value: 'progress-only', labelKey: 'ops.r8.monitorWindow.layoutProgressOnly', fallback: 'Progress only' },
+  { value: 'events-only', labelKey: 'ops.r8.monitorWindow.layoutEventsOnly', fallback: 'Events only' }
+] as const satisfies ReadonlyArray<{ value: MonitorPopoutLayout; labelKey: string; fallback: string }>
 
 function formatPercent(value: number): string {
   return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`
@@ -78,7 +78,7 @@ export function MonitorWindowCards({
   onPrefsChange?: (patch: Partial<MonitorPrefsDraft>) => void
   showWindowControls?: boolean
 }) {
-  const { t } = useT()
+  const { locale, t } = useT()
   const [layoutMenuTool, setLayoutMenuTool] = useState<MonitorTool | null>(null)
   const layoutMenuRef = useRef<HTMLDivElement | null>(null)
 
@@ -93,13 +93,18 @@ export function MonitorWindowCards({
   }, [layoutMenuTool])
 
   if (!snapshot) {
-    return <div className="text-sm text-text-muted">等待真实 monitor:snapshot 数据</div>
+    return <div className="text-sm text-text-muted">{t('ops.r8.monitorWindow.waitingSnapshot', 'Waiting for real monitor:snapshot data')}</div>
   }
 
   const visibleCards = targetTool ? snapshot.cards.filter(card => card.tool === targetTool) : snapshot.cards
 
   return (
-    <div className="space-y-4" data-r8c-monitor-window="true">
+    <div
+      className="space-y-4"
+      data-r8c-monitor-window="true"
+      data-r8-content-surface="monitor"
+      data-r8-content-target={targetTool ?? 'all'}
+    >
       <div className="grid gap-3 xl:grid-cols-5">
         {visibleCards.map(card => {
           const progressValue = card.progress?.percent ?? 0
@@ -119,7 +124,9 @@ export function MonitorWindowCards({
           return (
             <div
               role="button"
-              aria-label={`${TOOL_LABELS[card.tool]} 监控卡片，状态 ${card.currentPhase}`}
+              aria-label={t('ops.r8.monitorWindow.cardAria', '{{tool}} monitor card, status {{status}}')
+                .replace('{{tool}}', TOOL_LABELS[card.tool])
+                .replace('{{status}}', card.currentPhase)}
               tabIndex={0}
               key={card.tool}
               data-tool={card.tool}
@@ -147,7 +154,7 @@ export function MonitorWindowCards({
 
               <div className="mb-3 flex items-center justify-between gap-2">
                 <span className={poppedOut ? 'text-[10px] font-bold uppercase tracking-wider text-accent' : 'text-[10px] uppercase tracking-wider text-text-muted'}>
-                  {poppedOut ? '已弹出' : '主面板'}
+                  {poppedOut ? t('ops.r8.monitorWindow.poppedOut', 'Popped out') : t('ops.r8.monitorWindow.mainPanel', 'Main panel')}
                 </span>
                 {onOpenPopout && !targetTool && (
                   <button
@@ -158,7 +165,7 @@ export function MonitorWindowCards({
                       onOpenPopout(card.tool, 'compact')
                     }}
                   >
-                    弹出
+                    {t('ops.r8.monitorWindow.popout', 'Pop out')}
                   </button>
                 )}
                 {canChangeLayout && (
@@ -169,7 +176,7 @@ export function MonitorWindowCards({
                     className="border border-surface-700 bg-surface-900 px-2 py-1 text-[10px] font-bold text-text-secondary hover:border-accent hover:text-accent radius-sm"
                     onClick={openLayoutMenu}
                   >
-                    布局
+                    {t('ops.r8.monitorWindow.layout', 'Layout')}
                   </button>
                 )}
               </div>
@@ -196,7 +203,7 @@ export function MonitorWindowCards({
                         setLayoutMenuTool(null)
                       }}
                     >
-                      {option.label}
+                      {t(option.labelKey, option.fallback)}
                     </button>
                   ))}
                 </div>
@@ -217,20 +224,20 @@ export function MonitorWindowCards({
 
               {activeLayout === 'compact' && (
                 <div className="grid grid-cols-2 gap-2 text-[11px]">
-                  <span className="text-text-muted">进度</span>
+                  <span className="text-text-muted">{t('ops.r8.monitorWindow.progress', 'Progress')}</span>
                   <span className="text-right font-mono text-text-primary">{formatPercent(progressValue)}</span>
-                  <span className="text-text-muted">实例</span>
+                  <span className="text-text-muted">{t('ops.r8.monitorWindow.instances', 'Instances')}</span>
                   <span className="text-right font-mono text-text-primary">{card.instanceCount}</span>
-                  <span className="text-text-muted">Tokens</span>
+                  <span className="text-text-muted">{t('monitor.labels.tokens', 'Tokens')}</span>
                   <span className="text-right font-mono text-text-primary">{card.tokens ? `${card.tokens.input}/${card.tokens.output}` : 'N/A'}</span>
-                  <span className="text-text-muted">Cost</span>
+                  <span className="text-text-muted">{t('ops.r8.monitorWindow.cost', 'Cost')}</span>
                   <span className="text-right font-mono text-text-primary">{card.costUsd === null ? 'N/A' : `$${card.costUsd.toFixed(4)}`}</span>
                 </div>
               )}
 
               {activeLayout === 'events-only' && (
                 <div className="space-y-1 text-[11px]" data-monitor-popout-events={card.tool}>
-                  {(card.recentEvents.length > 0 ? card.recentEvents.slice(-3) : [{ line: '暂无实时事件', observedAt: 0 }]).map((event, index) => (
+                  {(card.recentEvents.length > 0 ? card.recentEvents.slice(-3) : [{ line: t('ops.r8.monitorWindow.noLiveEvents', 'No live events'), observedAt: 0 }]).map((event, index) => (
                     <div key={`${card.tool}-event-${index}`} className="border border-surface-800 bg-surface-900 px-2 py-1 text-text-secondary radius-sm">
                       <span className="font-mono text-text-muted">{event.observedAt ? new Date(event.observedAt).toLocaleTimeString() : '--:--:--'}</span>
                       <span className="ml-2">{event.line}</span>
@@ -256,7 +263,7 @@ export function MonitorWindowCards({
           </label>
           <label className="grid gap-1 text-sm">
             <span className="flex items-center justify-between gap-3 text-text-secondary">
-              <span>Opacity</span>
+              <span>{t('monitor.labels.opacity', 'Opacity')}</span>
               <span className="font-mono text-text-primary">{formatPercent(prefsDraft.opacity)}</span>
             </span>
             <input
@@ -273,7 +280,7 @@ export function MonitorWindowCards({
       )}
 
       <div className="text-[11px] text-text-muted">
-        Snapshot: {new Date(snapshot.collectedAt).toLocaleTimeString()} / stream: monitor:snapshot-stream
+        {t('ops.r8.monitorWindow.snapshot', 'Snapshot')}: {new Date(snapshot.collectedAt).toLocaleTimeString(locale === 'zh-CN' ? 'zh-CN' : 'en-US')} / stream: monitor:snapshot-stream
       </div>
     </div>
   )

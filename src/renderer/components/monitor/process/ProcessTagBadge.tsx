@@ -1,4 +1,5 @@
 import type { ProcessTag, ProcessTagColor } from '@shared/schemas/r8-runtime'
+import { useT } from '../../../hooks/useT'
 import { TagIcon } from '../../icons'
 
 const TAG_COLOR_VAR: Record<ProcessTagColor, string> = {
@@ -26,10 +27,11 @@ export function ProcessTagBadge({
   compact?: boolean
   onClick?: () => void
 }) {
+  const { t } = useT()
   if (!tag && !showEmpty) return null
 
   const color = processTagColorValue(tag?.color)
-  const label = tag?.tag ?? '添加标签'
+  const label = tag?.tag ?? t('monitor.process.actions.addTag')
 
   return (
     <button

@@ -2,6 +2,7 @@ import type { KeyboardEvent } from 'react'
 import type { ProcessTag, TreemapLayout, TreemapNode } from '@shared/schemas/r8-runtime'
 import { formatBytes } from '../../../utils/formatNumber'
 import { processTagColorValue } from './ProcessTagBadge'
+import { useT } from '../../../hooks/useT'
 
 export function ProcessTreemapTile({
   node,
@@ -18,6 +19,7 @@ export function ProcessTreemapTile({
   onSelect: (pid: number) => void
   onShowDetail: (pid: number) => void
 }) {
+  const { t } = useT()
   const width = Math.max(0, node.x1 - node.x0)
   const height = Math.max(0, node.y1 - node.y0)
   const tagColor = tag ? processTagColorValue(tag.color) : undefined
@@ -25,9 +27,17 @@ export function ProcessTreemapTile({
     ? `color-mix(in srgb, ${tagColor} 48%, transparent)`
     : node.color?.startsWith('hsl(') ? node.color : node.color === 'warning' ? 'rgba(245, 158, 11, 0.45)' : 'rgba(56, 189, 248, 0.35)'
   if (width < 1 || height < 1) return null
+  const formattedMemory = formatBytes(node.value)
   const tileLabel = tag
-    ? `${node.exe} PID ${node.pid}，标签 ${tag.tag}，内存 ${formatBytes(node.value)}`
-    : `${node.exe} PID ${node.pid}，内存 ${formatBytes(node.value)}`
+    ? t('monitor.process.treemap.tileAriaWithTag')
+        .replace('{{exe}}', node.exe)
+        .replace('{{pid}}', String(node.pid))
+        .replace('{{tag}}', tag.tag)
+        .replace('{{memory}}', formattedMemory)
+    : t('monitor.process.treemap.tileAria')
+        .replace('{{exe}}', node.exe)
+        .replace('{{pid}}', String(node.pid))
+        .replace('{{memory}}', formattedMemory)
   const activateTile = () => {
     onSelect(node.pid)
     onShowDetail(node.pid)
@@ -60,7 +70,7 @@ export function ProcessTreemapTile({
       {width > 72 && height > 34 ? (
         <>
           <text className="fill-text-primary text-[11px] font-semibold" x={node.x0 + 6} y={node.y0 + 16}>{node.exe}</text>
-          <text className="fill-text-muted text-[10px]" x={node.x0 + 6} y={node.y0 + 30}>{tag ? `${tag.tag} / ${formatBytes(node.value)}` : formatBytes(node.value)}</text>
+          <text className="fill-text-muted text-[10px]" x={node.x0 + 6} y={node.y0 + 30}>{tag ? `${tag.tag} / ${formattedMemory}` : formattedMemory}</text>
         </>
       ) : null}
     </g>

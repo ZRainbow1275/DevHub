@@ -22,10 +22,20 @@ function createRequest(input: {
   confirmed?: boolean
   dryRun?: boolean
 }): ProcessBatchRequest {
+  const targets = input.action === 'kill'
+    || input.action === 'focus'
+    || input.action === 'inject-text'
+    || input.action === 'add-watchdog'
+    ? input.pids.map(pid => ({ kind: 'process' as const, pid, processStartedAt: 1_000 + pid }))
+    : undefined
   return processBatchRequestSchema.parse({
     args: {},
     confirmed: false,
     dryRun: false,
+    ...(targets ? { targets } : {}),
+    ...(input.confirmed || input.action === 'focus' || input.action === 'inject-text'
+      ? { confirmedBy: 'process-batch-test-confirmation' }
+      : {}),
     ...input
   })
 }
@@ -102,7 +112,8 @@ class LocalScanner implements ProcessBatchScanner {
     return this.processes.get(pid) ?? null
   }
 
-  async killProcess(pid: number): Promise<boolean> {
+  async killExactProcess(target: { pid: number; processStartedAt: number }): Promise<boolean> {
+    const { pid } = target
     this.calls.push(`kill:${pid}`)
     const gate = this.killGate.get(pid)
     if (gate) await gate
@@ -181,6 +192,31 @@ class LocalRuntimeService implements ProcessBatchRuntimeService {
 }
 
 describe('ProcessBatchExecutor', () => {
+  it('publishes each job through its requester-owned channel instead of the constructor fallback', async () => {
+    const scanner = new LocalScanner()
+    const fallbackPublisher = vi.fn()
+    const ownerPublisher = vi.fn()
+    const executor = new ProcessBatchExecutor(scanner, fallbackPublisher)
+
+    const started = executor.run(createRequest({
+      action: 'tag',
+      pids: [4201],
+      args: { tag: 'owner-bound' },
+      dryRun: true
+    }), ownerPublisher)
+    await executor.waitForIdle(started.jobId)
+
+    expect(ownerPublisher).toHaveBeenCalledWith(expect.objectContaining({
+      jobId: started.jobId,
+      state: 'running'
+    }))
+    expect(ownerPublisher).toHaveBeenCalledWith(expect.objectContaining({
+      jobId: started.jobId,
+      state: 'completed'
+    }))
+    expect(fallbackPublisher).not.toHaveBeenCalled()
+  })
+
   it('rejects destructive process actions until confirmed', () => {
     const scanner = new LocalScanner()
     const executor = new ProcessBatchExecutor(scanner, vi.fn())
@@ -202,6 +238,27 @@ describe('ProcessBatchExecutor', () => {
     }))).toThrow(/E_NEEDS_CONFIRM/)
   })
 
+  it('revalidates the strict batch contract before registering a job', () => {
+    const scanner = new LocalScanner()
+    const executor = new ProcessBatchExecutor(scanner, vi.fn())
+
+    expect(() => executor.run({
+      action: 'tag',
+      pids: [4201, 4201],
+      args: { tag: 'duplicate' },
+      confirmed: false,
+      dryRun: true
+    } as ProcessBatchRequest)).toThrow()
+    expect(() => executor.run({
+      action: 'tag',
+      pids: [4201],
+      args: { tag: 'unknown' },
+      confirmed: false,
+      dryRun: true,
+      unexpected: true
+    } as unknown as ProcessBatchRequest)).toThrow()
+  })
+
   it('dispatches all six process actions through real adapters and publishes progress', async () => {
     const scanner = new LocalScanner()
     const windowManager = new LocalWindowManager()
@@ -209,7 +266,7 @@ describe('ProcessBatchExecutor', () => {
     const runtimeService = new LocalRuntimeService()
     const events = vi.fn()
 
-    scanner.processes.set(4201, createProcessInfo({ pid: 4201, name: 'codex.exe', command: 'codex' }))
+    scanner.processes.set(4201, createProcessInfo({ pid: 4201, name: 'codex.exe', command: 'codex', startTimeReal: 5_201 }))
     windowManager.windows = [createWindowInfo({ pid: 4201, hwnd: 9001 })]
 
     const executor = new ProcessBatchExecutor(scanner, events, {
@@ -244,7 +301,31 @@ describe('ProcessBatchExecutor', () => {
     expect(events).toHaveBeenCalledWith(expect.objectContaining({ state: 'completed' }))
   })
 
-  it('uses an explicit hwnd to disambiguate multi-window process actions', async () => {
+  it('refuses to register a watchdog when the selected process generation was replaced', async () => {
+    const scanner = new LocalScanner()
+    const runtimeService = new LocalRuntimeService()
+    scanner.processes.set(4201, createProcessInfo({
+      pid: 4201,
+      name: 'codex.exe',
+      command: 'codex',
+      startTimeReal: 9_999
+    }))
+    const executor = new ProcessBatchExecutor(scanner, vi.fn(), { runtimeService })
+
+    const job = executor.run(createRequest({
+      action: 'add-watchdog',
+      pids: [4201],
+      confirmed: true
+    }))
+    const progress = await executor.waitForIdle(job.jobId)
+
+    expect(progress.results).toEqual([
+      expect.objectContaining({ pid: 4201, status: 'failed', error: expect.stringContaining('E_STALE') })
+    ])
+    expect(runtimeService.calls).toEqual([])
+  })
+
+  it('keeps legacy internal focus disambiguation but rejects raw HWND text injection', async () => {
     const scanner = new LocalScanner()
     const windowManager = new LocalWindowManager()
     scanner.processes.set(4201, createProcessInfo({ pid: 4201 }))
@@ -257,35 +338,22 @@ describe('ProcessBatchExecutor', () => {
     const focus = executor.run(createRequest({ action: 'focus', args: { hwnd: 9002 }, pids: [4201] }))
     expect(await executor.waitForIdle(focus.jobId)).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
 
-    const inject = executor.run(createRequest({
+    expect(() => createRequest({
       action: 'inject-text',
       args: { hwnd: 9002, text: 'hello' },
       confirmed: true,
       pids: [4201]
-    }))
-    expect(await executor.waitForIdle(inject.jobId)).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-    expect(windowManager.calls).toEqual(['scan-windows:false', 'focus:9002', 'scan-windows:false', 'inject:9002:hello'])
+    })).toThrow(/Unrecognized key/)
+    expect(windowManager.calls).toEqual(['scan-windows:false', 'focus:9002'])
   })
 
-  it('trusts an explicit hwnd when live scanning misses the target window', async () => {
-    const scanner = new LocalScanner()
-    const windowManager = new LocalWindowManager()
-    scanner.processes.set(4201, createProcessInfo({ pid: 4201 }))
-    windowManager.windows = []
-
-    const executor = new ProcessBatchExecutor(scanner, vi.fn(), { windowManager })
-    const inject = executor.run(createRequest({
+  it('never trusts a renderer-provided raw HWND when exact text target resolution is unavailable', () => {
+    expect(() => createRequest({
       action: 'inject-text',
       args: { hwnd: 9003, text: 'hello' },
       confirmed: true,
       pids: [4201]
-    }))
-
-    const progress = await executor.waitForIdle(inject.jobId)
-
-    expect(progress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-    expect(progress.results[0]).toMatchObject({ pid: 4201, status: 'ok' })
-    expect(windowManager.calls).toEqual(['scan-windows:false', 'scan-windows:true', 'inject:9003:hello'])
+    })).toThrow(/Unrecognized key/)
   })
 
   it('terminates a real child process by PID without killing by process name', async () => {
@@ -343,6 +411,21 @@ describe('ProcessBatchExecutor', () => {
     expect(cancelled).toEqual({ jobId, cancelled: true, skipped: 2 })
     expect(progress.state).toBe('cancelled')
     expect(progress.results.filter(result => result.status === 'skipped')).toHaveLength(2)
+    expect(events.mock.calls.some(([event]) => {
+      if (typeof event !== 'object' || event === null) return false
+      const progressEvent = event as { state?: unknown; completed?: unknown; total?: unknown }
+      return (progressEvent.state === 'cancelled' || progressEvent.state === 'completed')
+        && progressEvent.completed !== progressEvent.total
+    })).toBe(false)
+  })
+
+  it('reclaims terminal jobs after the retention window', async () => {
+    const executor = new ProcessBatchExecutor(new LocalScanner(), vi.fn(), { jobRetentionMs: 1 })
+    const { jobId } = executor.run(createRequest({ action: 'export-diag', pids: [4201] }))
+    await executor.waitForIdle(jobId)
+    await new Promise(resolve => setTimeout(resolve, 10))
+
+    expect(() => executor.getProgress(jobId)).toThrow(/E_NOT_FOUND/)
   })
 
   it('rolls back process tags during the five-second undo window', async () => {

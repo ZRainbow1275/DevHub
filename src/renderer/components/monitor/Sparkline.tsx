@@ -84,7 +84,9 @@ export const Sparkline = memo(function Sparkline({
       height={height}
       className={className}
       viewBox={`0 0 ${width} ${height}`}
-      aria-label={`Sparkline: min ${Math.min(...data).toFixed(1)}, max ${Math.max(...data).toFixed(1)}`}
+      aria-label={t('monitor.labels.sparklineRange', 'Sparkline: min {{min}}, max {{max}}')
+        .replace('{{min}}', Math.min(...data).toFixed(1))
+        .replace('{{max}}', Math.max(...data).toFixed(1))}
     >
       {/* Area fill */}
       {fillOpacity > 0 && (

@@ -20,28 +20,15 @@
    Theme Transition - Smooth switching
    ======================================== */
 
-/*
- * Theme transition is applied via [data-theme-transitioning] attribute.
- * The attribute is set before theme switch and removed after transition.
- * This avoids permanent transition cost on every CSS var change.
- */
-[data-theme-transitioning],
-[data-theme-transitioning] *,
-[data-theme-transitioning] *::before,
-[data-theme-transitioning] *::after {
-  transition:
-    background-color var(--duration-theme) var(--ease-in-out),
-    background var(--duration-theme) var(--ease-in-out),
-    color var(--duration-theme) var(--ease-in-out),
-    border-color var(--duration-theme) var(--ease-in-out),
-    border-radius var(--duration-theme) var(--ease-in-out),
-    box-shadow var(--duration-theme) var(--ease-in-out),
-    padding var(--duration-theme) var(--ease-in-out),
-    gap var(--duration-theme) var(--ease-in-out),
-    fill var(--duration-theme) var(--ease-in-out),
-    stroke var(--duration-theme) var(--ease-in-out),
-    letter-spacing var(--duration-theme) var(--ease-in-out),
-    font-weight var(--duration-theme) var(--ease-in-out) !important;
+/* Keep theme changes from animating layout and decorations across the whole tree. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-theme-transitioning]:not([data-motion-level="reduced"]):not([data-motion-reduced="true"]):not([data-a11y-reduced-motion="true"])
+    :is(body, .responsive-app-shell, [aria-labelledby="settings-dialog-title"]) {
+    transition:
+      background-color var(--duration-theme) var(--ease-in-out),
+      color var(--duration-theme) var(--ease-in-out),
+      border-color var(--duration-theme) var(--ease-in-out);
+  }
 }
 
 /* ========================================

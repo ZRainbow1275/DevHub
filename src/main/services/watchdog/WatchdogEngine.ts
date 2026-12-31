@@ -4,8 +4,8 @@ export type WatchdogMode = 'lenient' | 'strict'
 export type WatchdogActionPolicy = 'restart' | 'fallback-tool' | 'escalate-model' | 'human-intervention' | 'log-only'
 export type WatchdogPhase = 'receiving-input' | 'thinking' | 'running' | 'awaiting-human'
 export type WatchdogInstanceState = 'healthy' | 'suspect' | 'stuck' | 'restarting' | 'fallback-pending' | 'human-pending' | 'dead'
-export type PidLivenessState = 'alive' | 'dead' | 'unknown'
-export type PidLivenessProbe = (pid: number) => PidLivenessState
+export type PidLivenessState = 'alive' | 'dead' | 'unknown' | 'stale'
+export type PidLivenessProbe = (target: { pid: number; processStartedAt: number }) => PidLivenessState
 
 export interface WatchdogStore {
   get(key: string, defaultValue?: unknown): unknown
@@ -28,6 +28,7 @@ export interface WatchdogResourceLoad {
 export interface HeartbeatBeat {
   ts: number
   instanceId: string
+  processStartedAt: number
   source: HeartbeatSource
   weight: number
   detail?: Record<string, unknown>
@@ -36,6 +37,7 @@ export interface HeartbeatBeat {
 export interface WatchdogInstance {
   instanceId: string
   pid: number
+  processStartedAt: number
   alias?: string
   tool: WatchdogTool
   mode: WatchdogMode
@@ -56,6 +58,7 @@ export interface WatchdogEvent {
   type: 'heartbeat' | 'state-change' | 'action-taken' | 'storm-detected' | 'configure' | 'self-check' | 'manual-restart-override'
   at: number
   instanceId?: string
+  processStartedAt?: number
   data: Record<string, unknown>
 }
 
@@ -135,13 +138,15 @@ export class WatchdogEngine {
     return this.status()
   }
 
-  registerInstance(input: { instanceId: string; pid: number; tool: WatchdogTool; alias?: string; mode?: WatchdogMode; graceMs?: number; phase?: WatchdogPhase; actionPolicy?: WatchdogActionPolicy; resourceLoad?: WatchdogResourceLoad }): WatchdogInstance {
+  registerInstance(input: { instanceId: string; pid: number; processStartedAt: number; tool: WatchdogTool; alias?: string; mode?: WatchdogMode; graceMs?: number; phase?: WatchdogPhase; actionPolicy?: WatchdogActionPolicy; resourceLoad?: WatchdogResourceLoad }): WatchdogInstance {
     if (!Number.isInteger(input.pid) || input.pid <= 0) throw new Error('E_VALIDATION:pid must be positive')
+    if (!Number.isSafeInteger(input.processStartedAt) || input.processStartedAt <= 0) throw new Error('E_VALIDATION:processStartedAt must be positive')
     const config = this.config()
     const now = this.now()
     const instance: WatchdogInstance = {
       instanceId: input.instanceId,
       pid: input.pid,
+      processStartedAt: input.processStartedAt,
       alias: input.alias,
       tool: input.tool,
       mode: input.mode ?? 'lenient',
@@ -167,11 +172,24 @@ export class WatchdogEngine {
     const index = instances.findIndex(instance => instance.instanceId === beat.instanceId)
     if (index < 0) throw new Error('E_NOT_FOUND:watchdog instance not found')
     const instance = instances[index]
+    if (beat.processStartedAt !== instance.processStartedAt) {
+      throw new Error('E_STALE:heartbeat process generation does not match watchdog instance')
+    }
+    const identity = this.pidLiveness(instance)
+    if (identity !== 'alive') {
+      const code = identity === 'stale' ? 'E_STALE' : identity === 'dead' ? 'E_EXITED' : 'E_NOT_READY'
+      throw new Error(`${code}:watchdog process identity is ${identity}`)
+    }
     const acceptedBySourceGate = instance.enabledSources.includes(beat.source)
     instances[index] = acceptedBySourceGate ? { ...instance, lastHeartbeatAt: beat.ts, state: 'healthy' } : instance
     this.persistInstances(instances)
     this.store.set('watchdogBeats', [beat, ...this.beats()].slice(0, 5000))
-    this.appendEvent({ type: 'heartbeat', instanceId: beat.instanceId, data: { source: beat.source, weight: beat.weight, ts: beat.ts, accepted: acceptedBySourceGate } })
+    this.appendEvent({
+      type: 'heartbeat',
+      instanceId: beat.instanceId,
+      processStartedAt: beat.processStartedAt,
+      data: { source: beat.source, weight: beat.weight, ts: beat.ts, accepted: acceptedBySourceGate }
+    })
     return beat
   }
 
@@ -201,11 +219,14 @@ export class WatchdogEngine {
   }
 
   private evaluateInstance(instance: WatchdogInstance, now: number, config: WatchdogConfig): WatchdogInstance {
-    if (this.pidLiveness(instance.pid) === 'dead' && !['restarting', 'fallback-pending', 'human-pending', 'dead'].includes(instance.state)) {
+    const identity = this.pidLiveness(instance)
+    if (identity === 'stale') return this.setInstanceState(instance, 'dead', 'pid-generation-changed')
+    if (identity === 'unknown') return this.setInstanceState(instance, 'suspect', 'pid-identity-unavailable')
+    if (identity === 'dead' && !['restarting', 'fallback-pending', 'human-pending', 'dead'].includes(instance.state)) {
       const stuck = this.setInstanceState({ ...instance, consecutiveStuckCount: instance.consecutiveStuckCount + 1 }, 'stuck', 'pid-exited')
       return this.applyAction(stuck, now, config)
     }
-    const memoryOverLimit = this.memoryOverLimit(instance.instanceId, config.memoryRestartMb)
+    const memoryOverLimit = this.memoryOverLimit(instance, config.memoryRestartMb)
     if (memoryOverLimit && !['restarting', 'fallback-pending', 'human-pending', 'dead'].includes(instance.state)) {
       const stuck = this.setInstanceState({ ...instance, consecutiveStuckCount: instance.consecutiveStuckCount + 1 }, 'stuck', 'memory-over-limit')
       return this.applyAction(stuck, now, config, 'memory-over-limit', memoryOverLimit)
@@ -225,7 +246,10 @@ export class WatchdogEngine {
 
   private acceptedHeartbeatAt(instance: WatchdogInstance, now: number, timeoutMs: number): number | null {
     const recent = this.beats()
-      .filter(beat => beat.instanceId === instance.instanceId && instance.enabledSources.includes(beat.source) && now - beat.ts <= timeoutMs)
+      .filter(beat => beat.instanceId === instance.instanceId
+        && beat.processStartedAt === instance.processStartedAt
+        && instance.enabledSources.includes(beat.source)
+        && now - beat.ts <= timeoutMs)
       .sort((left, right) => right.ts - left.ts)
     if (recent.length === 0) return null
     if (instance.mode === 'lenient') return this.highestWeightBeat(recent).ts
@@ -236,6 +260,9 @@ export class WatchdogEngine {
   }
 
   private applyAction(instance: WatchdogInstance, now: number, config: WatchdogConfig, reason = 'watchdog-stuck', context: Record<string, unknown> = {}): WatchdogInstance {
+    const identity = this.pidLiveness(instance)
+    if (identity === 'stale') return this.setInstanceState(instance, 'dead', 'pid-generation-changed-before-action')
+    if (identity === 'unknown') return this.setInstanceState(instance, 'suspect', 'pid-identity-unavailable-before-action')
     const recentRestarts = this.restartEvents(now, ONE_HOUR_MS)
     if (recentRestarts.length >= config.maxRestartsPerHour) {
       this.appendEvent({ type: 'storm-detected', instanceId: instance.instanceId, data: { maxRestartsPerHour: config.maxRestartsPerHour, recentRestarts: recentRestarts.length, reason, ...context } })
@@ -256,7 +283,7 @@ export class WatchdogEngine {
       return this.setInstanceState(instance, 'fallback-pending', instance.actionPolicy)
     }
     this.appendEvent({ type: 'action-taken', instanceId: instance.instanceId, data: { action: 'restart', reason, ...context } })
-    return this.setInstanceState({ ...instance, graceUntil: now + this.adjustedGraceMs(config.restartGraceMs, this.latestResourceLoad(instance.instanceId)) }, 'restarting', reason === 'memory-over-limit' ? 'memory-over-limit-restart-requested' : 'restart-requested')
+    return this.setInstanceState({ ...instance, graceUntil: now + this.adjustedGraceMs(config.restartGraceMs, this.latestResourceLoad(instance)) }, 'restarting', reason === 'memory-over-limit' ? 'memory-over-limit-restart-requested' : 'restart-requested')
   }
 
   private setInstanceState(instance: WatchdogInstance, next: WatchdogInstanceState, reason: string): WatchdogInstance {
@@ -340,9 +367,12 @@ export class WatchdogEngine {
     return this.hasHighResourceLoad(resourceLoad) ? Math.ceil(baseMs * 1.5) : baseMs
   }
 
-  private latestResourceLoad(instanceId: string): WatchdogResourceLoad | undefined {
+  private latestResourceLoad(instance: Pick<WatchdogInstance, 'instanceId' | 'processStartedAt'>): WatchdogResourceLoad | undefined {
     const latestBeat = this.beats()
-      .filter(beat => beat.instanceId === instanceId && beat.detail && typeof beat.detail === 'object')
+      .filter(beat => beat.instanceId === instance.instanceId
+        && beat.processStartedAt === instance.processStartedAt
+        && beat.detail
+        && typeof beat.detail === 'object')
       .sort((left, right) => right.ts - left.ts)[0]
     if (!latestBeat?.detail) return undefined
     return {
@@ -352,9 +382,9 @@ export class WatchdogEngine {
     }
   }
 
-  private memoryOverLimit(instanceId: string, memoryRestartMb: number): Record<string, unknown> | null {
+  private memoryOverLimit(instance: Pick<WatchdogInstance, 'instanceId' | 'processStartedAt'>, memoryRestartMb: number): Record<string, unknown> | null {
     if (memoryRestartMb <= 0) return null
-    const load = this.latestResourceLoad(instanceId)
+    const load = this.latestResourceLoad(instance)
     if (typeof load?.memoryMb !== 'number' || load.memoryMb <= memoryRestartMb) return null
     return {
       memoryMb: load.memoryMb,
@@ -402,6 +432,7 @@ export class WatchdogEngine {
   private parseHeartbeat(input: HeartbeatBeat): HeartbeatBeat {
     if (!Number.isInteger(input.ts) || input.ts < 0) throw new Error('E_VALIDATION:heartbeat ts must be nonnegative integer')
     if (typeof input.instanceId !== 'string' || input.instanceId.length === 0) throw new Error('E_VALIDATION:instanceId is required')
+    if (!Number.isSafeInteger(input.processStartedAt) || input.processStartedAt <= 0) throw new Error('E_VALIDATION:heartbeat processStartedAt must be positive')
     if (!DEFAULT_SOURCES.includes(input.source)) throw new Error('E_VALIDATION:unknown heartbeat source')
     if (typeof input.weight !== 'number' || input.weight < 0 || input.weight > 1) throw new Error('E_VALIDATION:heartbeat weight must be between 0 and 1')
     return input
@@ -427,7 +458,20 @@ export class WatchdogEngine {
   }
 
   private appendEvent(input: Omit<WatchdogEvent, 'eventId' | 'at'> & { at?: number }): WatchdogEvent {
-    const event: WatchdogEvent = { eventId: `watchdog-${Math.random().toString(36).slice(2)}`, at: input.at ?? this.now(), type: input.type, instanceId: input.instanceId, data: input.data }
+    const processStartedAt = input.instanceId
+      ? input.processStartedAt ?? this.listInstances().find(instance => instance.instanceId === input.instanceId)?.processStartedAt
+      : undefined
+    if (input.instanceId && (!Number.isSafeInteger(processStartedAt) || Number(processStartedAt) <= 0)) {
+      throw new Error('E_NOT_READY:watchdog event process generation is unavailable')
+    }
+    const event: WatchdogEvent = {
+      eventId: `watchdog-${Math.random().toString(36).slice(2)}`,
+      at: input.at ?? this.now(),
+      type: input.type,
+      instanceId: input.instanceId,
+      processStartedAt,
+      data: input.data
+    }
     this.store.set('watchdogHistory', [event, ...this.events()].slice(0, 5000))
     return event
   }
@@ -459,18 +503,34 @@ export class WatchdogEngine {
   private isInstance(value: unknown): value is WatchdogInstance {
     if (!value || typeof value !== 'object') return false
     const item = value as Partial<WatchdogInstance>
-    return typeof item.instanceId === 'string' && typeof item.pid === 'number' && typeof item.tool === 'string' && typeof item.state === 'string'
+    return typeof item.instanceId === 'string'
+      && typeof item.pid === 'number'
+      && Number.isSafeInteger(item.processStartedAt)
+      && Number(item.processStartedAt) > 0
+      && typeof item.tool === 'string'
+      && typeof item.state === 'string'
   }
 
   private isBeat(value: unknown): value is HeartbeatBeat {
     if (!value || typeof value !== 'object') return false
     const item = value as Partial<HeartbeatBeat>
-    return typeof item.ts === 'number' && typeof item.instanceId === 'string' && typeof item.source === 'string' && typeof item.weight === 'number'
+    return typeof item.ts === 'number'
+      && typeof item.instanceId === 'string'
+      && Number.isSafeInteger(item.processStartedAt)
+      && Number(item.processStartedAt) > 0
+      && typeof item.source === 'string'
+      && typeof item.weight === 'number'
   }
 
   private isEvent(value: unknown): value is WatchdogEvent {
     if (!value || typeof value !== 'object') return false
     const item = value as Partial<WatchdogEvent>
-    return typeof item.eventId === 'string' && typeof item.type === 'string' && typeof item.at === 'number' && typeof item.data === 'object'
+    const validGeneration = item.processStartedAt === undefined
+      || (Number.isSafeInteger(item.processStartedAt) && Number(item.processStartedAt) > 0)
+    return typeof item.eventId === 'string'
+      && typeof item.type === 'string'
+      && typeof item.at === 'number'
+      && typeof item.data === 'object'
+      && validGeneration
   }
 }

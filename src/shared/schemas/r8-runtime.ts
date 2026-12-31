@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { processMeasurementAvailabilitySchema } from './system-monitor'
 import { featureFlagNameSchema } from '../feature-flags'
 import {
   THEME_DECORATION_KIND_VALUES,
@@ -9,7 +10,10 @@ import {
   PORT_POPOUT_LIMITS,
   PortPopoutPositionSchema,
   PortPopoutSizeSchema,
-  PortPopoutTriggerSchema
+  PortPopoutTriggerSchema,
+  PortDetailOwnerSchema,
+  PortDetailTargetSchema,
+  PortPopoutViewSyncStateSchema
 } from '../types-extended'
 import { DECORATION_LIMITS } from '../theme-decorations'
 export { DECORATION_LIMITS } from '../theme-decorations'
@@ -67,11 +71,14 @@ import {
   toolClearOverrideResponseSchema,
   toolDetectAllRequestSchema,
   toolDetectOneRequestSchema,
+  aiToolTypeSchema,
   toolDetectResultSchema,
   toolDetectionStateSchema,
   toolNameSchema,
   toolOverrideRequestSchema,
-  toolOverrideResponseSchema
+  toolOverrideResponseSchema,
+  toolSignatureRegistrySchema,
+  toolSignatureSchema
 } from './tool-detect'
 export * from './tool-detect'
 import {
@@ -182,6 +189,15 @@ import {
   injectWhitelistGateSchema,
   injectWhitelistScopeSchema,
   normalizedInjectActionSchema,
+  requestContinueConfigSchema,
+  requestContinueArmStateSchema,
+  requestContinueSchedulerStateSchema,
+  requestContinueGateSchema,
+  requestContinueArmRequestSchema,
+  requestContinueDisarmRequestSchema,
+  requestContinueConfigSetRequestSchema,
+  requestContinueArmEntrySchema,
+  requestContinueSchedulerStreamPayloadSchema,
   resolvedInjectTargetSchema
 } from './inject'
 export * from './inject'
@@ -343,6 +359,112 @@ import {
   weightAdjustmentSchema
 } from './misreport'
 export * from './misreport'
+// source: 03-spec §3 — external-terminal base layer (terminal/console namespaces).
+import {
+  consoleInjectRequestSchema,
+  consoleInjectResultSchema,
+  consoleProbeResultSchema,
+  consoleReadRequestSchema,
+  consoleReadResultSchema,
+  consoleTargetCapabilityModeSchema,
+  consoleTargetCapabilityRequestSchema,
+  consoleTargetCapabilityResultSchema,
+  launchResultSchema,
+  launchSpecSchema,
+  managedTerminalCapabilitiesSchema,
+  managedTerminalCloseRequestSchema,
+  managedTerminalCreateRequestSchema,
+  managedTerminalCreateResultSchema,
+  managedTerminalExitEventSchema,
+  managedTerminalListResultSchema,
+  managedTerminalOperationResultSchema,
+  managedTerminalOutputEventSchema,
+  managedTerminalReadRequestSchema,
+  managedTerminalReadResultSchema,
+  managedTerminalResumeCodexRequestSchema,
+  managedTerminalResizeRequestSchema,
+  managedTerminalSessionRequestSchema,
+  managedTerminalSessionSchema,
+  managedTerminalShellSchema,
+  managedTerminalStatusSchema,
+  managedTerminalWriteRequestSchema,
+  terminalDetectResultSchema,
+  terminalInfoSchema
+} from './external-terminal'
+export * from './external-terminal'
+// source: 04-spec §3 — F3 Profile schemas (profile namespace).
+import {
+  cliStateSchema,
+  profileActivateRequestSchema,
+  profileChangedEventSchema,
+  profileDeleteRequestSchema,
+  profileDeleteResultSchema,
+  profileGetActiveRequestSchema,
+  profileGetRequestSchema,
+  profileL1StatusSchema,
+  profileL1UnlockRequestSchema,
+  profileLaunchPlanSchema,
+  profileLaunchRequestSchema,
+  profileListRequestSchema,
+  profileMcpRefSchema,
+  profileSafetySummaryRequestSchema,
+  profileSafetySummarySchema,
+  profileSchema,
+  profileSkillRefSchema,
+  providerRefSchema
+} from './profile'
+export * from './profile'
+// source: 05-spec §3 / §4 — F4 Tab persistence schemas (tab namespace).
+import {
+  tabBatchEstimateSchema,
+  tabBatchProgressEventSchema,
+  tabBatchRelaunchRequestSchema,
+  tabBatchRelaunchResultSchema,
+  tabCaptureCurrentRequestSchema,
+  tabDeleteRequestSchema,
+  tabGetRequestSchema,
+  tabGroupSchema,
+  tabRecoverableResponseSchema,
+  tabRelaunchRequestSchema,
+  tabReorderRequestSchema,
+  tabSessionSchema
+} from './tab-session'
+export * from './tab-session'
+// source: 02-spec §3 — F2 system monitor schemas (process namespace extension).
+import {
+  processGetUnifiedRequestSchema,
+  processGetUnifiedResultSchema,
+  processLoadDeepRequestSchema,
+  processLoadDeepResultSchema,
+  processSetModeRequestSchema,
+  processSetModeResultSchema,
+  processSortColumnSchema,
+  processUnifiedViewModelSchema,
+  systemMetricsSchema
+} from './system-monitor'
+export * from './system-monitor'
+// source: 01-spec §3.2/§3.4/§3.6/§3.7 — F1 AI window detection hardening schemas.
+import {
+  contentDetectionSignalSchema,
+  everActiveGateSchema,
+  invariantViolationSchema,
+  stateFlipLogEntrySchema,
+  terminationClassificationSchema,
+  terminationReasonSchema
+} from './ai-detection-r9'
+export * from './ai-detection-r9'
+// source: 03-spec §5.2 — ConsoleBridge utility-process RPC transport schemas (main <-> bridge).
+import {
+  consoleBridgeInjectParamsSchema,
+  consoleBridgeInjectResultSchema,
+  consoleBridgeProbeResultSchema,
+  consoleBridgeReadParamsSchema,
+  consoleBridgeReadResultSchema,
+  consoleBridgeRpcMethodSchema,
+  consoleBridgeRpcRequestSchema,
+  consoleBridgeRpcResponseSchema
+} from './console-bridge-rpc'
+export * from './console-bridge-rpc'
 
 export const r8RateClassSchema = rateLimitClassSchema
 export const r8IpcNamespaceSchema = z.enum([
@@ -350,7 +472,9 @@ export const r8IpcNamespaceSchema = z.enum([
   'skill', 'csv', 'task', 'dag', 'inject', 'watchdog', 'watchdog-supervisor', 'recording',
   'audit', 'permission', 'elevation', 'theme', 'drawer', 'command', 'dashboard', 'status',
   'statusbar', 'i18n', 'a11y', 'icon', 'notify', 'obs', 'ipc', 'zod', 'recovery', 'backup',
-  'diagnostic', 'data-ownership', 'integrations', 'ocr'
+  'diagnostic', 'data-ownership', 'integrations', 'ocr',
+  // source: 00-master-prd §4 / 03-spec §4 / 04-spec §4 / 05-spec §4 — R9 namespaces (additive).
+  'profile', 'tab', 'console', 'terminal', 'environment-update'
 ])
 
 export const r8IpcChannelDefinitionSchema = z.object({
@@ -387,10 +511,11 @@ export const R8B_IPC_CHANNELS = [
   channel('port:popout-pin', 'R8.B/spec-01', 'meta', { featureFlag: 'R8.B.port.popout-system' }),
   channel('port:popout-batch', 'R8.B/spec-01', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R8.B.port.popout-system' }),
   channel('port:popout-sync', 'R8.B/spec-01', 'high_freq_scan', { direction: 'main-to-renderer-stream', featureFlag: 'R8.B.port.popout-system' }),
-  channel('port:popout-demote', 'R8.B/spec-01', 'low_freq_op', { featureFlag: 'R8.B.port.popout-system' }),
   channel('popout:create', 'R8.B/spec-02', 'low_freq_op', { featureFlag: 'R8.B.popout.browserwindow' }),
   channel('popout:close', 'R8.B/spec-02', 'meta', { featureFlag: 'R8.B.popout.browserwindow' }),
+  channel('popout:window-control', 'R8.B/spec-02', 'meta', { featureFlag: 'R8.B.popout.browserwindow' }),
   channel('popout:list', 'R8.B/spec-02', 'meta', { featureFlag: 'R8.B.popout.browserwindow' }),
+  channel('popout:get-self-context', '08-20-vscode-terminal-port-detail-restoration', 'meta', { featureFlag: 'R8.B.popout.browserwindow' }),
   channel('popout:bridge-message', 'R8.B/spec-02', 'high_freq_scan', { featureFlag: 'R8.B.popout.browserwindow' }),
   channel('popout:pin', 'R8.B/spec-02', 'meta', { featureFlag: 'R8.B.popout.browserwindow' }),
   channel('popout:move-to-monitor', 'R8.B/spec-02', 'low_freq_op', { featureFlag: 'R8.B.popout.browserwindow' }),
@@ -674,8 +799,6 @@ export const R8_SPEC_DECLARED_IPC_CHANNELS = [
   channel('permission:allowlist:list', '0503-2/_shared/ipc-channels.md', 'medium_query', { featureFlag: 'R8.C.permission.ttl' }),
   channel('permission:allowlist:revoke', '0503-2/_shared/ipc-channels.md', 'medium_query', { confirmedByRequired: true, featureFlag: 'R8.C.permission.ttl' }),
   channel('permission:ttl-stream', '0503-2/_shared/ipc-channels.md', 'high_freq_scan', { featureFlag: 'R8.C.permission.ttl', direction: 'main-to-renderer-stream' }),
-  channel('popout:demote', '0503-2/_shared/ipc-channels.md', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R8.B.popout.browserwindow' }),
-  channel('popout:promote-from-floating', '0503-2/_shared/ipc-channels.md', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R8.B.popout.browserwindow' }),
   channel('port:blacklist:add-user', '0503-2/_shared/ipc-channels.md', 'medium_query', { confirmedByRequired: true, featureFlag: 'R8.B.port' }),
   channel('port:blacklist:get', '0503-2/_shared/ipc-channels.md', 'medium_query', { featureFlag: 'R8.B.port' }),
   channel('port:blocklist-remove', '0503-2/_shared/ipc-channels.md', 'medium_query', { confirmedByRequired: true, featureFlag: 'R8.B.port' }),
@@ -732,10 +855,6 @@ export const R8_SPEC_DECLARED_IPC_CHANNELS = [
   channel('watchdog-supervisor:uninstall-service', '0503-2/_shared/ipc-channels.md', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R8.C.watchdog' }),
   channel('watchdog-supervisor:event-stream', 'R8.C/spec-17', 'high_freq_scan', { featureFlag: 'R8.C.watchdog.subprocess', direction: 'main-to-renderer-stream' }),
   channel('watchdog:event-stream', '0503-2/_shared/ipc-channels.md', 'high_freq_scan', { featureFlag: 'R8.C.watchdog', direction: 'main-to-renderer-stream' }),
-  channel('window:batch-cancel', '0503-2/_shared/ipc-channels.md', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R8.B.window.batch-ops' }),
-  channel('window:batch-op', '0503-2/_shared/ipc-channels.md', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R8.B.window.batch-ops' }),
-  channel('window:batch-progress', '0503-2/_shared/ipc-channels.md', 'high_freq_scan', { featureFlag: 'R8.B.window.batch-ops', direction: 'main-to-renderer-stream' }),
-  channel('window:batch-undo', '0503-2/_shared/ipc-channels.md', 'meta', { featureFlag: 'R8.B.window.batch-ops' }),
   channel('window:get-topmost', '0503-2/_shared/ipc-channels.md', 'medium_query', { featureFlag: 'R8.B.window.batch-ops' }),
   channel('window:groups', '0503-2/_shared/ipc-channels.md', 'meta', { featureFlag: 'R8.B.window.thumbnail-wall' }),
   channel('window:layout-apply', '0503-2/_shared/ipc-channels.md', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R8.B.window.batch-ops' }),
@@ -752,13 +871,89 @@ export const R8_SPEC_DECLARED_IPC_CHANNELS = [
   channel('window:vd-info', '0503-2/_shared/ipc-channels.md', 'medium_query', { featureFlag: 'R8.B.window.batch-ops' }),
   channel('window:vd-list', '0503-2/_shared/ipc-channels.md', 'medium_query', { featureFlag: 'R8.B.window.batch-ops' }),
   channel('window:vd-watch', '0503-2/_shared/ipc-channels.md', 'high_freq_scan', { featureFlag: 'R8.B.window.batch-ops', direction: 'main-to-renderer-stream' }),
-  channel('window:viewport-config', '0503-2/_shared/ipc-channels.md', 'meta', { featureFlag: 'R8.B.window.thumbnail-wall' })
+  channel('window:viewport-config', '0503-2/_shared/ipc-channels.md', 'meta', { featureFlag: 'R8.B.window.thumbnail-wall' }),
+  // source: 0602/03-spec §4 — external-terminal launcher + ConsoleBridge channels (R9 P1, additive).
+  channel('terminal:detect', '0602/03-spec §4', 'low_freq_op', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:launch', '0602/03-spec §4', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:open-workdir', '0602/03-spec §4', 'low_freq_op', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-capabilities', '07-23 release polish AC-20', 'meta', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-list', '07-23 release polish AC-20', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-subscribe', '07-30 managed terminal visibility/backpressure', 'meta', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-unsubscribe', '07-30 managed terminal visibility/backpressure', 'meta', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-create', '07-23 release polish AC-20', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-resume-codex', '07-28 native Codex session migration', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-read', '07-23 release polish AC-20', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-write', '07-23 release polish AC-20', 'meta', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-resize', '07-23 release polish AC-20', 'meta', { featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-close', '07-23 release polish AC-20', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-output', '07-23 release polish AC-20', 'high_freq_scan', { direction: 'main-to-renderer-stream', featureFlag: 'R9.F3.profiles' }),
+  channel('terminal:managed-exit', '07-23 release polish AC-20', 'low_freq_op', { direction: 'main-to-renderer-stream', featureFlag: 'R9.F3.profiles' }),
+  channel('console:read-tail', '0602/03-spec §4', 'medium_query', { featureFlag: 'R9.console.bridge' }),
+  channel('console:target-capability', '07-27 terminal truthfulness', 'low_freq_op', { featureFlag: 'R9.console.bridge' }),
+  channel('console:probe', '0602/03-spec §4', 'low_freq_op', { featureFlag: 'R9.console.bridge' }),
+  // source: 0602/01-spec §3.8 / §4 — request-continue conservative auto-injection (R9 P6, additive).
+  // Default OFF; config-set + arm/disarm require confirmedBy (whitelist + first-time consent reused).
+  // Channel ids are lowercase-kebab (registry regex); they realise the spec's inject:requestContinue-*.
+  channel('inject:request-continue-config-get', '0602/01-spec §3.8 / §4', 'medium_query', { featureFlag: 'R9.F1.requestContinue' }),
+  channel('inject:request-continue-config-set', '0602/01-spec §3.8 / §4', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F1.requestContinue' }),
+  channel('inject:request-continue-arm', '0602/01-spec §3.8 / §4', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F1.requestContinue' }),
+  channel('inject:request-continue-disarm', '0602/01-spec §3.8 / §4', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F1.requestContinue' }),
+  channel('inject:request-continue-list', '0602/01-spec §3.8 / §4', 'medium_query', { featureFlag: 'R9.F1.requestContinue' }),
+  channel('inject:request-continue-scheduler-stream', '0602/01-spec §3.8 / §4 / §5', 'high_freq_scan', { featureFlag: 'R9.F1.requestContinue', direction: 'main-to-renderer-stream' }),
+  // source: 0602/02-spec §4 — F2 system monitor channels (R9 P2, additive; old process:* kept).
+  channel('process:set-mode', '0602/02-spec §4', 'low_freq_op'),
+  channel('process:get-system-metrics', '0602/02-spec §4', 'medium_query', { featureFlag: 'R9.F2.trueSystemMetrics' }),
+  channel('process:get-unified', '0602/02-spec §4', 'medium_query'),
+  channel('process:load-deep', '0602/02-spec §4', 'medium_query'),
+  // source: 0602/04-spec §4 — F3 Profile channels (R9 P4, additive; launch-time injection only).
+  channel('profile:list', '0602/04-spec §4', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:get', '0602/04-spec §4', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:create', '0602/04-spec §4', 'low_freq_op', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:update', '0602/04-spec §4', 'low_freq_op', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:delete', '0602/04-spec §4', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F3.profiles' }),
+  channel('profile:activate', '0602/04-spec §4', 'low_freq_op', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:get-active', '0602/04-spec §4', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:safety-summary', '0602/04-spec §4', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:launch', '0602/04-spec §4', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F3.profiles' }),
+  channel('profile:list-mcp', '0602/04-spec §4', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:list-skills', '0602/04-spec §4', 'medium_query', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:l1-unlock', '0602/04-spec §5.4', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F3.danger' }),
+  channel('profile:l1-status', '0602/04-spec §5.4', 'meta', { featureFlag: 'R9.F3.profiles' }),
+  channel('profile:changed', '0602/04-spec §4', 'low_freq_op', { direction: 'main-to-renderer-stream', featureFlag: 'R9.F3.profiles' }),
+  // source: 0602/05-spec §4 — F4 Tab persistence channels (R9 P5, additive; relaunch spawns only via
+  // terminal:launch). batch-relaunch + relaunch require confirmedBy; danger argv is double-gated.
+  channel('tab:list', '0602/05-spec §4', 'medium_query', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:get', '0602/05-spec §4', 'medium_query', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:upsert', '0602/05-spec §4', 'low_freq_op', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:delete', '0602/05-spec §4', 'low_freq_op', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:reorder', '0602/05-spec §4', 'low_freq_op', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:group-list', '0723/RP-10', 'medium_query', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:group-upsert', '0602/05-spec §4', 'low_freq_op', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:group-delete', '0723/RP-10', 'low_freq_op', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:capture-current', '0602/05-spec §5.1', 'low_freq_op', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:relaunch', '0602/05-spec §5.3', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:batch-relaunch', '0602/05-spec §5.3', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:batch-estimate', '0602/05-spec §5.3', 'medium_query', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:list-recoverable', '0602/05-spec §5.5', 'medium_query', { featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:recover', '0602/05-spec §5.5', 'low_freq_op', { confirmedByRequired: true, featureFlag: 'R9.F4.tabPersistence' }),
+  channel('tab:batch-progress', '0602/05-spec §5.3', 'high_freq_scan', { direction: 'main-to-renderer-stream', featureFlag: 'R9.F4.tabPersistence' })
 ] as const satisfies readonly R8IpcChannelDefinition[]
 
 export const R8_IPC_CHANNELS = [
   ...R8B_IPC_CHANNELS,
   ...R8C_IPC_CHANNELS,
-  ...R8_SPEC_DECLARED_IPC_CHANNELS
+  ...R8_SPEC_DECLARED_IPC_CHANNELS,
+  channel('environment-update:inventory', 'Phase36/R36.4', 'medium_query'),
+  channel('notify:test-os', 'Phase36/R36.2', 'low_freq_op'),
+  channel('environment-update:check', 'Phase36/R36.4', 'low_freq_op'),
+  channel('environment-update:set-automatic', 'Phase36/R36.4', 'low_freq_op'),
+  channel('environment-update:plan', 'Phase36/R36.4', 'medium_query'),
+  channel('environment-update:prepare', 'Phase36/R36.4', 'low_freq_op'),
+  channel('environment-update:verify', 'Phase36/R36.4', 'low_freq_op'),
+  channel('environment-update:activate', 'Phase36/R36.4', 'low_freq_op'),
+  channel('environment-update:recheck', 'Phase36/R36.4', 'low_freq_op'),
+  channel('environment-update:cancel', 'Phase36/R36.4', 'low_freq_op'),
+  channel('environment-update:recover', 'Phase36/R36.4', 'low_freq_op')
 ] as const satisfies readonly R8IpcChannelDefinition[]
 
 export const r8ContractOnlyResponseSchema = z.object({
@@ -789,38 +984,12 @@ export const r8ConfirmedRequestSchema = z.object({
   confirmedBy: z.string().min(3).optional()
 })
 
-export const popoutCreateRequestSchema = z.object({
-  surface: z.enum([
-    'port',
-    'monitor',
-    'process',
-    'window',
-    'dashboard',
-    'topology',
-    'r8-ops',
-    'process-detail',
-    'window-detail',
-    'port-detail',
-    'ai-task-detail',
-    'dashboard-widget',
-    'monitor-toolbar',
-    'drawer'
-  ]),
-  targetId: z.union([z.string().min(1), z.number().int().nonnegative()]),
-  mode: z.enum(['floating', 'browserwindow']).default('browserwindow'),
-  route: z.string().min(1).default('/monitor'),
-  bounds: r8BoundsSchema.optional(),
-  title: z.string().min(1).max(120).optional()
-})
-
-// Single source of truth for the surfaces that detach into a real BrowserWindow
-// rendering a full React view. PR2 adds the four detail surfaces; PR3 adds the
-// widget- and toolbar-level surfaces. The renderer detachable registry is derived
-// from this enum (a `Record<PanelPopoutSurface, ...>` forces exhaustiveness) so
-// adding a surface is one schema edit plus its registry entry.
-export const panelPopoutSurfaceSchema = z.enum([
+export const popoutSurfaceSchema = z.enum([
+  'port',
+  'monitor',
   'process',
   'window',
+  'port-full',
   'dashboard',
   'topology',
   'r8-ops',
@@ -829,13 +998,759 @@ export const panelPopoutSurfaceSchema = z.enum([
   'port-detail',
   'ai-task-detail',
   'dashboard-widget',
-  'monitor-toolbar',
+  'monitor-full',
+  'drawer'
+])
+
+export const popoutLegacyTargetIdSchema = z.union([
+  z.string().min(1),
+  z.number().int().nonnegative()
+])
+
+const popoutProcessGenerationSchema = z.number().int().positive()
+
+export const popoutProcessTargetSchema = z.object({
+  kind: z.literal('process'),
+  pid: z.number().int().positive(),
+  processStartedAt: popoutProcessGenerationSchema
+}).strict()
+
+export const popoutWindowTargetSchema = z.object({
+  kind: z.literal('window'),
+  hwnd: z.number().int().positive(),
+  ownerPid: z.number().int().nonnegative(),
+  ownerProcessStartedAt: popoutProcessGenerationSchema.optional(),
+  fingerprintHash: z.string().trim().min(8).max(128).optional(),
+  windowLeaseId: z.number().int().positive().optional()
+}).strict().superRefine((target, context) => {
+  if (target.ownerProcessStartedAt === undefined && target.fingerprintHash === undefined) {
+    context.addIssue({
+      code: 'custom',
+      message: 'window target requires owner process generation or verified fingerprint'
+    })
+  }
+})
+
+export const windowExactTargetSchema = popoutWindowTargetSchema.safeExtend({
+  ownerProcessStartedAt: popoutProcessGenerationSchema,
+  fingerprintHash: z.string().trim().min(8).max(128),
+  windowLeaseId: z.number().int().positive()
+}).strict()
+
+export const popoutPortOwnerSchema = PortDetailOwnerSchema
+
+export const popoutPortTargetSchema = PortDetailTargetSchema
+
+export type PortDetailTarget = z.infer<typeof popoutPortTargetSchema>
+
+const exactTargetPortInfoSchema = z.object({
+  port: z.number().int().min(1).max(65535),
+  pid: z.number().int().nonnegative(),
+  processName: z.string().max(512),
+  state: z.enum(['LISTENING', 'ESTABLISHED', 'TIME_WAIT', 'CLOSE_WAIT']),
+  protocol: z.enum(['TCP', 'UDP']),
+  localAddress: z.string().trim().min(1).max(2048),
+  foreignAddress: z.string().max(2048),
+  projectId: z.string().max(512).optional(),
+  source: z.enum(['systeminformation', 'netstat', 'scanner-cache']).optional()
+}).strict()
+
+const exactTargetWindowInfoSchema = z.object({
+  hwnd: z.number().int().positive(),
+  title: z.string().max(4096),
+  processName: z.string().max(512),
+  pid: z.number().int().nonnegative(),
+  className: z.string().max(1024),
+  rect: z.object({
+    x: z.number().finite(),
+    y: z.number().finite(),
+    width: z.number().finite(),
+    height: z.number().finite()
+  }).strict(),
+  isVisible: z.boolean(),
+  isMinimized: z.boolean(),
+  isSystemWindow: z.boolean()
+}).strict()
+
+const processRelationshipProcessInfoSchema = z.object({
+  pid: z.number().int().positive(),
+  ppid: z.number().int().nonnegative().optional(),
+  parentName: z.string().optional(),
+  name: z.string().min(1),
+  command: z.string(),
+  port: z.number().int().min(1).max(65535).optional(),
+  cpu: z.number().finite().nonnegative(),
+  memory: z.number().finite().nonnegative(),
+  measurementAvailability: processMeasurementAvailabilitySchema.optional(),
+  status: z.enum(['running', 'idle', 'waiting', 'unknown']),
+  projectId: z.string().optional(),
+  startTime: z.number().finite().nonnegative(),
+  type: z.enum(['dev-server', 'ai-tool', 'build', 'database', 'other']),
+  workingDir: z.string().optional(),
+  threadCount: z.number().int().nonnegative().optional(),
+  handleCount: z.number().int().nonnegative().optional(),
+  priority: z.number().int().optional(),
+  userName: z.string().optional(),
+  startTimeReal: popoutProcessGenerationSchema.optional(),
+  diskReadRate: z.number().finite().nonnegative().optional(),
+  diskWriteRate: z.number().finite().nonnegative().optional(),
+  netRate: z.number().finite().nonnegative().optional(),
+  gpuPercent: z.number().finite().min(0).max(100).optional(),
+  isSuspended: z.boolean().optional(),
+  elevatedFieldsAvailable: z.boolean().optional()
+}).strict()
+
+const processRelationshipSelfSchema = processRelationshipProcessInfoSchema.extend({
+  ppid: z.number().int().nonnegative(),
+  childPids: z.array(z.number().int().positive()),
+  siblingPids: z.array(z.number().int().positive()),
+  threadCount: z.number().int().nonnegative(),
+  handleCount: z.number().int().nonnegative(),
+  ports: z.array(z.number().int().min(1).max(65535)),
+  relatedWindowHwnds: z.array(z.number().int().positive()),
+  cpuHistory: z.array(z.number().finite().nonnegative()),
+  memoryHistory: z.array(z.number().finite().nonnegative()),
+  commandLine: z.string(),
+  unavailableFields: z.array(z.string().min(1)).optional()
+}).strict()
+
+const processRelationshipWindowInfoSchema = exactTargetWindowInfoSchema.extend({
+  ownerProcessStartedAt: popoutProcessGenerationSchema.optional(),
+  fingerprintHash: z.string().trim().min(8).max(128).optional()
+}).strict()
+
+export const processRelationshipSchema = z.object({
+  ancestors: z.array(processRelationshipProcessInfoSchema),
+  self: processRelationshipSelfSchema,
+  children: z.array(processRelationshipProcessInfoSchema),
+  descendants: z.array(processRelationshipProcessInfoSchema),
+  siblings: z.array(processRelationshipProcessInfoSchema),
+  relatedPorts: z.array(exactTargetPortInfoSchema),
+  relatedWindows: z.array(processRelationshipWindowInfoSchema)
+}).strict()
+
+export const processRelationshipFailureCodeSchema = z.enum([
+  'E_NOT_READY',
+  'E_STALE',
+  'E_TIMEOUT',
+  'E_PERMISSION',
+  'E_FAILED'
+])
+
+const processRelationshipResultTargetSchema = z.object({
+  target: popoutProcessTargetSchema
+})
+
+export const processRelationshipResultSchema = z.discriminatedUnion('available', [
+  processRelationshipResultTargetSchema.extend({
+    available: z.literal(true),
+    relationship: processRelationshipSchema
+  }).strict(),
+  processRelationshipResultTargetSchema.extend({
+    available: z.literal(false),
+    failure: z.object({
+      code: processRelationshipFailureCodeSchema,
+      retryable: z.boolean(),
+      reason: z.string().trim().min(1).max(512)
+    }).strict()
+  }).strict()
+])
+
+export type ProcessRelationshipResult = z.infer<typeof processRelationshipResultSchema>
+
+export const exactTargetUnavailableStatusSchema = z.enum([
+  'scanner-not-ready',
+  'permission-denied',
+  'owner-exited',
+  'pid-reused',
+  'timeout',
+  'ambiguous'
+])
+
+const exactTargetResolutionMetadataSchema = z.object({
+  requestId: z.string().uuid(),
+  observedAt: z.number().int().nonnegative()
+})
+
+export const portTargetResolutionRequestSchema = z.object({
+  port: exactTargetPortInfoSchema,
+  requestId: z.string().uuid(),
+  expectedTarget: popoutPortTargetSchema.optional()
+}).strict()
+
+export const portTargetResolutionResultSchema = z.union([
+  exactTargetResolutionMetadataSchema.extend({
+    status: z.literal('resolved'),
+    target: popoutPortTargetSchema,
+    retryable: z.literal(false)
+  }).strict(),
+  exactTargetResolutionMetadataSchema.extend({
+    status: z.literal('ownerless'),
+    target: popoutPortTargetSchema,
+    retryable: z.literal(false)
+  }).strict(),
+  exactTargetResolutionMetadataSchema.extend({
+    status: exactTargetUnavailableStatusSchema,
+    target: z.null(),
+    retryable: z.boolean()
+  }).strict()
+])
+
+export type PortTargetResolutionRequest = z.infer<typeof portTargetResolutionRequestSchema>
+export type PortTargetResolutionResult = z.infer<typeof portTargetResolutionResultSchema>
+
+export const windowTargetResolutionRequestSchema = z.object({
+  window: exactTargetWindowInfoSchema,
+  requestId: z.string().uuid(),
+  expectedTarget: windowExactTargetSchema.optional()
+}).strict()
+
+export const windowTargetResolutionResultSchema = z.union([
+  exactTargetResolutionMetadataSchema.extend({
+    status: z.literal('resolved'),
+    target: windowExactTargetSchema,
+    retryable: z.literal(false)
+  }).strict(),
+  exactTargetResolutionMetadataSchema.extend({
+    status: z.literal('ownerless'),
+    target: z.null(),
+    retryable: z.literal(false)
+  }).strict(),
+  exactTargetResolutionMetadataSchema.extend({
+    status: exactTargetUnavailableStatusSchema,
+    target: z.null(),
+    retryable: z.boolean()
+  }).strict()
+])
+
+export type WindowTargetResolutionRequest = z.infer<typeof windowTargetResolutionRequestSchema>
+export type WindowTargetResolutionResult = z.infer<typeof windowTargetResolutionResultSchema>
+
+export const windowExactOperationSchema = z.enum([
+  'focus',
+  'minimize',
+  'maximize',
+  'restore',
+  'move-resize',
+  'toggle-always-on-top',
+  'set-opacity',
+  'screenshot',
+  'open-working-dir',
+  'toggle-favorite',
+  'set-title',
+  'move-to-desktop',
+  'send-safe-keys',
+  'send-text',
+  'close',
+  'kill-process'
+])
+
+export const windowExactOperationRequestSchema = z.object({
+  target: windowExactTargetSchema,
+  operation: windowExactOperationSchema,
+  rect: z.object({
+    x: z.number().finite(),
+    y: z.number().finite(),
+    width: z.number().finite().min(100),
+    height: z.number().finite().min(80)
+  }).strict().optional(),
+  topmost: z.boolean().optional(),
+  opacity: z.number().int().min(30).max(100).optional(),
+  title: z.string().trim().min(1).max(200).optional(),
+  desktopId: z.string().trim().regex(/^[{(]?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}[)}]?$/).optional(),
+  keys: z.string().trim().min(1).max(50).optional(),
+  text: z.string().min(1).max(4000).optional(),
+  confirmedBy: z.string().trim().min(3).max(128).optional()
+}).strict().superRefine((request, context) => {
+  const requiredField = request.operation === 'move-resize'
+    ? 'rect'
+    : request.operation === 'toggle-always-on-top'
+      ? 'topmost'
+      : request.operation === 'set-opacity'
+        ? 'opacity'
+        : request.operation === 'set-title'
+          ? 'title'
+          : request.operation === 'move-to-desktop'
+            ? 'desktopId'
+          : request.operation === 'send-safe-keys'
+            ? 'keys'
+            : request.operation === 'send-text'
+              ? 'text'
+            : null
+  if (requiredField && request[requiredField] === undefined) {
+    context.addIssue({ code: 'custom', path: [requiredField], message: `${requiredField} is required for ${request.operation}` })
+  }
+  if (!request.confirmedBy) {
+    context.addIssue({ code: 'custom', path: ['confirmedBy'], message: `confirmedBy is required for exact ${request.operation}` })
+  }
+  if (request.target.ownerProcessStartedAt === undefined) {
+    context.addIssue({
+      code: 'custom',
+      path: ['target', 'ownerProcessStartedAt'],
+      message: 'ownerProcessStartedAt is required for exact window operations'
+    })
+  }
+  if (request.target.fingerprintHash === undefined) {
+    context.addIssue({
+      code: 'custom',
+      path: ['target', 'fingerprintHash'],
+      message: 'fingerprintHash is required for exact window operations'
+    })
+  }
+  if (request.target.windowLeaseId === undefined) {
+    context.addIssue({
+      code: 'custom',
+      path: ['target', 'windowLeaseId'],
+      message: 'windowLeaseId is required for exact window operations'
+    })
+  }
+})
+
+export type WindowExactOperationRequest = z.infer<typeof windowExactOperationRequestSchema>
+export type WindowExactOperationData = {
+  path?: string
+  directory?: string
+  desktopId?: string
+  favorite?: boolean
+  hwnd?: number
+  topmost?: boolean
+  characters?: number
+  mode?: 'clipboard-paste' | 'electron-dom' | 'sendinput' | 'wm-char'
+}
+
+export const processTerminationRequestSchema = z.object({
+  target: popoutProcessTargetSchema,
+  confirmedBy: z.string().trim().min(3).max(128)
+}).strict()
+
+export type ProcessTerminationRequest = z.infer<typeof processTerminationRequestSchema>
+
+export const processTerminationFailureCodeSchema = z.enum([
+  'E_NOT_READY',
+  'E_STALE',
+  'E_PROTECTED',
+  'E_TIMEOUT',
+  'E_REMAINING',
+  'E_ACCESS',
+  'E_FAILED'
+])
+
+export const processTerminationResultSchema = z.discriminatedUnion('success', [
+  z.object({
+    success: z.literal(true),
+    code: z.literal('OK'),
+    retryable: z.literal(false),
+    reason: z.string().trim().min(1).max(512),
+    target: popoutProcessTargetSchema
+  }).strict(),
+  z.object({
+    success: z.literal(false),
+    code: processTerminationFailureCodeSchema,
+    retryable: z.boolean(),
+    reason: z.string().trim().min(1).max(512),
+    target: popoutProcessTargetSchema
+  }).strict()
+])
+
+export type ProcessTerminationResult = z.infer<typeof processTerminationResultSchema>
+
+export const processPriorityRequestSchema = z.object({
+  target: popoutProcessTargetSchema,
+  priority: z.enum(['Idle', 'BelowNormal', 'Normal', 'AboveNormal', 'High', 'RealTime']),
+  confirmedBy: z.string().trim().min(3).max(128)
+}).strict()
+
+export type ProcessPriorityRequest = z.infer<typeof processPriorityRequestSchema>
+
+export const processZombieCleanupFailureCodeSchema = z.enum([
+  'E_STALE',
+  'E_ACCESS',
+  'E_TIMEOUT',
+  'E_REMAINING',
+  'E_NOT_READY',
+  'E_PROTECTED',
+  'E_NOT_ELIGIBLE'
+])
+
+export const processZombieCleanupRequestSchema = z.object({
+  targets: z.array(popoutProcessTargetSchema).min(1),
+  confirmedBy: z.string().trim().min(3).max(128)
+}).strict().superRefine((request, context) => {
+  const pids = request.targets.map(target => target.pid)
+  if (new Set(pids).size !== pids.length) {
+    context.addIssue({ code: 'custom', path: ['targets'], message: 'zombie cleanup targets must have unique PIDs' })
+  }
+})
+
+export const processZombieCleanupResultSchema = z.object({
+  cleaned: z.number().int().nonnegative(),
+  failures: z.array(z.object({
+    target: popoutProcessTargetSchema,
+    code: processZombieCleanupFailureCodeSchema,
+    reason: z.string().min(1)
+  }).strict())
+}).strict()
+
+export type ProcessZombieCleanupRequest = z.infer<typeof processZombieCleanupRequestSchema>
+export type ProcessZombieCleanupResult = z.infer<typeof processZombieCleanupResultSchema>
+
+export const portDetailRequestSchema = z.object({
+  target: popoutPortTargetSchema,
+  requestId: z.string().uuid()
+}).strict()
+
+export type PortDetailRequest = z.infer<typeof portDetailRequestSchema>
+
+export const portReleaseRequestSchema = z.object({
+  target: popoutPortTargetSchema,
+  requestId: z.string().uuid(),
+  confirmedBy: z.string().trim().min(3).max(120)
+}).strict()
+
+export type PortReleaseRequest = z.infer<typeof portReleaseRequestSchema>
+
+export const portDetailViewSyncStateSchema = PortPopoutViewSyncStateSchema
+
+export type PortDetailViewSyncState = z.infer<typeof portDetailViewSyncStateSchema>
+
+export function createPortDetailTargetKey(input: unknown): string {
+  return JSON.stringify(popoutPortTargetSchema.parse(input))
+}
+
+export const popoutAiTaskTargetSchema = z.object({
+  kind: z.literal('ai-task'),
+  taskId: z.string().trim().min(1).max(256),
+  taskStartedAt: popoutProcessGenerationSchema,
+  managedSessionId: z.string().trim().min(1).max(256).optional()
+}).strict()
+
+export const dashboardWidgetIdSchema = z.enum([
+  'process-summary',
+  'port-summary',
+  'window-summary',
+  'ai-task-queue',
+  'system-resource',
+  'notifications',
+  'topology-mini',
+  'treemap-mini',
+  'sparkline-cpu',
+  'sparkline-rss',
+  'recent-uri',
+  'favorites',
+  'custom'
+])
+
+export const popoutDashboardWidgetTargetSchema = z.object({
+  kind: z.literal('dashboard-widget'),
+  instanceId: z.string().trim().min(1).max(256),
+  widgetId: dashboardWidgetIdSchema
+}).strict()
+
+export const drawerSlotSchema = z.enum(['top', 'right', 'bottom', 'floating', 'statusbar'])
+
+export const drawerScopeSchema = z.enum(['global', 'monitor', 'project', 'ai-task'])
+
+export const drawerContentIdSchema = z.enum([
+  'notifications.top',
+  'system.version-banner',
+  'monitor.port-detail',
+  'monitor.process-detail',
+  'monitor.window-detail',
+  'monitor.detail-selection',
+  'ai-task.detail',
+  'inject.whitelist',
+  'settings',
+  'terminal',
+  'observability',
+  'logs',
+  'popout.manager',
+  'statusbar.aggregate'
+])
+
+export const drawerStateSchema = z.object({
+  slot: drawerSlotSchema,
+  open: z.boolean(),
+  pinned: z.boolean().default(false),
+  contentId: z.string().min(1).nullable(),
+  scope: drawerScopeSchema.default('global'),
+  size: z.number().int().min(0).max(2000).optional(),
+  width: z.number().int().positive().max(2000).optional(),
+  height: z.number().int().positive().max(2000).optional(),
+  zIndex: z.number().int().min(0).max(9999).optional(),
+  updatedAt: z.number().int().nonnegative()
+})
+
+export const drawerTerminalViewSchema = z.enum(['terminal', 'task-output'])
+
+export const drawerManagedShellSelectionSchema = z.object({
+  kind: z.literal('managed-shell'),
+  managedSessionId: z.string().uuid().nullable(),
+  cwd: z.string().min(1).nullable(),
+  cwdSource: z.enum(['project', 'explicit']).default('explicit'),
+  shell: managedTerminalShellSchema,
+  view: drawerTerminalViewSchema
+}).strict()
+
+// Parse-only compatibility for popouts created by builds where the bottom
+// drawer selected an AI task. New renderers never produce this shape.
+export const drawerLegacyAiTerminalSelectionSchema = z.object({
+  taskId: z.string().min(1),
+  taskStartedAt: z.number().int().nonnegative(),
+  managedSessionId: z.string().min(1).nullable()
+}).strict()
+
+export const drawerTerminalSelectionSchema = z.union([
+  drawerManagedShellSelectionSchema,
+  drawerLegacyAiTerminalSelectionSchema
+])
+
+export const popoutDrawerTargetSchema = z.object({
+  kind: z.literal('drawer'),
+  contentId: drawerContentIdSchema
+}).strict()
+
+export const monitorToolSchema = z.enum(['codex', 'claude', 'gemini', 'cursor', 'copilot'])
+
+export const popoutMonitorTargetSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('monitor-main') }).strict(),
+  z.object({ kind: z.literal('monitor-tool'), tool: monitorToolSchema }).strict()
+])
+
+export const popoutSingletonSurfaceSchema = z.enum([
+  'process',
+  'window',
+  'port-full',
+  'dashboard',
+  'topology',
+  'r8-ops',
+  'monitor-full'
+])
+
+export const popoutSingletonTargetSchema = z.object({
+  kind: z.literal('singleton'),
+  surface: popoutSingletonSurfaceSchema
+}).strict()
+
+export const popoutTargetSchema = z.union([
+  popoutProcessTargetSchema,
+  popoutWindowTargetSchema,
+  popoutPortTargetSchema,
+  popoutAiTaskTargetSchema,
+  popoutDashboardWidgetTargetSchema,
+  popoutDrawerTargetSchema,
+  popoutMonitorTargetSchema,
+  popoutSingletonTargetSchema
+])
+
+export const portFloatingHandoffStateSchema = z.object({
+  schemaVersion: z.literal(1),
+  kind: z.literal('port-floating'),
+  trigger: PortPopoutTriggerSchema,
+  pinned: z.boolean().optional(),
+  minimized: z.boolean(),
+  themeIsolated: z.boolean(),
+  syncPolicy: PopoutSyncPolicySchema.strict()
+}).strict()
+
+export const drawerDetailSelectionSchema = z.object({
+  target: z.union([popoutProcessTargetSchema, windowExactTargetSchema]),
+  selectionRevision: z.number().int().nonnegative()
+}).strict()
+
+function validateDrawerDetailSelection(
+  contentId: string | undefined,
+  selection: z.infer<typeof drawerDetailSelectionSchema> | undefined,
+  context: z.RefinementCtx
+) {
+  if (selection && contentId !== `monitor.${selection.target.kind}-detail`) {
+    context.addIssue({ code: 'custom', path: ['detailSelection'], message: 'detail selection must match drawer content' })
+  }
+}
+
+export const popoutHandoffStateSchema = z.discriminatedUnion('kind', [
+  portFloatingHandoffStateSchema,
+  z.object({
+    schemaVersion: z.literal(1),
+    kind: z.literal('drawer'),
+    state: drawerStateSchema.extend({ contentId: drawerContentIdSchema }).strict(),
+    terminalSelection: drawerTerminalSelectionSchema.optional(),
+    portDetailTarget: popoutPortTargetSchema.optional(),
+    portSelectionRevision: z.number().int().nonnegative().optional(),
+    detailSelection: drawerDetailSelectionSchema.optional()
+  }).strict()
+]).superRefine((handoff, context) => {
+  if (handoff.kind !== 'drawer') return
+  validateDrawerDetailSelection(handoff.state.contentId, handoff.detailSelection, context)
+  const hasTarget = handoff.portDetailTarget !== undefined
+  const hasRevision = handoff.portSelectionRevision !== undefined
+  if (hasTarget !== hasRevision) {
+    context.addIssue({
+      code: 'custom',
+      path: hasTarget ? ['portSelectionRevision'] : ['portDetailTarget'],
+      message: 'port detail target and selection revision must be provided together'
+    })
+  }
+  if ((hasTarget || hasRevision) && handoff.state.contentId !== 'monitor.port-detail') {
+    context.addIssue({
+      code: 'custom',
+      path: ['state', 'contentId'],
+      message: 'port detail selection requires monitor.port-detail content'
+    })
+  }
+})
+
+export type PopoutSurface = z.infer<typeof popoutSurfaceSchema>
+export type PopoutTarget = z.infer<typeof popoutTargetSchema>
+
+export function isPopoutTargetCompatible(surface: PopoutSurface, target: PopoutTarget): boolean {
+  switch (surface) {
+    case 'port': return target.kind === 'port'
+    case 'monitor': return target.kind === 'monitor-main' || target.kind === 'monitor-tool'
+    case 'process': return target.kind === 'process' || (target.kind === 'singleton' && target.surface === 'process')
+    case 'window': return target.kind === 'window' || (target.kind === 'singleton' && target.surface === 'window')
+    case 'port-full': return target.kind === 'singleton' && target.surface === 'port-full'
+    case 'dashboard': return target.kind === 'singleton' && target.surface === 'dashboard'
+    case 'topology': return target.kind === 'singleton' && target.surface === 'topology'
+    case 'r8-ops': return target.kind === 'singleton' && target.surface === 'r8-ops'
+    case 'process-detail': return target.kind === 'process'
+    case 'window-detail': return target.kind === 'window'
+    case 'port-detail': return target.kind === 'port'
+    case 'ai-task-detail': return target.kind === 'ai-task'
+    case 'dashboard-widget': return target.kind === 'dashboard-widget'
+    case 'monitor-full': return target.kind === 'singleton' && target.surface === 'monitor-full'
+    case 'drawer': return target.kind === 'drawer'
+  }
+}
+
+export function createPopoutPresentationKey(surface: PopoutSurface, input: unknown): string {
+  const target = popoutTargetSchema.parse(input)
+  if (!isPopoutTargetCompatible(surface, target)) {
+    throw new Error(`E_VALIDATION:target ${target.kind} is incompatible with surface ${surface}`)
+  }
+  return `${surface}@v1:${encodeURIComponent(JSON.stringify(target))}`
+}
+
+export function serializePopoutLegacyTargetId(target: PopoutTarget): string {
+  switch (target.kind) {
+    case 'process': return `pid:${target.pid}`
+    case 'window': return `hwnd:${target.hwnd}`
+    case 'port': return target.owner.kind === 'process'
+      ? `port:${target.port}:pid:${target.owner.pid}`
+      : `port:${target.port}`
+    case 'ai-task': return serializeAiTaskPopoutTarget(target.taskId, target.taskStartedAt)
+    case 'dashboard-widget': return `widgetId:${target.instanceId}`
+    case 'drawer': return `contentId:${target.contentId}`
+    case 'monitor-main': return 'r8-monitor'
+    case 'monitor-tool': return target.tool
+    case 'singleton': return `r8-panel-${target.surface}`
+  }
+}
+
+export const popoutCreateRequestSchema = z.object({
+  surface: popoutSurfaceSchema,
+  targetId: popoutLegacyTargetIdSchema,
+  target: popoutTargetSchema.optional(),
+  mode: z.literal('browserwindow').default('browserwindow'),
+  route: z.string().min(1).default('/monitor'),
+  bounds: r8BoundsSchema.optional(),
+  title: z.string().min(1).max(120).optional(),
+  handoffState: popoutHandoffStateSchema.optional(),
+  awaitContentReady: z.boolean().default(false)
+}).strict().superRefine((request, context) => {
+  if (request.target && !isPopoutTargetCompatible(request.surface, request.target)) {
+    context.addIssue({
+      code: 'custom',
+      path: ['target'],
+      message: `target ${request.target.kind} is incompatible with surface ${request.surface}`
+    })
+  }
+  if (request.surface === 'process' || request.surface === 'window' || request.surface === 'port-full') {
+    const canonicalTargetId = `r8-panel-${request.surface}`
+    if (request.targetId !== canonicalTargetId) {
+      context.addIssue({
+        code: 'custom',
+        path: ['targetId'],
+        message: `${request.surface} is a singleton surface and requires targetId ${canonicalTargetId}`
+      })
+    }
+    if (request.target && (request.target.kind !== 'singleton' || request.target.surface !== request.surface)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['target'],
+        message: `${request.surface} is a singleton surface; use ${request.surface === 'port-full' ? 'port-detail' : `${request.surface}-detail`} for an exact entity target`
+      })
+    }
+  }
+  if (request.handoffState?.kind === 'port-floating') {
+    context.addIssue({ code: 'custom', path: ['handoffState'], message: 'port-floating handoff is retired and cannot be created' })
+  }
+  if (request.handoffState?.kind === 'drawer' && request.surface !== 'drawer') {
+    context.addIssue({ code: 'custom', path: ['handoffState'], message: 'drawer handoff state requires the drawer surface' })
+  }
+  if (request.handoffState?.kind === 'drawer' && request.handoffState.state.slot === 'floating') {
+    context.addIssue({ code: 'custom', path: ['handoffState', 'state', 'slot'], message: 'floating drawer handoff is retired and cannot be created' })
+  }
+})
+
+const AI_TASK_POPOUT_STARTED_AT_MARKER = '#startedAt='
+
+export interface AiTaskPopoutTarget {
+  taskId: string
+  taskStartedAt: number | null
+}
+
+export function parseAiTaskPopoutTarget(targetId: unknown): AiTaskPopoutTarget | null {
+  if (typeof targetId !== 'string' || !targetId.startsWith('taskId:')) return null
+  const value = targetId.slice('taskId:'.length)
+  if (!value) return null
+  const markerIndex = value.lastIndexOf(AI_TASK_POPOUT_STARTED_AT_MARKER)
+  if (markerIndex < 0) return { taskId: value, taskStartedAt: null }
+  const taskId = value.slice(0, markerIndex)
+  const taskStartedAt = Number(value.slice(markerIndex + AI_TASK_POPOUT_STARTED_AT_MARKER.length))
+  return taskId && Number.isSafeInteger(taskStartedAt) && taskStartedAt > 0
+    ? { taskId, taskStartedAt }
+    : null
+}
+
+export function serializeAiTaskPopoutTarget(taskId: string, taskStartedAt: number): string {
+  return `taskId:${taskId}${AI_TASK_POPOUT_STARTED_AT_MARKER}${taskStartedAt}`
+}
+
+// Single source of truth for the 13 surfaces that detach into a real BrowserWindow
+// rendering a full React view. The renderer detachable registry is derived from this
+// enum (a `Record<PanelPopoutSurface, ...>` forces exhaustiveness), so adding a surface
+// requires both a schema edit and its registry entry.
+export const panelPopoutSurfaceSchema = z.enum([
+  'process',
+  'window',
+  'port-full',
+  'dashboard',
+  'topology',
+  'r8-ops',
+  'process-detail',
+  'window-detail',
+  'port-detail',
+  'ai-task-detail',
+  'dashboard-widget',
+  'monitor-full',
   // A torn-out drawer slot: morphing a drawer to a popout opens a real
   // BrowserWindow on this surface, with `contentId:<id>` as the detach target, so
   // the drawer content renders visibly in its own window.
   'drawer'
 ])
 export type PanelPopoutSurface = z.infer<typeof panelPopoutSurfaceSchema>
+
+export const popoutWindowControlRequestSchema = z.object({
+  windowId: z.string().min(1),
+  action: z.enum(['focus', 'minimize', 'toggle-maximize', 'close'])
+}).strict()
+
+export const popoutWindowControlResponseSchema = z.object({
+  success: z.literal(true),
+  windowId: z.string().min(1),
+  action: popoutWindowControlRequestSchema.shape.action,
+  maximized: z.boolean()
+}).strict()
 
 export const portPopoutPositionRecordSchema = z.object({
   x: z.number().finite(),
@@ -875,7 +1790,7 @@ export const portPopoutOpenRequestSchema = z.object({
   port: z.number().int().min(1).max(65535),
   pid: z.number().int().positive(),
   trigger: PortPopoutTriggerSchema,
-  mode: z.enum(['floating', 'browserwindow']).default('floating'),
+  mode: z.literal('browserwindow').default('browserwindow'),
   hintPosition: PortPopoutPositionSchema.optional(),
   hint_position: PortPopoutPositionSchema.optional(),
   size: PortPopoutSizeSchema.optional(),
@@ -895,14 +1810,30 @@ export const portPopoutPinRequestSchema = portPopoutIdRequestSchema.extend({
   pinned: z.boolean()
 }).strict()
 
+export const localPopoutHandoffJournalSchema = z.object({
+  schemaVersion: z.literal(1),
+  sourceWindowId: z.string().min(1),
+  transactionId: z.string().uuid(),
+  nonce: z.string().uuid(),
+  handoffRevision: z.number().int().positive(),
+  handoffHash: z.string().regex(/^[a-f0-9]{64}$/),
+  phase: z.enum(['pending', 'committed', 'rolled-back'])
+}).strict()
+
 export const browserPopoutSchema = z.object({
   windowId: z.string().min(1),
-  surface: popoutCreateRequestSchema.shape.surface,
-  targetId: popoutCreateRequestSchema.shape.targetId,
-  mode: popoutCreateRequestSchema.shape.mode,
+  surface: popoutSurfaceSchema,
+  targetId: popoutLegacyTargetIdSchema,
+  target: popoutTargetSchema.optional(),
+  presentationKey: z.string().min(1).optional(),
+  targetState: z.enum(['resolved', 'pending', 'unresolved', 'stale']).optional(),
+  handoffState: popoutHandoffStateSchema.optional(),
+  localHandoffJournal: localPopoutHandoffJournalSchema.optional(),
+  mode: z.enum(['floating', 'browserwindow']),
   route: z.string().min(1),
   title: z.string().min(1),
   pinned: z.boolean(),
+  alwaysOnTop: z.boolean().optional(),
   bounds: r8BoundsSchema.nullable(),
   createdAt: z.number().int().nonnegative(),
   lastInteractedAt: z.number().int().nonnegative().optional(),
@@ -916,12 +1847,45 @@ export const browserPopoutSchema = z.object({
   bridgeState: z.enum(['connected', 'pending', 'closed'])
 })
 
+const runtimeOnlyPopoutTargetKinds = new Set(['process', 'window', 'port', 'ai-task'])
+
+export function sanitizeBrowserPopoutForPersistence(
+  input: z.infer<typeof browserPopoutSchema>
+): z.infer<typeof browserPopoutSchema> {
+  const record = browserPopoutSchema.parse(input)
+  const retiredPortFloatingHandoff = record.handoffState?.kind === 'port-floating'
+  const runtimeOnlyTarget = record.target
+    ? runtimeOnlyPopoutTargetKinds.has(record.target.kind)
+    : ['process-detail', 'window-detail', 'port', 'port-detail', 'ai-task-detail'].includes(record.surface)
+  const runtimeOnlyContext = runtimeOnlyTarget || Boolean(record.handoffState || record.localHandoffJournal)
+  const route = runtimeOnlyContext ? record.route.split('?', 1)[0] || '/' : record.route
+  const sanitized = { ...record }
+  delete sanitized.handoffState
+  delete sanitized.localHandoffJournal
+  if (runtimeOnlyTarget) {
+    delete sanitized.target
+    delete sanitized.presentationKey
+  }
+  return browserPopoutSchema.parse({
+    ...sanitized,
+    ...(runtimeOnlyContext ? {
+      targetState: 'unresolved',
+      route,
+      title: `DevHub ${record.surface}`
+    } : {}),
+    ...(runtimeOnlyTarget ? {
+      targetId: `runtime:${record.windowId}`
+    } : {}),
+    ...(retiredPortFloatingHandoff ? { pinned: false, alwaysOnTop: false } : {})
+  })
+}
+
 export const portPopoutRuntimeRecordSchema = z.object({
   popoutId: z.string().min(1),
   port: z.number().int().min(1).max(65535),
   pid: z.number().int().positive().nullable().default(null),
   trigger: PortPopoutTriggerSchema.nullable().default(null),
-  mode: z.enum(['floating', 'browserwindow']),
+  mode: z.literal('browserwindow'),
   actualPosition: PortPopoutPositionSchema,
   size: PortPopoutSizeSchema,
   zIndex: z.number().int().min(PORT_POPOUT_LIMITS.Z_INDEX_BASE).max(PORT_POPOUT_LIMITS.Z_INDEX_BASE + PORT_POPOUT_LIMITS.Z_INDEX_RANGE),
@@ -995,16 +1959,6 @@ export const portPopoutSyncResponseSchema = z.object({
   syncedAt: z.number().int().nonnegative()
 }).strict()
 
-export const portPopoutDemoteRequestSchema = portPopoutIdRequestSchema
-
-export const portPopoutDemoteResponseSchema = z.object({
-  success: z.literal(true),
-  popoutId: z.string().min(1),
-  floatingId: z.string().min(1),
-  popout: portPopoutRuntimeRecordSchema,
-  demotedAt: z.number().int().nonnegative()
-}).strict()
-
 const popoutThemeAppearanceSchema = z.object({
   theme: z.enum(['constructivism', 'modern-light', 'warm-light', 'cyberpunk', 'swiss', 'dark', 'light']),
   followSystemTheme: z.boolean().optional(),
@@ -1031,12 +1985,45 @@ export const popoutThemeSyncPayloadSchema = z.object({
 
 const popoutBridgeMessageBaseSchema = z.object({
   windowId: z.string().min(1)
-})
+}).strict()
 
 export const popoutBridgeMessageSchema = z.discriminatedUnion('type', [
   popoutBridgeMessageBaseSchema.extend({
     type: z.literal('heartbeat'),
     at: z.number().int().nonnegative().optional()
+  }),
+  popoutBridgeMessageBaseSchema.extend({
+    type: z.literal('content-ready'),
+    transactionId: z.string().uuid(),
+    nonce: z.string().uuid(),
+    handoffRevision: z.number().int().positive(),
+    handoffHash: z.string().regex(/^[a-f0-9]{64}$/),
+    paintedAt: z.number().int().nonnegative()
+  }),
+  popoutBridgeMessageBaseSchema.extend({
+    type: z.literal('handoff-prepare'),
+    transactionId: z.string().uuid(),
+    nonce: z.string().uuid(),
+    handoffRevision: z.number().int().positive(),
+    handoffHash: z.string().regex(/^[a-f0-9]{64}$/),
+    target: popoutTargetSchema,
+    handoffState: popoutHandoffStateSchema,
+    bounds: r8BoundsSchema.nullable(),
+    pinned: z.boolean()
+  }),
+  popoutBridgeMessageBaseSchema.extend({
+    type: z.literal('handoff-rollback'),
+    transactionId: z.string().uuid(),
+    nonce: z.string().uuid(),
+    handoffRevision: z.number().int().positive(),
+    handoffHash: z.string().regex(/^[a-f0-9]{64}$/)
+  }),
+  popoutBridgeMessageBaseSchema.extend({
+    type: z.literal('handoff-commit'),
+    transactionId: z.string().uuid(),
+    nonce: z.string().uuid(),
+    handoffRevision: z.number().int().positive(),
+    handoffHash: z.string().regex(/^[a-f0-9]{64}$/)
   }),
   popoutBridgeMessageBaseSchema.extend({
     type: z.literal('close-request')
@@ -1045,7 +2032,8 @@ export const popoutBridgeMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('focus-main')
   }),
   popoutBridgeMessageBaseSchema.extend({
-    type: z.literal('demote-request')
+    type: z.literal('drawer-terminal-selection'),
+    terminalSelection: drawerTerminalSelectionSchema
   }),
   popoutBridgeMessageBaseSchema.extend({
     type: z.literal('sync'),
@@ -1070,26 +2058,11 @@ export const popoutScreenEventSchema = z.object({
   emittedAt: z.number().int().nonnegative()
 })
 
-export const drawerSlotSchema = z.enum(['top', 'right', 'bottom', 'floating', 'statusbar'])
-
-export const drawerScopeSchema = z.enum(['global', 'monitor', 'project', 'ai-task'])
-
-export const drawerStateSchema = z.object({
-  slot: drawerSlotSchema,
-  open: z.boolean(),
-  pinned: z.boolean().default(false),
-  contentId: z.string().min(1).nullable(),
-  scope: drawerScopeSchema.default('global'),
-  size: z.number().int().min(0).max(2000).optional(),
-  width: z.number().int().positive().max(2000).optional(),
-  height: z.number().int().positive().max(2000).optional(),
-  zIndex: z.number().int().min(0).max(9999).optional(),
-  updatedAt: z.number().int().nonnegative()
-})
-
 export const drawerLayoutRecordSchema = z.object({
   name: z.string().min(1).max(80),
-  states: z.array(drawerStateSchema).length(5),
+  // Four active docked slots are persisted now. Accept one additional legacy
+  // `floating` record so old layouts can be parsed and sanitized on load.
+  states: z.array(drawerStateSchema).min(4).max(5),
   savedAt: z.number().int().nonnegative()
 })
 
@@ -1097,7 +2070,7 @@ export const drawerSaveLayoutRequestSchema = z.object({
   name: z.string().min(1).max(80),
   states: z.union([
     z.array(drawerStateSchema),
-    z.record(drawerSlotSchema, drawerStateSchema)
+    z.partialRecord(drawerSlotSchema, drawerStateSchema)
   ]).optional()
 })
 
@@ -1107,7 +2080,29 @@ export const drawerLoadLayoutRequestSchema = z.object({
 
 export const drawerMorphToPopoutRequestSchema = z.object({
   slot: drawerSlotSchema,
-  contentId: z.string().min(1).optional()
+  contentId: z.string().min(1).optional(),
+  terminalSelection: drawerTerminalSelectionSchema.optional(),
+  portDetailTarget: popoutPortTargetSchema.optional(),
+  portSelectionRevision: z.number().int().nonnegative().optional(),
+  detailSelection: drawerDetailSelectionSchema.optional()
+}).strict().superRefine((request, context) => {
+  validateDrawerDetailSelection(request.contentId, request.detailSelection, context)
+  const hasTarget = request.portDetailTarget !== undefined
+  const hasRevision = request.portSelectionRevision !== undefined
+  if (hasTarget !== hasRevision) {
+    context.addIssue({
+      code: 'custom',
+      path: hasTarget ? ['portSelectionRevision'] : ['portDetailTarget'],
+      message: 'port detail target and selection revision must be provided together'
+    })
+  }
+  if ((hasTarget || hasRevision) && request.contentId !== 'monitor.port-detail') {
+    context.addIssue({
+      code: 'custom',
+      path: ['contentId'],
+      message: 'port detail selection requires monitor.port-detail content'
+    })
+  }
 })
 
 export const drawerMorphToPopoutResultSchema = z.object({
@@ -1213,22 +2208,6 @@ export const commandRegisterOsProtocolResultSchema = z.object({
   handlerArgs: z.array(z.string()).default([]),
   message: z.string().min(1)
 })
-
-export const dashboardWidgetIdSchema = z.enum([
-  'process-summary',
-  'port-summary',
-  'window-summary',
-  'ai-task-queue',
-  'system-resource',
-  'notifications',
-  'topology-mini',
-  'treemap-mini',
-  'sparkline-cpu',
-  'sparkline-rss',
-  'recent-uri',
-  'favorites',
-  'custom'
-])
 
 export const dashboardBreakpointSchema = z.enum(['xs', 'sm', 'md', 'lg', 'xl'])
 
@@ -1390,12 +2369,91 @@ export const processBatchActionSchema = z.enum([
   'export-diag'
 ])
 
+export const processBatchInjectTextArgsSchema = z.object({
+  text: z.string().min(1).max(4000)
+}).strict()
+
 export const processBatchRequestSchema = z.object({
   action: processBatchActionSchema,
   pids: z.array(z.number().int().positive()).min(1),
+  targets: z.array(popoutProcessTargetSchema).min(1).optional(),
   args: z.record(z.string(), z.unknown()).default({}),
   confirmed: z.boolean().default(false),
+  confirmedBy: z.string().trim().min(3).max(128).optional(),
   dryRun: z.boolean().default(false)
+}).strict().superRefine((request, context) => {
+  if (new Set(request.pids).size !== request.pids.length) {
+    context.addIssue({
+      code: 'custom',
+      path: ['pids'],
+      message: 'process batch PIDs must be unique'
+    })
+  }
+
+  if (request.targets) {
+    const targetPids = request.targets.map(target => target.pid)
+    const pidsMatchExactly = request.targets.length === request.pids.length
+      && new Set(targetPids).size === targetPids.length
+      && targetPids.every(pid => request.pids.includes(pid))
+      && request.pids.every(pid => targetPids.includes(pid))
+    if (!pidsMatchExactly) {
+      context.addIssue({
+        code: 'custom',
+        path: ['targets'],
+        message: 'process batch targets must match the unique PID set exactly'
+      })
+    }
+  }
+
+  const requiresExactProcessTargets = request.action === 'kill'
+    || request.action === 'focus'
+    || request.action === 'inject-text'
+    || request.action === 'add-watchdog'
+  if (request.action === 'inject-text') {
+    const parsedArgs = processBatchInjectTextArgsSchema.safeParse(request.args)
+    if (!parsedArgs.success) {
+      for (const issue of parsedArgs.error.issues) {
+        context.addIssue({
+          code: 'custom',
+          path: ['args', ...issue.path],
+          message: issue.message
+        })
+      }
+    }
+  }
+  if (!requiresExactProcessTargets) return
+  if (!request.targets || request.targets.length !== request.pids.length) {
+    context.addIssue({
+      code: 'custom',
+      path: ['targets'],
+      message: `${request.action} requires one exact process generation target per PID`
+    })
+    return
+  }
+  const targetPids = request.targets.map(target => target.pid)
+  if (new Set(targetPids).size !== targetPids.length
+    || targetPids.some(pid => !request.pids.includes(pid))
+    || request.pids.some(pid => !targetPids.includes(pid))) {
+    context.addIssue({
+      code: 'custom',
+      path: ['targets'],
+      message: `${request.action} targets must match the unique PID set`
+    })
+  }
+  if ((request.action === 'focus' || request.action === 'inject-text') && !request.confirmedBy) {
+    context.addIssue({
+      code: 'custom',
+      path: ['confirmedBy'],
+      message: `confirmedBy is required for exact process batch ${request.action}`
+    })
+  }
+  if (request.confirmed && !request.confirmedBy) {
+    context.addIssue({
+      code: 'custom',
+      path: ['confirmedBy'],
+      message: 'confirmedBy is required for a confirmed process batch'
+    })
+  }
 })
 
 export const processBatchTagArgsSchema = z.object({
@@ -1418,6 +2476,14 @@ export const processBatchProgressSchema = z.object({
   failed: z.number().int().nonnegative(),
   results: z.array(processBatchResultSchema),
   state: z.enum(['running', 'paused', 'completed', 'cancelled'])
+}).strict().superRefine((progress, context) => {
+  if ((progress.state === 'completed' || progress.state === 'cancelled') && progress.completed !== progress.total) {
+    context.addIssue({
+      code: 'custom',
+      path: ['completed'],
+      message: 'terminal process batch progress must complete every PID'
+    })
+  }
 })
 
 export const processBatchStartResponseSchema = z.object({
@@ -1449,7 +2515,9 @@ export const PROCESS_BATCH_LIMITS = {
   SYSTEM_PID_THRESHOLD: 100,
   PARALLEL: 4,
   UNDO_WINDOW_MS: 5000,
-  PROGRESS_PUSH_INTERVAL_MS: 100
+  PROGRESS_PUSH_INTERVAL_MS: 100,
+  JOB_RETENTION_MS: 5000,
+  MAX_RETAINED_JOBS: 100
 } as const
 
 export const windowThumbnailViewModeSchema = z.enum(['cards', 'list', 'process', 'wall'])
@@ -1468,7 +2536,8 @@ export const thumbnailWallEntrySchema = z.object({
   cwd: z.string().optional(),
   launchOrder: z.number().int().optional(),
   monitorId: z.number().int(),
-  desktopId: z.string().nullable()
+  desktopId: z.string().nullable(),
+  isOnCurrentDesktop: z.boolean().default(false)
 })
 
 export const THUMBNAIL_LIMITS = {
@@ -1495,14 +2564,46 @@ export const thumbnailSizeSchema = z.object({
 
 export const thumbnailBatchRequestSchema = z.object({
   hwnds: z.array(z.number().int().positive()).min(1).max(THUMBNAIL_LIMITS.LAZY_THRESHOLD),
+  targets: z.array(windowExactTargetSchema).min(1).max(THUMBNAIL_LIMITS.LAZY_THRESHOLD),
   maxAgeMs: z.number().int().min(0).max(60000).default(THUMBNAIL_LIMITS.REFRESH_DEFAULT_MS),
   thumbnailSize: thumbnailSizeSchema.optional()
+}).strict().superRefine((request, context) => {
+  if (
+    request.targets.length !== request.hwnds.length
+    || request.targets.some((target, index) => target.hwnd !== request.hwnds[index])
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['targets'],
+      message: 'thumbnail capture requires one ordered exact target per HWND'
+    })
+  }
 })
 
 export const thumbnailRefreshRequestSchema = z.object({
   hwnd: z.number().int().positive(),
+  target: windowExactTargetSchema,
   thumbnailSize: thumbnailSizeSchema.optional()
+}).strict().superRefine((request, context) => {
+  if (request.target.hwnd !== request.hwnd) {
+    context.addIssue({ code: 'custom', path: ['target'], message: 'thumbnail refresh target must match HWND' })
+  }
 })
+
+export const aiTaskWindowTargetSchema = z.object({
+  taskId: z.string().trim().min(1).max(260),
+  taskStartedAt: z.number().int().positive()
+}).strict()
+
+export const aiTaskWindowRequestSchema = aiTaskWindowTargetSchema.extend({
+  action: z.literal('focus')
+}).strict()
+
+export const aiTaskWindowResponseSchema = z.object({
+  success: z.boolean(),
+  hwnd: z.number().int().positive().nullable(),
+  error: z.string().optional()
+}).strict()
 
 export const thumbnailBatchResponseSchema = z.object({
   entries: z.array(thumbnailWallEntrySchema),
@@ -1510,7 +2611,8 @@ export const thumbnailBatchResponseSchema = z.object({
   cacheHits: z.number().int().nonnegative(),
   failed: z.number().int().nonnegative(),
   generatedAt: z.number().int().nonnegative(),
-  source: z.enum(['win32-printwindow', 'electron-desktop-capturer', 'cache', 'unavailable'])
+  source: z.enum(['win32-printwindow', 'electron-desktop-capturer', 'cache', 'unavailable']),
+  unavailableReason: z.string().min(1).optional()
 })
 
 export const thumbnailWindowAliasRequestSchema = z.object({
@@ -1867,6 +2969,46 @@ export const processHistorySchema = z.object({
   points: z.array(processHistoryPointSchema).max(TAG_HISTORY_LIMITS.MAX_POINTS_PER_KEY + 60),
 })
 
+export const processHistoryUnavailableReasonSchema = z.enum([
+  'generation-not-sampled',
+  'history-not-sampled',
+])
+
+const shortHistoryFields = {
+  target: popoutProcessTargetSchema,
+  revision: z.number().int().nonnegative(),
+  cpuHistory: z.array(z.number().finite().nonnegative()),
+  memoryHistory: z.array(z.number().finite().nonnegative()),
+}
+
+export const processShortHistoryResultSchema = z.discriminatedUnion('available', [
+  z.object({
+    ...shortHistoryFields,
+    available: z.literal(true),
+  }).strict(),
+  z.object({
+    ...shortHistoryFields,
+    available: z.literal(false),
+    unavailableReason: processHistoryUnavailableReasonSchema,
+  }).strict(),
+])
+
+export const processHistoryReadResultSchema = z.discriminatedUnion('available', [
+  z.object({
+    target: z.string().min(1),
+    available: z.literal(true),
+    revision: z.number().int().nonnegative(),
+    history: processHistorySchema,
+  }).strict(),
+  z.object({
+    target: z.string().min(1),
+    available: z.literal(false),
+    revision: z.number().int().nonnegative(),
+    history: processHistorySchema,
+    unavailableReason: processHistoryUnavailableReasonSchema,
+  }).strict(),
+])
+
 export const processHistoryRequestSchema = z.object({
   exe: z.string().trim().min(1),
   cwd: z.string().trim().optional(),
@@ -1877,8 +3019,8 @@ export const processHistoryBatchRequestSchema = z.object({
 })
 
 export const processHistoryBatchResponseSchema = z.object({
-  histories: z.array(processHistorySchema),
-})
+  histories: z.array(processHistoryReadResultSchema),
+}).strict()
 
 export const localeSchema = z.enum(['zh-CN', 'en-US'])
 
@@ -2139,7 +3281,9 @@ export const statusbarResetRequestSchema = z.object({
 export const parserStrategySchema = z.enum(['ndjson', 'shim', 'line', 'sse'])
 
 export const parserDescriptorSchema = z.object({
-  tool: z.enum(['codex', 'claude', 'gemini', 'cursor', 'copilot', 'unknown']),
+  // source: 01-spec §3.1 — antigravity (agy) gets a real CLI parser (added additively; all existing
+  // members preserved, R7-NO-DELETE).
+  tool: z.enum(['codex', 'claude', 'gemini', 'antigravity', 'cursor', 'copilot', 'unknown']),
   strategy: parserStrategySchema,
   priority: z.number().int().min(0).max(100),
   enabled: z.boolean().default(true)
@@ -2148,7 +3292,7 @@ export const parserDescriptorSchema = z.object({
 export const parseSessionSchema = z.object({
   sessionId: z.string().min(1),
   instanceId: z.string().min(1),
-  tool: z.enum(['codex', 'claude', 'gemini', 'cursor', 'copilot', 'unknown']),
+  tool: z.enum(['codex', 'claude', 'gemini', 'antigravity', 'cursor', 'copilot', 'unknown']),
   strategy: parserStrategySchema,
   startedAt: z.number().int().nonnegative(),
   bytesProcessed: z.number().int().nonnegative(),
@@ -2216,7 +3360,8 @@ export const cliEventPayloadSchema = z.object({
 }).passthrough()
 
 export const cliOutputEventSchema = z.object({
-  tool: z.enum(['codex', 'claude', 'gemini', 'cursor', 'copilot', 'unknown']),
+  // source: 01-spec §3.1 — antigravity (agy) added additively (R7-NO-DELETE).
+  tool: z.enum(['codex', 'claude', 'gemini', 'antigravity', 'cursor', 'copilot', 'unknown']),
   stream: z.enum(['stdout', 'stderr', 'title', 'system']),
   line: z.string(),
   progress: z.number().min(0).max(1).nullable(),
@@ -2239,7 +3384,6 @@ export const progressDataPointSchema = z.object({
   message: z.string().optional()
 })
 
-export const monitorToolSchema = z.enum(['codex', 'claude', 'gemini', 'cursor', 'copilot'])
 export const monitorCardPhaseSchema = z.enum(['idle', 'thinking', 'tool-use', 'editing', 'running', 'completed', 'error'])
 export const monitorWindowStateSchema = z.object({
   alwaysOnTop: z.boolean(),
@@ -2271,6 +3415,10 @@ export const monitorSnapshotSchema = z.object({
   collectedAt: z.number().int().nonnegative()
 })
 export const monitorPopoutLayoutSchema = z.enum(['compact', 'progress-only', 'events-only'])
+export const monitorPopoutSnapshotStreamSchema = toolMonitorCardSchema.extend({
+  windowId: z.string().min(1),
+  miniLayout: monitorPopoutLayoutSchema
+})
 export const monitorPopoutSchema = browserPopoutSchema.extend({
   popoutKind: z.literal('monitor-tool'),
   tool: monitorToolSchema,
@@ -2329,6 +3477,14 @@ export const skillSchema = skillFrontmatterSchema.extend({
   source: z.enum(['builtin', 'user']),
   loadedAt: z.number().int().nonnegative(),
   filePath: z.string().min(1)
+}).strict()
+export const skillGetResultSchema = z.object({
+  success: z.boolean(),
+  error: z.string().nullable(),
+  skill: skillSchema.nullable(),
+  text: z.string().nullable(),
+  script: z.string().nullable(),
+  scriptError: z.string().nullable()
 }).strict()
 export const skillLoadErrorSchema = z.object({
   filePath: z.string().min(1),
@@ -2624,6 +3780,7 @@ export const taskPhaseTimeoutsSchema = z.object({
 export const watchdogInstanceSchema = z.object({
   instanceId: z.string().min(1),
   pid: z.number().int().positive(),
+  processStartedAt: z.number().int().positive(),
   alias: z.string().optional(),
   tool: z.enum(['codex', 'claude', 'gemini', 'cursor', 'copilot']),
   mode: heartbeatModeSchema.default('lenient'),
@@ -2657,8 +3814,13 @@ export const watchdogEventSchema = z.object({
   type: watchdogEventTypeSchema,
   at: z.number().int().nonnegative(),
   instanceId: z.string().min(1).optional(),
+  processStartedAt: z.number().int().positive().safe().optional(),
   data: z.record(z.string(), z.unknown())
-}).strict()
+}).strict().superRefine((event, ctx) => {
+  if (event.instanceId && event.processStartedAt === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['processStartedAt'], message: 'instance watchdog events require processStartedAt' })
+  }
+})
 export const watchdogEventStreamPayloadSchema = z.object({
   emittedAt: z.number().int().nonnegative(),
   events: z.array(watchdogEventSchema).min(1).max(100)
@@ -3189,9 +4351,14 @@ export type PortPopoutBatchRequest = z.infer<typeof portPopoutBatchRequestSchema
 export type PortPopoutBatchResponse = z.infer<typeof portPopoutBatchResponseSchema>
 export type PortPopoutSyncRequest = z.infer<typeof portPopoutSyncRequestSchema>
 export type PortPopoutSyncResponse = z.infer<typeof portPopoutSyncResponseSchema>
-export type PortPopoutDemoteRequest = z.infer<typeof portPopoutDemoteRequestSchema>
-export type PortPopoutDemoteResponse = z.infer<typeof portPopoutDemoteResponseSchema>
 export type BrowserPopout = z.infer<typeof browserPopoutSchema>
+export type BrowserPopoutCreateResult = BrowserPopout & {
+  createDisposition: 'created' | 'reused'
+}
+export type PopoutCreateRequest = z.infer<typeof popoutCreateRequestSchema>
+export type PopoutHandoffState = z.infer<typeof popoutHandoffStateSchema>
+export type PopoutWindowControlRequest = z.infer<typeof popoutWindowControlRequestSchema>
+export type PopoutWindowControlResponse = z.infer<typeof popoutWindowControlResponseSchema>
 export type PopoutBridgeMessage = z.infer<typeof popoutBridgeMessageSchema>
 export type PopoutScreenEvent = z.infer<typeof popoutScreenEventSchema>
 export type PopoutThemeSyncPayload = z.infer<typeof popoutThemeSyncPayloadSchema>
@@ -3200,6 +4367,7 @@ export type MonitorWindowState = z.infer<typeof monitorWindowStateSchema>
 export type ToolMonitorCard = z.infer<typeof toolMonitorCardSchema>
 export type MonitorSnapshot = z.infer<typeof monitorSnapshotSchema>
 export type MonitorPopoutLayout = z.infer<typeof monitorPopoutLayoutSchema>
+export type MonitorPopoutSnapshotStream = z.infer<typeof monitorPopoutSnapshotStreamSchema>
 export type MonitorPopout = z.infer<typeof monitorPopoutSchema>
 export type ParserStrategy = z.infer<typeof parserStrategySchema>
 export type ParserDescriptor = z.infer<typeof parserDescriptorSchema>
@@ -3207,6 +4375,7 @@ export type ParseSession = z.infer<typeof parseSessionSchema>
 export type CliOutputEvent = z.infer<typeof cliOutputEventSchema>
 export type CliEventPayload = z.infer<typeof cliEventPayloadSchema>
 export type Skill = z.infer<typeof skillSchema>
+export type SkillGetResult = z.infer<typeof skillGetResultSchema>
 export type SkillLoadError = z.infer<typeof skillLoadErrorSchema>
 export type SkillListStreamPayload = z.infer<typeof skillListStreamPayloadSchema>
 export type SkillEditorScriptLanguage = z.infer<typeof skillEditorScriptLanguageSchema>
@@ -3234,6 +4403,8 @@ export type CommandResolvedUri = z.infer<typeof commandResolvedUriSchema>
 export type CommandRegisterOsProtocolResult = z.infer<typeof commandRegisterOsProtocolResultSchema>
 export type DrawerState = z.infer<typeof drawerStateSchema>
 export type DrawerSlot = z.infer<typeof drawerSlotSchema>
+export type DrawerTerminalSelection = z.infer<typeof drawerTerminalSelectionSchema>
+export type DrawerDetailSelection = z.infer<typeof drawerDetailSelectionSchema>
 export type DrawerLayoutRecord = z.infer<typeof drawerLayoutRecordSchema>
 export type DashboardWidgetId = z.infer<typeof dashboardWidgetIdSchema>
 export type DashboardBreakpoint = z.infer<typeof dashboardBreakpointSchema>
@@ -3249,6 +4420,7 @@ export type TreemapNode = z.infer<typeof treemapNodeSchema>
 export type TreemapLayout = z.infer<typeof treemapLayoutSchema>
 export type ProcessBatchAction = z.infer<typeof processBatchActionSchema>
 export type ProcessBatchRequest = z.infer<typeof processBatchRequestSchema>
+export type ProcessBatchInjectTextArgs = z.infer<typeof processBatchInjectTextArgsSchema>
 export type ProcessBatchTagArgs = z.infer<typeof processBatchTagArgsSchema>
 export type ProcessBatchResult = z.infer<typeof processBatchResultSchema>
 export type ProcessBatchProgress = z.infer<typeof processBatchProgressSchema>
@@ -3259,8 +4431,12 @@ export type ProcessBatchUndoResponse = z.infer<typeof processBatchUndoResponseSc
 export type WindowThumbnailViewMode = z.infer<typeof windowThumbnailViewModeSchema>
 export type ThumbnailWallEntry = z.infer<typeof thumbnailWallEntrySchema>
 export type ThumbnailWallViewport = z.infer<typeof thumbnailWallViewportSchema>
+export type WindowExactTarget = z.infer<typeof windowExactTargetSchema>
 export type ThumbnailBatchRequest = z.infer<typeof thumbnailBatchRequestSchema>
 export type ThumbnailRefreshRequest = z.infer<typeof thumbnailRefreshRequestSchema>
+export type AITaskWindowTarget = z.infer<typeof aiTaskWindowTargetSchema>
+export type AITaskWindowRequest = z.infer<typeof aiTaskWindowRequestSchema>
+export type AITaskWindowResponse = z.infer<typeof aiTaskWindowResponseSchema>
 export type ThumbnailBatchResponse = z.infer<typeof thumbnailBatchResponseSchema>
 export type ThumbnailWindowGroup = z.infer<typeof thumbnailWindowGroupSchema>
 export type ThumbnailGroupsResponse = z.infer<typeof thumbnailGroupsResponseSchema>
@@ -3357,6 +4533,8 @@ export type ProcessTagsListResponse = z.infer<typeof processTagsListResponseSche
 export type ProcessTagsImportResponse = z.infer<typeof processTagsImportResponseSchema>
 export type ProcessHistoryPoint = z.infer<typeof processHistoryPointSchema>
 export type ProcessHistory = z.infer<typeof processHistorySchema>
+export type ProcessShortHistoryResult = z.infer<typeof processShortHistoryResultSchema>
+export type ProcessHistoryReadResult = z.infer<typeof processHistoryReadResultSchema>
 export type ProcessHistoryBatchResponse = z.infer<typeof processHistoryBatchResponseSchema>
 export type Locale = z.infer<typeof localeSchema>
 export type LocaleManifest = z.infer<typeof localeManifestSchema>
@@ -3458,6 +4636,13 @@ export const r8RuntimeSchemaRegistry = {
   ObservabilityUnsubscribeResponse: observabilityUnsubscribeResponseSchema,
   R8Bounds: r8BoundsSchema,
   ContractOnlyResponse: r8ContractOnlyResponseSchema,
+  PortTargetResolutionRequest: portTargetResolutionRequestSchema,
+  PortTargetResolutionResult: portTargetResolutionResultSchema,
+  WindowTargetResolutionRequest: windowTargetResolutionRequestSchema,
+  WindowTargetResolutionResult: windowTargetResolutionResultSchema,
+  PortDetailRequest: portDetailRequestSchema,
+  PortReleaseRequest: portReleaseRequestSchema,
+  PortDetailViewSyncState: portDetailViewSyncStateSchema,
   PortPopoutPositionRecord: portPopoutPositionRecordSchema,
   PortPopoutPositionSaveRequest: portPopoutPositionSaveRequestSchema,
   PortPopoutPositionGetRequest: portPopoutPositionGetRequestSchema,
@@ -3475,10 +4660,10 @@ export const r8RuntimeSchemaRegistry = {
   PortPopoutBatchResponse: portPopoutBatchResponseSchema,
   PortPopoutSyncRequest: portPopoutSyncRequestSchema,
   PortPopoutSyncResponse: portPopoutSyncResponseSchema,
-  PortPopoutDemoteRequest: portPopoutDemoteRequestSchema,
-  PortPopoutDemoteResponse: portPopoutDemoteResponseSchema,
   BrowserPopout: browserPopoutSchema,
   PopoutCreateRequest: popoutCreateRequestSchema,
+  PopoutWindowControlRequest: popoutWindowControlRequestSchema,
+  PopoutWindowControlResponse: popoutWindowControlResponseSchema,
   PanelPopoutSurface: panelPopoutSurfaceSchema,
   PopoutBridgeMessage: popoutBridgeMessageSchema,
   PopoutScreenEvent: popoutScreenEventSchema,
@@ -3487,6 +4672,7 @@ export const r8RuntimeSchemaRegistry = {
   MonitorWindowState: monitorWindowStateSchema,
   ToolMonitorCard: toolMonitorCardSchema,
   MonitorSnapshot: monitorSnapshotSchema,
+  MonitorPopoutSnapshotStream: monitorPopoutSnapshotStreamSchema,
   MonitorPopout: monitorPopoutSchema,
   DrawerState: drawerStateSchema,
   DrawerLayoutRecord: drawerLayoutRecordSchema,
@@ -3530,6 +4716,7 @@ export const r8RuntimeSchemaRegistry = {
   TreemapLayout: treemapLayoutSchema,
   ProcessBatchAction: processBatchActionSchema,
   ProcessBatchRequest: processBatchRequestSchema,
+  ProcessBatchInjectTextArgs: processBatchInjectTextArgsSchema,
   ProcessBatchTagArgs: processBatchTagArgsSchema,
   ProcessBatchResult: processBatchResultSchema,
   ProcessBatchProgress: processBatchProgressSchema,
@@ -3543,6 +4730,9 @@ export const r8RuntimeSchemaRegistry = {
   ThumbnailSize: thumbnailSizeSchema,
   ThumbnailBatchRequest: thumbnailBatchRequestSchema,
   ThumbnailRefreshRequest: thumbnailRefreshRequestSchema,
+  AITaskWindowTarget: aiTaskWindowTargetSchema,
+  AITaskWindowRequest: aiTaskWindowRequestSchema,
+  AITaskWindowResponse: aiTaskWindowResponseSchema,
   ThumbnailBatchResponse: thumbnailBatchResponseSchema,
   ThumbnailWindowGroup: thumbnailWindowGroupSchema,
   ThumbnailGroupsResponse: thumbnailGroupsResponseSchema,
@@ -3585,6 +4775,8 @@ export const r8RuntimeSchemaRegistry = {
   ProcessTagsImportResponse: processTagsImportResponseSchema,
   ProcessHistoryPoint: processHistoryPointSchema,
   ProcessHistory: processHistorySchema,
+  ProcessShortHistoryResult: processShortHistoryResultSchema,
+  ProcessHistoryReadResult: processHistoryReadResultSchema,
   ProcessHistoryRequest: processHistoryRequestSchema,
   ProcessHistoryBatchRequest: processHistoryBatchRequestSchema,
   ProcessHistoryBatchResponse: processHistoryBatchResponseSchema,
@@ -3667,6 +4859,10 @@ export const r8RuntimeSchemaRegistry = {
   TitleRuleReloadRequest: titleRuleReloadRequestSchema,
   TitleRuleReloadResponse: titleRuleReloadResponseSchema,
   ToolName: toolNameSchema,
+  // source: 01-spec §3.1 — AIToolType single-source enum + hot-updatable tool signature registry.
+  AiToolType: aiToolTypeSchema,
+  ToolSignature: toolSignatureSchema,
+  ToolSignatureRegistry: toolSignatureRegistrySchema,
   ToolDetectResult: toolDetectResultSchema,
   ToolDetectionState: toolDetectionStateSchema,
   ToolDetectAllRequest: toolDetectAllRequestSchema,
@@ -3797,6 +4993,18 @@ export const r8RuntimeSchemaRegistry = {
   InjectStrictModeGate: injectStrictModeGateSchema,
   InjectStrictModeConfig: injectStrictModeConfigSchema,
   InjectCountdownConfig: injectCountdownConfigSchema,
+  // source: 01-spec §3.8 / 00-master-prd §4 — request-continue config payload (inject:requestContinue-config-get/set).
+  RequestContinueConfig: requestContinueConfigSchema,
+  // source: 01-spec §3.8 / §4 — request-continue arm-state machine + 6-gate veto enums, arm/disarm
+  // requests, config-set request, per-task arm-entry snapshot, and the scheduler-state stream payload.
+  RequestContinueArmState: requestContinueArmStateSchema,
+  RequestContinueSchedulerState: requestContinueSchedulerStateSchema,
+  RequestContinueGate: requestContinueGateSchema,
+  RequestContinueArmRequest: requestContinueArmRequestSchema,
+  RequestContinueDisarmRequest: requestContinueDisarmRequestSchema,
+  RequestContinueConfigSetRequest: requestContinueConfigSetRequestSchema,
+  RequestContinueArmEntry: requestContinueArmEntrySchema,
+  RequestContinueSchedulerStreamPayload: requestContinueSchedulerStreamPayloadSchema,
   InjectCountdownPhase: injectCountdownPhaseSchema,
   InjectCountdownStreamPayload: injectCountdownStreamPayloadSchema,
   InjectResolveTargetInput: injectResolveTargetInputSchema,
@@ -3968,7 +5176,95 @@ export const r8RuntimeSchemaRegistry = {
   OcrRecognizeRequest: ocrRecognizeRequestSchema,
   OcrDisabledResponse: ocrDisabledResponseSchema,
   OcrCapabilities: ocrCapabilitiesSchema,
-  OcrSupportedLanguagesResponse: ocrSupportedLanguagesResponseSchema
+  OcrSupportedLanguagesResponse: ocrSupportedLanguagesResponseSchema,
+  // source: 03-spec §3 — external-terminal base layer (terminal/console namespaces).
+  TerminalInfo: terminalInfoSchema,
+  TerminalDetectResult: terminalDetectResultSchema,
+  LaunchSpec: launchSpecSchema,
+  LaunchResult: launchResultSchema,
+  ConsoleReadRequest: consoleReadRequestSchema,
+  ConsoleReadResult: consoleReadResultSchema,
+  ConsoleTargetCapabilityMode: consoleTargetCapabilityModeSchema,
+  ConsoleTargetCapabilityRequest: consoleTargetCapabilityRequestSchema,
+  ConsoleTargetCapabilityResult: consoleTargetCapabilityResultSchema,
+  ConsoleInjectRequest: consoleInjectRequestSchema,
+  ConsoleInjectResult: consoleInjectResultSchema,
+  ConsoleProbeResult: consoleProbeResultSchema,
+  ManagedTerminalShell: managedTerminalShellSchema,
+  ManagedTerminalStatus: managedTerminalStatusSchema,
+  ManagedTerminalSession: managedTerminalSessionSchema,
+  ManagedTerminalCapabilities: managedTerminalCapabilitiesSchema,
+  ManagedTerminalCreateRequest: managedTerminalCreateRequestSchema,
+  ManagedTerminalCreateResult: managedTerminalCreateResultSchema,
+  ManagedTerminalResumeCodexRequest: managedTerminalResumeCodexRequestSchema,
+  ManagedTerminalSessionRequest: managedTerminalSessionRequestSchema,
+  ManagedTerminalWriteRequest: managedTerminalWriteRequestSchema,
+  ManagedTerminalResizeRequest: managedTerminalResizeRequestSchema,
+  ManagedTerminalCloseRequest: managedTerminalCloseRequestSchema,
+  ManagedTerminalOperationResult: managedTerminalOperationResultSchema,
+  ManagedTerminalReadRequest: managedTerminalReadRequestSchema,
+  ManagedTerminalReadResult: managedTerminalReadResultSchema,
+  ManagedTerminalListResult: managedTerminalListResultSchema,
+  ManagedTerminalOutputEvent: managedTerminalOutputEventSchema,
+  ManagedTerminalExitEvent: managedTerminalExitEventSchema,
+  // source: 04-spec §3 — F3 Profile schemas (profile namespace).
+  Profile: profileSchema,
+  ProviderRef: providerRefSchema,
+  ProfileMcpRef: profileMcpRefSchema,
+  ProfileSkillRef: profileSkillRefSchema,
+  CliState: cliStateSchema,
+  ProfileLaunchPlan: profileLaunchPlanSchema,
+  ProfileSafetySummary: profileSafetySummarySchema,
+  ProfileListRequest: profileListRequestSchema,
+  ProfileGetRequest: profileGetRequestSchema,
+  ProfileDeleteRequest: profileDeleteRequestSchema,
+  ProfileDeleteResult: profileDeleteResultSchema,
+  ProfileActivateRequest: profileActivateRequestSchema,
+  ProfileGetActiveRequest: profileGetActiveRequestSchema,
+  ProfileLaunchRequest: profileLaunchRequestSchema,
+  ProfileSafetySummaryRequest: profileSafetySummaryRequestSchema,
+  ProfileL1UnlockRequest: profileL1UnlockRequestSchema,
+  ProfileL1Status: profileL1StatusSchema,
+  ProfileChangedEvent: profileChangedEventSchema,
+  // source: 05-spec §3 / §4 — F4 Tab persistence schemas (tab namespace).
+  TabSession: tabSessionSchema,
+  TabGroup: tabGroupSchema,
+  TabGetRequest: tabGetRequestSchema,
+  TabDeleteRequest: tabDeleteRequestSchema,
+  TabReorderRequest: tabReorderRequestSchema,
+  TabCaptureCurrentRequest: tabCaptureCurrentRequestSchema,
+  TabRelaunchRequest: tabRelaunchRequestSchema,
+  TabBatchRelaunchRequest: tabBatchRelaunchRequestSchema,
+  TabBatchRelaunchResult: tabBatchRelaunchResultSchema,
+  TabBatchEstimate: tabBatchEstimateSchema,
+  TabBatchProgressEvent: tabBatchProgressEventSchema,
+  TabRecoverableResponse: tabRecoverableResponseSchema,
+  // source: 02-spec §3 — F2 system monitor schemas (process namespace extension).
+  SystemMetrics: systemMetricsSchema,
+  ProcessSetModeRequest: processSetModeRequestSchema,
+  ProcessSetModeResult: processSetModeResultSchema,
+  ProcessGetUnifiedRequest: processGetUnifiedRequestSchema,
+  ProcessGetUnifiedResult: processGetUnifiedResultSchema,
+  ProcessLoadDeepRequest: processLoadDeepRequestSchema,
+  ProcessLoadDeepResult: processLoadDeepResultSchema,
+  ProcessUnifiedViewModel: processUnifiedViewModelSchema,
+  ProcessSortColumn: processSortColumnSchema,
+  // source: 01-spec §3.2/§3.4/§3.6/§3.7 — F1 AI window detection hardening schemas.
+  ContentDetectionSignal: contentDetectionSignalSchema,
+  EverActiveGate: everActiveGateSchema,
+  TerminationReason: terminationReasonSchema,
+  TerminationClassification: terminationClassificationSchema,
+  InvariantViolation: invariantViolationSchema,
+  StateFlipLogEntry: stateFlipLogEntrySchema,
+  // source: 03-spec §5.2 — ConsoleBridge utility-process RPC transport schemas.
+  ConsoleBridgeRpcMethod: consoleBridgeRpcMethodSchema,
+  ConsoleBridgeReadParams: consoleBridgeReadParamsSchema,
+  ConsoleBridgeReadResult: consoleBridgeReadResultSchema,
+  ConsoleBridgeInjectParams: consoleBridgeInjectParamsSchema,
+  ConsoleBridgeInjectResult: consoleBridgeInjectResultSchema,
+  ConsoleBridgeProbeResult: consoleBridgeProbeResultSchema,
+  ConsoleBridgeRpcRequest: consoleBridgeRpcRequestSchema,
+  ConsoleBridgeRpcResponse: consoleBridgeRpcResponseSchema
 } as const
 
 export type R8RuntimeSchemaName = keyof typeof r8RuntimeSchemaRegistry

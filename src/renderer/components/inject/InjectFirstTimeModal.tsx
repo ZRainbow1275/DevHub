@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { InjectFirstTimeRequiredPayload, InjectWhitelistDuration, InjectWhitelistScope } from '@shared/schemas/inject'
 import { AlertIcon, CheckIcon, CloseIcon, TerminalIcon } from '../icons'
 import { dispatchInjectWhitelistChanged } from './inject-events'
+import { useT } from '../../hooks/useT'
 
 interface InjectFirstTimeModalProps {
   payload: InjectFirstTimeRequiredPayload
@@ -23,6 +25,7 @@ const SCOPE_OPTIONS: Array<{ value: InjectWhitelistScope; label: string; descrip
 ]
 
 export function InjectFirstTimeModal({ payload, onClose, onConfirmed }: InjectFirstTimeModalProps) {
+  const { t } = useT()
   const [duration, setDuration] = useState<InjectWhitelistDuration>('24h')
   const [scope, setScope] = useState<InjectWhitelistScope>('instance')
   const [busy, setBusy] = useState(false)
@@ -64,7 +67,7 @@ export function InjectFirstTimeModal({ payload, onClose, onConfirmed }: InjectFi
     }
   }
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-[121] flex items-center justify-center bg-black/70 px-4 animate-fade-in" data-testid="inject-first-time-modal">
       <section
         aria-labelledby="inject-first-time-title"
@@ -95,11 +98,11 @@ export function InjectFirstTimeModal({ payload, onClose, onConfirmed }: InjectFi
         <div className="relative z-10 space-y-5 p-6">
           <div className="grid gap-2 border-l-3 border-warning bg-surface-950 p-3 text-sm radius-sm">
             <div className="flex justify-between gap-3">
-              <span className="text-text-muted">Target</span>
+              <span className="text-text-muted">{t('ops.r8.inject.target', 'Target')}</span>
               <span className="max-w-[360px] truncate font-mono text-text-primary">{payload.targetAlias}</span>
             </div>
             <div className="flex justify-between gap-3">
-              <span className="text-text-muted">Scenario</span>
+              <span className="text-text-muted">{t('ops.r8.inject.scenario', 'Scenario')}</span>
               <span className="font-mono text-text-primary">{payload.scenario}</span>
             </div>
             {payload.reason && <div className="text-xs leading-5 text-warning">{payload.reason}</div>}
@@ -173,7 +176,8 @@ export function InjectFirstTimeModal({ payload, onClose, onConfirmed }: InjectFi
           </button>
         </div>
       </section>
-    </div>
+    </div>,
+    document.body
   )
 }
 

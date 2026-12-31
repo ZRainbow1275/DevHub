@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { I18nextProvider } from 'react-i18next'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CsvLaunchWizard } from './CsvLaunchWizard'
+import i18n from '../../i18n'
 
 describe('CsvLaunchWizard', () => {
   const csvApi = {
@@ -34,7 +36,8 @@ describe('CsvLaunchWizard', () => {
     onSessionEvent: vi.fn(() => () => undefined)
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en-US')
     vi.clearAllMocks()
     Object.defineProperty(window, 'devhub', {
       configurable: true,
@@ -47,10 +50,12 @@ describe('CsvLaunchWizard', () => {
   })
 
   it('generates CLI commands and launches through the preload CSV API', async () => {
-    render(<CsvLaunchWizard />)
+    render(<I18nextProvider i18n={i18n}><CsvLaunchWizard /></I18nextProvider>)
 
     await waitFor(() => expect(csvApi.getRunnerInfo).toHaveBeenCalledTimes(3))
-    fireEvent.change(screen.getByTestId('csv-launch-path'), { target: { value: 'C:/tasks/batch.csv' } })
+    const pathInput = screen.getByLabelText('CSV Path')
+    expect(pathInput).not.toHaveAttribute('placeholder')
+    fireEvent.change(pathInput, { target: { value: 'C:/tasks/batch.csv' } })
     fireEvent.click(screen.getByTestId('csv-runner-cli'))
     fireEvent.click(screen.getByTestId('csv-generate-command'))
 

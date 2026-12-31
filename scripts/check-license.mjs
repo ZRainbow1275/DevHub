@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const rootDir = resolve(__dirname, '..')
+const PNPM_VERSION = '11.13.1'
 
 const FORBIDDEN_PACKAGES = new Set([
   'tesseract.js',
@@ -22,6 +23,7 @@ const ALLOWED_LICENSES = new Set([
   'BSD-3-Clause',
   'Apache-2.0',
   'MPL-2.0',
+  'OFL-1.1',
   'Python-2.0',
   'AFL-2.1',
   'Zlib',
@@ -34,10 +36,13 @@ const ALLOWED_LICENSES = new Set([
 const EXCEPTION_LICENSES = new Set(['EPL-2.0'])
 
 function runPnpmLicenses() {
-  const result = spawnSync('pnpm', ['licenses', 'list', '--json', '--prod'], {
+  const command = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : 'corepack'
+  const args = process.platform === 'win32'
+    ? ['/d', '/s', '/c', 'corepack.cmd', `pnpm@${PNPM_VERSION}`, 'licenses', 'list', '--json', '--prod']
+    : [`pnpm@${PNPM_VERSION}`, 'licenses', 'list', '--json', '--prod']
+  const result = spawnSync(command, args, {
     cwd: rootDir,
-    encoding: 'utf8',
-    shell: process.platform === 'win32'
+    encoding: 'utf8'
   })
 
   if (result.status !== 0) {

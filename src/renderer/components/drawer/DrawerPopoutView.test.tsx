@@ -1,7 +1,9 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { act } from 'react'
+import i18n from '../../i18n'
 import { DrawerPopoutView } from './DrawerPopoutView'
-import { BUILTIN_DRAWER_CONTENTS } from './drawer-model'
+import { BUILTIN_DRAWER_CONTENTS, getDrawerContentDefinition } from './drawer-model'
 
 // DrawerContentRegistry resolves its renderers via dynamic import() of the heavy
 // DrawerContentModules chunk. Under full-suite transform contention that first
@@ -46,11 +48,121 @@ describe('DrawerPopoutView', () => {
     // the async notify list() round-trip plus a state flush.
     expect(await screen.findByText('浮窗通知', undefined, { timeout: 10000 })).toBeInTheDocument()
     expect(list).toHaveBeenCalled()
+    expect(screen.getByTestId('drawer-popout-scroll-owner')).toHaveClass('min-h-0', 'overflow-y-auto', 'overscroll-contain')
+    expect(screen.getByTestId('drawer-popout-content-frame')).toHaveClass('min-h-full', 'max-w-4xl')
+  })
+
+  it('gives the terminal popout the full remaining viewport instead of clipping it in a document wrapper', async () => {
+    const { container } = render(
+      <DrawerPopoutView
+        initialTarget={{ kind: 'contentId', value: BUILTIN_DRAWER_CONTENTS.BOTTOM_TERMINAL }}
+      />
+    )
+
+    expect(container.querySelector('[data-r8c-drawer-popout]')).toHaveClass('h-full', 'w-full')
+    expect(screen.getByTestId('drawer-popout-scroll-owner')).toHaveClass('min-h-0', 'overflow-hidden')
+    expect(screen.getByTestId('drawer-popout-content-frame')).toHaveClass('h-full', 'min-h-0')
+    expect(await screen.findByTestId('drawer-terminal-tab', undefined, { timeout: 10000 })).toHaveTextContent('Terminal')
+    expect(screen.getByTestId('drawer-terminal-create')).toBeDisabled()
+    expect(screen.queryByText(/Codex/i)).not.toBeInTheDocument()
   })
 
   it('degrades to a content-missing notice when no target is provided', () => {
     render(<DrawerPopoutView initialTarget={null} />)
     expect(screen.getByText('缺少内容标识')).toBeInTheDocument()
-    expect(screen.getByText(/无法识别要在此窗口渲染的 Drawer 内容/)).toBeInTheDocument()
+    expect(screen.getByText('未知抽屉内容；关此窗，从主窗重新拆出')).toBeInTheDocument()
+  })
+
+  it('opens a monitor tab from the neutral detached chooser without changing the docked drawer', async () => {
+    const contentId = BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_SELECTION
+    expect(getDrawerContentDefinition(contentId)).toMatchObject({
+      title: '详情',
+      description: '尚未选择具体目标',
+      defaultSlot: 'right',
+    })
+    const previousUrl = window.location.href
+    const previousLocale = i18n.language
+    const onContentReady = vi.fn()
+    const invoke = vi.fn(async () => undefined)
+    const setState = vi.fn(async () => undefined)
+    Object.assign(window.devhub, { r8: { command: { invoke }, drawer: { setState } } })
+    window.history.replaceState(null, '', '?r8PanelPopout=drawer')
+    try {
+      render(<DrawerPopoutView
+        initialTarget={{ kind: 'contentId', value: contentId }}
+        onContentReady={onContentReady}
+      />)
+      expect(await screen.findByRole('heading', { name: '详情' })).toBeInTheDocument()
+      expect(screen.getByText('尚未选择具体目标')).toBeInTheDocument()
+      expect(screen.getByTestId('drawer-select-process')).toBeInTheDocument()
+      expect(screen.getByTestId('drawer-select-port')).toBeInTheDocument()
+      await waitFor(() => expect(onContentReady).toHaveBeenCalledOnce())
+
+      await act(async () => { await i18n.changeLanguage('en-US') })
+      expect(screen.getByRole('heading', { name: 'Details' })).toBeInTheDocument()
+      expect(screen.getByText('No specific target selected')).toBeInTheDocument()
+      fireEvent.click(screen.getByTestId('drawer-select-window'))
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('monitor.window')
+      expect(setState).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => { await i18n.changeLanguage(previousLocale) })
+      window.history.replaceState(null, '', previousUrl)
+    }
+  })
+
+  it('hydrates the exact morphed slot and reports ready only after the real content module mounts', async () => {
+    const onContentReady = vi.fn()
+    const { container } = render(
+      <DrawerPopoutView
+        initialTarget={{ kind: 'contentId', value: BUILTIN_DRAWER_CONTENTS.TOP_NOTIFICATIONS }}
+        initialHandoffState={{
+          schemaVersion: 1,
+          kind: 'drawer',
+          state: {
+            slot: 'top',
+            open: true,
+            pinned: true,
+            contentId: BUILTIN_DRAWER_CONTENTS.TOP_NOTIFICATIONS,
+            scope: 'global',
+            size: 80,
+            height: 80,
+            zIndex: 2000,
+            updatedAt: 123
+          }
+        }}
+        onContentReady={onContentReady}
+      />
+    )
+
+    const root = container.querySelector('[data-r8c-drawer-popout]')
+    expect(root).toHaveAttribute('data-r8c-drawer-popout-slot', 'top')
+    expect(root).toHaveAttribute('data-r8c-drawer-popout-pinned', 'true')
+    expect(root).toHaveAttribute('data-r8c-drawer-popout-scope', 'global')
+    await waitFor(() => expect(onContentReady).toHaveBeenCalledTimes(1))
+    expect(container.querySelector('[data-r8b-drawer-ready-content="notifications.top"]')).toBeInTheDocument()
+  })
+
+  it('ignores a legacy floating handoff when the view is called directly', () => {
+    const { container } = render(
+      <DrawerPopoutView
+        initialTarget={{ kind: 'contentId', value: BUILTIN_DRAWER_CONTENTS.TOP_NOTIFICATIONS }}
+        initialHandoffState={{
+          schemaVersion: 1,
+          kind: 'drawer',
+          state: {
+            slot: 'floating',
+            open: true,
+            pinned: true,
+            contentId: BUILTIN_DRAWER_CONTENTS.TOP_NOTIFICATIONS,
+            scope: 'global',
+            updatedAt: 123
+          }
+        }}
+      />
+    )
+
+    const root = container.querySelector('[data-r8c-drawer-popout]')
+    expect(root).toHaveAttribute('data-r8c-drawer-popout-slot', 'top')
+    expect(root).toHaveAttribute('data-r8c-drawer-popout-pinned', 'false')
   })
 })

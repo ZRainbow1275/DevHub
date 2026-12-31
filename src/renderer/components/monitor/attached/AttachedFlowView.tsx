@@ -1,7 +1,8 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FlowEventKind, FlowEventStreamPayload, FlowExportResult, FlowNode, FlowRequest, FlowSnapshot } from '@shared/schemas/r8-runtime'
-import type { ScopedFlowLink, ScopedFlowStep, TopologyScope } from '@shared/topology/scope'
+import type { ScopedFlowStep, TopologyScope } from '@shared/topology/scope'
 import { useScopedTopology } from '../../../hooks/useScopedTopology'
+import { useT } from '../../../hooks/useT'
 import { FolderIcon, LightningIcon, NetworkIcon, PlayIcon, PortIcon, ProcessIcon, WindowIcon } from '../../icons'
 import { FlowAnimationLayer, FlowAnimationList } from './FlowAnimationLayer'
 
@@ -54,12 +55,6 @@ function FlowEventIcon({ node }: { node: FlowNode }) {
   return <PlayIcon size={12} className="text-success" />
 }
 
-function getLinkSummary(step: ScopedFlowStep, links: ScopedFlowLink[]): string {
-  const outgoing = links.filter(link => link.fromStepId === step.id).length
-  const incoming = links.filter(link => link.toStepId === step.id).length
-  return `${incoming} in / ${outgoing} out`
-}
-
 function toFlowScope(kind: TopologyScope['kind']): FlowRequest['scope'] {
   if (kind === 'process' || kind === 'port' || kind === 'window' || kind === 'project') return kind
   return 'runtime'
@@ -81,9 +76,10 @@ interface FlowEventRowProps {
   node: FlowNode
   index: number
   speed: FlowRequest['speed']
+  meta: string
 }
 
-const FlowEventRow = memo(function FlowEventRow({ node, index, speed }: FlowEventRowProps) {
+const FlowEventRow = memo(function FlowEventRow({ node, index, speed, meta }: FlowEventRowProps) {
   return (
     <FlowAnimationLayer node={node} index={index} speed={speed}>
       <div className="flex h-7 w-7 flex-shrink-0 items-center justify-center border-l-2 border-accent bg-surface-800 text-[10px] font-bold text-accent radius-sm">
@@ -95,13 +91,14 @@ const FlowEventRow = memo(function FlowEventRow({ node, index, speed }: FlowEven
           <span className="truncate text-xs font-bold text-text-primary">{node.label}</span>
           <span className="ml-auto text-[10px] text-text-muted">{node.kind}</span>
         </div>
-        <div className="mt-1 text-[10px] text-text-muted">task {node.taskId ?? 'none'} - {node.errorCode ?? 'ok'} - {node.durationMs === null ? 'pending' : formatDuration(node.durationMs)}</div>
+        <div className="mt-1 text-[10px] text-text-muted">{meta}</div>
       </div>
     </FlowAnimationLayer>
   )
 }, (prev, next) => (
   prev.index === next.index &&
   prev.speed === next.speed &&
+  prev.meta === next.meta &&
   prev.node.id === next.node.id &&
   prev.node.kind === next.node.kind &&
   prev.node.ts === next.node.ts &&
@@ -113,6 +110,7 @@ const FlowEventRow = memo(function FlowEventRow({ node, index, speed }: FlowEven
 ))
 
 export const AttachedFlowView = memo(function AttachedFlowView({ scope, className = '' }: AttachedFlowViewProps) {
+  const { t } = useT()
   const { flow, loading, error, refresh } = useScopedTopology(scope)
   const [windowMs, setWindowMs] = useState<FlowRequest['windowMs']>(1800000)
   const [speed, setSpeed] = useState<FlowRequest['speed']>(1)
@@ -125,6 +123,7 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
   const [flowLoading, setFlowLoading] = useState(false)
   const [flowError, setFlowError] = useState<string | null>(null)
   const [exportResult, setExportResult] = useState<FlowExportResult | null>(null)
+  const requestVersionRef = useRef(0)
   const bridgeAvailable = Boolean(isElectron && window.devhub.r8?.topology?.attachedFlow)
   const request = useMemo<Partial<FlowRequest>>(() => ({
     scope: toFlowScope(scope.kind),
@@ -143,31 +142,41 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
 
   const loadAttachedFlow = useCallback(async () => {
     if (!bridgeAvailable) return
+    const requestVersion = requestVersionRef.current + 1
+    requestVersionRef.current = requestVersion
     setFlowLoading(true)
     setFlowError(null)
     try {
       const result = await window.devhub.r8.topology.attachedFlow(request)
+      if (requestVersionRef.current !== requestVersion) return
       setSnapshot(result)
       if (cursorTs === undefined && result.nodes.length > 0) setCursorTs(result.toTs)
     } catch (err) {
+      if (requestVersionRef.current !== requestVersion) return
       setSnapshot(null)
       setFlowError(err instanceof Error ? err.message : 'attached flow failed')
     } finally {
-      setFlowLoading(false)
+      if (requestVersionRef.current === requestVersion) setFlowLoading(false)
     }
   }, [bridgeAvailable, cursorTs, request])
 
   useEffect(() => {
     void loadAttachedFlow()
+    return () => { requestVersionRef.current += 1 }
   }, [loadAttachedFlow])
 
   useEffect(() => {
     if (!bridgeAvailable || !window.devhub.r8?.topology?.subscribeFlowEvents) return undefined
+    let active = true
     const unsubscribe = window.devhub.r8.topology.subscribeFlowEvents((payload: FlowEventStreamPayload) => {
+      if (!active) return
       setSnapshot(payload.snapshot)
       setCursorTs(current => current ?? payload.snapshot.toTs)
     }, { request, intervalMs: 1000 })
-    return unsubscribe
+    return () => {
+      active = false
+      unsubscribe()
+    }
   }, [bridgeAvailable, request])
 
   const visibleNodes = useMemo(() => {
@@ -199,6 +208,10 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
   const activeError = flowError ?? error
   const stats = snapshot?.stats
   const rowAnimationSpeed = visibleNodes.length > FLOW_ANIMATION_NODE_LIMIT ? 0 : speed
+  const eventMetaTemplate = t('monitor.attached.eventMeta', 'task {{task}} - {{error}} - {{duration}}')
+  const noneLabel = t('monitor.attached.none', 'none')
+  const okLabel = t('monitor.attached.ok', 'ok')
+  const pendingLabel = t('monitor.attached.pending', 'pending')
 
   return (
     <div
@@ -216,14 +229,24 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
       <div className="flex flex-wrap items-center gap-2 border-b border-surface-700 px-3 py-2">
         <NetworkIcon size={13} className="text-accent" />
         <span className="text-[10px] font-bold uppercase tracking-wider text-accent" style={{ fontFamily: 'var(--font-display)' }}>
-          附属流程
+          {t('monitor.attached.flowTitle', 'Attached flow')}
         </span>
         <span className="text-[10px] text-text-muted">
-          {snapshot ? `${visibleNodes.length} events - ${snapshot.edges.length} edges` : `${steps.length} 步 - ${links.length} 条真实关系`}
+          {snapshot
+            ? t('monitor.attached.eventSummary', '{{events}} events - {{edges}} edges')
+                .replace('{{events}}', String(visibleNodes.length))
+                .replace('{{edges}}', String(snapshot.edges.length))
+            : t('monitor.attached.stepSummary', '{{steps}} steps - {{links}} real relationships')
+                .replace('{{steps}}', String(steps.length))
+                .replace('{{links}}', String(links.length))}
         </span>
         {stats && (
           <span data-testid="flow-stats-badge" className="text-[10px] text-text-muted">
-            total {stats.totalEvents} / fail {stats.failCount} / retry {stats.retryCount} / p95 {formatDuration(stats.p95DurationMs)}
+            {t('monitor.attached.statsSummary', 'total {{total}} / fail {{fail}} / retry {{retry}} / p95 {{p95}}')
+              .replace('{{total}}', String(stats.totalEvents))
+              .replace('{{fail}}', String(stats.failCount))
+              .replace('{{retry}}', String(stats.retryCount))
+              .replace('{{p95}}', formatDuration(stats.p95DurationMs))}
           </span>
         )}
         {activeError && <span className="text-[10px] text-warning">{activeError}</span>}
@@ -231,7 +254,7 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
           <span key={warning.code} data-testid="flow-warning" className="text-[10px] text-warning">{warning.code}</span>
         ))}
         <button type="button" onClick={() => { if (bridgeAvailable) { void loadAttachedFlow() } else { void refresh() } }} disabled={activeLoading} className="ml-auto text-[10px] text-text-muted hover:text-text-primary disabled:opacity-50">
-          {activeLoading ? '刷新中' : '刷新'}
+          {activeLoading ? t('monitor.attached.refreshing', 'Refreshing') : t('monitor.attached.flowRefresh', 'Refresh flow')}
         </button>
       </div>
 
@@ -259,7 +282,7 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
               onClick={() => setSpeed(item)}
               className={`border px-2 py-1 text-[10px] radius-sm ${item === speed ? 'border-success bg-success/10 text-success' : 'border-surface-700 text-text-muted hover:text-text-primary'}`}
             >
-              {item === 0 ? 'pause' : `${item}x`}
+              {item === 0 ? t('monitor.attached.pause', 'Pause') : `${item}x`}
             </button>
           ))}
         </div>
@@ -273,7 +296,13 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
               onClick={() => { setKindFilter(option.value); setCursorTs(undefined) }}
               className={`border px-2 py-1 text-[10px] radius-sm ${option.value === kindFilter ? 'border-accent bg-accent/10 text-accent' : 'border-surface-700 text-text-muted hover:text-text-primary'}`}
             >
-              {option.label}
+              {option.value === 'all'
+                ? t('monitor.attached.kindAll', 'All events')
+                : option.value === 'task-fail'
+                  ? t('monitor.attached.kindFail', 'Failures')
+                  : option.value === 'task-retry'
+                    ? t('monitor.attached.kindRetry', 'Retries')
+                    : t('monitor.attached.kindWatchdog', 'Watchdog')}
             </button>
           ))}
           <select
@@ -283,7 +312,7 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
             className="border border-surface-700 bg-surface-900 px-2 py-1 text-[10px] text-text-muted radius-sm"
           >
             {taskFilterOptions.map(taskId => (
-              <option key={taskId} value={taskId}>{taskId === 'all' ? 'task all' : taskId}</option>
+              <option key={taskId} value={taskId}>{taskId === 'all' ? t('monitor.attached.taskAll', 'All tasks') : taskId}</option>
             ))}
           </select>
           {FLOW_TOOL_FILTERS.map(option => (
@@ -295,7 +324,7 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
               onClick={() => { setToolFilter(option.value); setCursorTs(undefined) }}
               className={`border px-2 py-1 text-[10px] radius-sm ${option.value === toolFilter ? 'border-success bg-success/10 text-success' : 'border-surface-700 text-text-muted hover:text-text-primary'}`}
             >
-              {option.label}
+              {option.value === 'all' ? t('monitor.attached.toolAll', 'All tools') : option.label}
             </button>
           ))}
           <button
@@ -305,19 +334,19 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
             onClick={() => { setMinErrorLevel(value => value === 'ERROR' ? undefined : 'ERROR'); setCursorTs(undefined) }}
             className={`border px-2 py-1 text-[10px] radius-sm ${minErrorLevel === 'ERROR' ? 'border-warning bg-warning/10 text-warning' : 'border-surface-700 text-text-muted hover:text-text-primary'}`}
           >
-            errors
+            {t('monitor.attached.errors', 'Errors')}
           </button>
         </div>
         <button type="button" data-testid="flow-export-mermaid" onClick={() => { void handleExport() }} className="border border-surface-700 px-2 py-1 text-[10px] text-text-muted hover:text-text-primary radius-sm">
-          export mermaid
+          {t('monitor.attached.exportMermaid', 'Export Mermaid')}
         </button>
-        <span className="text-[10px] text-text-muted">window {formatWindow(windowMs)}</span>
+        <span className="text-[10px] text-text-muted">{t('monitor.attached.windowLabel', 'Window')} {formatWindow(windowMs)}</span>
       </div>
 
       {snapshot && (
         <div className="border-b border-surface-800 px-3 py-2">
-          <label className="flex items-center gap-2 text-[10px] text-text-muted">
-            cursor
+          <label data-testid="flow-time-cursor-control" className="flex min-w-0 items-center gap-2 text-[10px] text-text-muted">
+            {t('monitor.attached.cursor', 'Cursor')}
             <input
               data-testid="flow-time-cursor"
               type="range"
@@ -325,7 +354,7 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
               max={snapshot.toTs}
               value={cursorTs ?? snapshot.toTs}
               onChange={event => setCursorTs(Number(event.currentTarget.value))}
-              className="flex-1"
+              className="min-w-0 flex-1"
             />
             <span>{visibleNodes.length}/{snapshot.nodes.length}</span>
           </label>
@@ -334,18 +363,22 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
       <div className="space-y-2 p-3">
         {snapshot && visibleNodes.length === 0 && (
           <div className="border-l-2 border-surface-600 bg-surface-800 px-3 py-4 text-center text-xs text-text-muted radius-sm">
-            当前时间窗暂无真实流程事件，可扩大时间窗
+            {t('monitor.attached.emptyWindow', 'No real flow events in the current time window. Increase the window.')}
           </div>
         )}
         <FlowAnimationList enabled={rowAnimationSpeed > 0}>
-          {visibleNodes.map((node, index) => (
-            <FlowEventRow key={node.id} node={node} index={index} speed={rowAnimationSpeed} />
-          ))}
+          {visibleNodes.map((node, index) => {
+            const eventMeta = eventMetaTemplate
+              .replace('{{task}}', node.taskId ?? noneLabel)
+              .replace('{{error}}', node.errorCode ?? okLabel)
+              .replace('{{duration}}', node.durationMs === null ? pendingLabel : formatDuration(node.durationMs))
+            return <FlowEventRow key={node.id} node={node} index={index} speed={rowAnimationSpeed} meta={eventMeta} />
+          })}
         </FlowAnimationList>
 
         {!snapshot && steps.length === 0 && (
           <div className="border-l-2 border-surface-600 bg-surface-800 px-3 py-4 text-center text-xs text-text-muted radius-sm">
-            当前对象暂无可展开关系
+            {t('monitor.attached.emptyScope', 'No expandable relationships for the current object.')}
           </div>
         )}
         {!snapshot && steps.map((step, index) => (
@@ -357,9 +390,13 @@ export const AttachedFlowView = memo(function AttachedFlowView({ scope, classNam
               <div className="flex items-center gap-2">
                 <StepIcon kind={step.kind} />
                 <span className="truncate text-xs font-bold text-text-primary">{step.label}</span>
-                <span className="ml-auto text-[10px] text-text-muted">{getLinkSummary(step, links)}</span>
+                <span className="ml-auto text-[10px] text-text-muted">
+                  {t('monitor.attached.linkSummary', '{{incoming}} in / {{outgoing}} out')
+                    .replace('{{incoming}}', String(links.filter(link => link.toStepId === step.id).length))
+                    .replace('{{outgoing}}', String(links.filter(link => link.fromStepId === step.id).length))}
+                </span>
               </div>
-              <div className="mt-1 text-[10px] text-text-muted">{step.kind} - depth {step.depth}</div>
+              <div className="mt-1 text-[10px] text-text-muted">{step.kind} - {t('monitor.attached.depthLabel', 'depth')} {step.depth}</div>
             </div>
           </div>
         ))}

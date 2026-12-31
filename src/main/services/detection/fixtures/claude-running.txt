@@ -1,0 +1,6 @@
+> fix the failing lint errors in the renderer
+
+⠼ Pondering (8s · esc to interrupt)
+Reading src/renderer/App.tsx
+Editing src/renderer/App.tsx
+Running: pnpm lint

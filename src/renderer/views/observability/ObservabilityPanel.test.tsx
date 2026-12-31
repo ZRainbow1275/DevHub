@@ -59,6 +59,26 @@ describe('ObservabilityPanel', () => {
     expect(cleanup).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    ['healthy', 'text-success'],
+    ['degraded', 'text-warning'],
+    ['unhealthy', 'text-error']
+  ] as const)('uses the theme semantic color for %s health', (overall, color) => {
+    const current = snapshot()
+    current.health.overall = overall
+    render(
+      <ObservabilityPanel
+        onExportCsv={vi.fn()}
+        onExportJson={vi.fn()}
+        snapshot={current}
+        subscribe={() => () => undefined}
+      />
+    )
+
+    expect(screen.getByText(overall)).toHaveClass(color)
+    expect(screen.getByText(overall)).not.toHaveClass('text-amber-300')
+  })
+
   it('supports time cursor movement and JSON/CSV export actions', () => {
     const onExportCsv = vi.fn()
     const onExportJson = vi.fn()

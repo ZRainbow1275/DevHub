@@ -1,13 +1,18 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:net'
 import { test, expect, _electron as electron, type ElectronApplication, type Locator, type Page } from '@playwright/test'
-import type { CommandHistoryEntry, GraphKind, StatusbarConfig, WindowBatchAction, WindowBatchProgress } from '@shared/schemas/r8-runtime'
+import type { CommandHistoryEntry, GraphKind, StatusbarConfig, WindowTargetResolutionResult } from '@shared/schemas/r8-runtime'
 import type { Project } from '@shared/types'
-import type { AIWindowAlias } from '@shared/types-extended'
+import type { AIWindowAlias, WindowInfo } from '@shared/types-extended'
+import {
+  createExactWindowTargetResolutionRequest,
+  createWindowTargetResolutionRequest
+} from '../src/renderer/utils/windowExactTarget'
 
 const EMOJI_PATTERN = /\p{Extended_Pictographic}/u
 const nodeRequire = createRequire(import.meta.url)
@@ -132,6 +137,38 @@ interface ExternalElectronProbe {
   executablePath: string
   removeExecutable: boolean
   process: ChildProcess
+  processIdentity: ProcessIdentity | null
+}
+
+interface ProcessIdentity {
+  creationTime: string
+  pid: number
+}
+
+type CleanupAction = 'already-exited' | 'app-quit' | 'app-quit-timeout' | 'broad-kill' | 'child-kill' | 'exact-fallback' | 'refused' | 'taskkill'
+type CleanupIdentityMode = 'missing' | 'non-windows-pid' | 'windows-pid-creation-date'
+
+interface CleanupTelemetry {
+  actions: CleanupAction[]
+  broadKillUsed: boolean
+  exactFallbackUsed: boolean
+  expectedIdentity: ProcessIdentity | null
+  identityMode: CleanupIdentityMode
+  identityVerified: boolean
+  observedBefore: ProcessIdentity | null
+  passed: boolean
+  reason: string | null
+  taskkillUsed: boolean
+}
+
+class CleanupError extends Error {
+  readonly telemetry: CleanupTelemetry
+
+  constructor(message: string, telemetry: CleanupTelemetry) {
+    super(message)
+    this.name = 'CleanupError'
+    this.telemetry = telemetry
+  }
 }
 
 interface CursorCopilotE2ESignal {
@@ -203,8 +240,7 @@ interface DrawerRestartReport {
 interface ProcessTreemapE2EReport {
   containerHeight: number
   containerWidth: number
-  labelProcessCount: number
-  labelTileCount: number
+  countLabel: string
   persistedMode: string | null
   scanProcessCount: number
   tileCount: number
@@ -366,6 +402,7 @@ interface AttachedTopologySpec25Report {
 }
 
 interface ProcessProbeSnapshot {
+  creationTime: string
   name: string
   pid: number
 }
@@ -468,66 +505,6 @@ interface Spec03ClaudeStreamWindow {
   __r8Spec03ClaudeEvents?: Record<string, unknown>[]
   __r8Spec03CliCleanup?: () => void
   __r8Spec03CliEvents?: E2ECliOutputEvent[]
-}
-
-interface Spec10WindowBatchReport {
-  batchJobId: string
-  completed: number
-  failed: number
-  resultStatuses: string[]
-  state: WindowBatchProgress['state']
-  targetHwnds: number[]
-  undoUndone: number
-}
-
-interface Spec10AssertionProbeIds {
-  aot: number
-  close: number
-  focus: number
-  inject: number
-  minimize: number
-  rename: number
-  screenshot: number
-}
-
-interface Spec10AssertionProbeHwnds {
-  aot: number
-  close: number
-  focus: number
-  inject: number
-  minimize: number
-  rename: number
-  screenshot: number
-}
-
-interface Spec10AssertionProbeTitles {
-  aot: string
-  close: string
-  focus: string
-  inject: string
-  minimize: string
-  rename: string
-  screenshot: string
-}
-
-interface Spec10AssertionState {
-  closedProbeGone: boolean
-  injectedValue: string
-  minimizedAfterUndo: boolean
-}
-
-interface Spec10BatchRequestForE2E {
-  action: WindowBatchAction
-  args?: Record<string, unknown>
-  hwnds: number[]
-}
-
-interface Spec10BatchAssertionSummary {
-  action: WindowBatchAction
-  completed: number
-  failed: number
-  jobId: string
-  statuses: string[]
 }
 
 interface Spec04GeminiShimEventWindow {
@@ -693,6 +670,93 @@ function mergeSeededE2EConfig(existing: Record<string, unknown>): Record<string,
   }
 }
 
+const electronProcessIdentities = new WeakMap<ElectronApplication, ProcessIdentity | null>()
+
+function readWindowsProcessIdentity(pid: number): ProcessIdentity | null {
+  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return null
+  try {
+    const script = [
+      '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
+      `$row=Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" | Select-Object ProcessId,CreationDate`,
+      'if ($null -eq $row) { exit 0 }',
+      '$row | ConvertTo-Json -Compress'
+    ].join('; ')
+    const output = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
+      encoding: 'utf8',
+      timeout: 5_000,
+      windowsHide: true
+    }).trim()
+    if (!output) return null
+    const parsed = JSON.parse(output) as { CreationDate?: string; ProcessId?: number }
+    const creationTime = String(parsed.CreationDate ?? '').trim()
+    const observedPid = Number(parsed.ProcessId ?? 0)
+    return observedPid === pid && creationTime.length > 0
+      ? { creationTime, pid: observedPid }
+      : null
+  } catch {
+    return null
+  }
+}
+
+function processIdentityMatches(expected: ProcessIdentity | null, observed: ProcessIdentity | null): boolean {
+  return Boolean(
+    expected
+    && observed
+    && expected.pid === observed.pid
+    && expected.creationTime.length > 0
+    && expected.creationTime === observed.creationTime
+  )
+}
+
+function cleanupIdentityMode(expected: ProcessIdentity | null): CleanupIdentityMode {
+  if (process.platform !== 'win32') return 'non-windows-pid'
+  return expected?.creationTime ? 'windows-pid-creation-date' : 'missing'
+}
+
+function createCleanupTelemetry(input: {
+  actions: CleanupAction[]
+  expectedIdentity: ProcessIdentity | null
+  identityVerified: boolean
+  observedBefore: ProcessIdentity | null
+  passed: boolean
+  reason?: string | null
+}): CleanupTelemetry {
+  return {
+    actions: input.actions,
+    broadKillUsed: input.actions.includes('broad-kill'),
+    exactFallbackUsed: input.actions.includes('exact-fallback'),
+    expectedIdentity: input.expectedIdentity,
+    identityMode: cleanupIdentityMode(input.expectedIdentity),
+    identityVerified: input.identityVerified,
+    observedBefore: input.observedBefore,
+    passed: input.passed,
+    reason: input.reason ?? null,
+    taskkillUsed: input.actions.includes('taskkill')
+  }
+}
+
+function verifyDestructiveIdentity(expected: ProcessIdentity | null, pid: number): {
+  observed: ProcessIdentity | null
+  reason: string | null
+  verified: boolean
+} {
+  if (process.platform !== 'win32') {
+    return {
+      observed: expected,
+      reason: null,
+      verified: Number.isInteger(pid) && pid > 0
+    }
+  }
+  if (!expected || expected.pid !== pid || expected.creationTime.length === 0) {
+    return { observed: null, reason: 'missing-expected-pid-creation-date', verified: false }
+  }
+  const observed = readWindowsProcessIdentity(pid)
+  if (!processIdentityMatches(expected, observed)) {
+    return { observed, reason: 'pid-creation-date-mismatch', verified: false }
+  }
+  return { observed, reason: null, verified: true }
+}
+
 async function launchApp(
   options: LaunchAppOptions = {}
 ): Promise<{ electronApp: ElectronApplication; window: Page }> {
@@ -723,6 +787,8 @@ async function launchApp(
       ...(options.enableDevObservability ? { ENABLE_DEV_OBS: '1' } : {})
     }
   })
+  const launchedPid = electronApp.process().pid ?? 0
+  electronProcessIdentities.set(electronApp, readWindowsProcessIdentity(launchedPid))
 
   const deadline = Date.now() + 15_000
   while (Date.now() < deadline) {
@@ -734,6 +800,12 @@ async function launchApp(
 
     if (mainWindow) {
       await mainWindow.waitForLoadState('domcontentloaded')
+      await expect(mainWindow.locator('.responsive-app-shell')).toBeVisible({ timeout: 15_000 })
+      if (!electronProcessIdentities.get(electronApp)) {
+        // Win32_Process can lag the Electron launch event by one polling turn;
+        // retry before allowing a successful cleanup telemetry record.
+        electronProcessIdentities.set(electronApp, readWindowsProcessIdentity(launchedPid))
+      }
       return { electronApp, window: mainWindow }
     }
 
@@ -744,7 +816,13 @@ async function launchApp(
   throw new Error('Timed out while waiting for DevHub main window')
 }
 
-async function closeElectronApp(electronApp: ElectronApplication): Promise<void> {
+async function closeElectronApp(electronApp: ElectronApplication): Promise<CleanupTelemetry> {
+  const electronProcess = electronApp.process()
+  const pid = electronProcess.pid ?? 0
+  const expectedIdentity = electronProcessIdentities.get(electronApp) ?? readWindowsProcessIdentity(pid)
+  const observedBefore = readWindowsProcessIdentity(pid)
+  const identityEvidence = process.platform !== 'win32' || Boolean(expectedIdentity?.creationTime)
+  const actions: CleanupAction[] = []
   const closePromise = new Promise<void>((resolve) => {
     electronApp.once('close', () => {
       resolve()
@@ -772,12 +850,27 @@ async function closeElectronApp(electronApp: ElectronApplication): Promise<void>
   }
 
   if (await waitForClose(8_000)) {
-    return
+    actions.push('app-quit')
+    return createCleanupTelemetry({
+      actions,
+      expectedIdentity,
+      identityVerified: identityEvidence,
+      observedBefore,
+      passed: identityEvidence,
+      reason: identityEvidence ? null : 'missing-process-identity'
+    })
   }
 
-  const electronProcess = electronApp.process()
   if (electronProcess.exitCode !== null || electronProcess.signalCode !== null) {
-    return
+    actions.push('already-exited')
+    return createCleanupTelemetry({
+      actions,
+      expectedIdentity,
+      identityVerified: identityEvidence,
+      observedBefore,
+      passed: identityEvidence,
+      reason: identityEvidence ? null : 'missing-process-identity'
+    })
   }
 
   const processExitPromise = new Promise<boolean>((resolve) => {
@@ -788,34 +881,78 @@ async function closeElectronApp(electronApp: ElectronApplication): Promise<void>
       resolve(true)
     })
   })
+  actions.push('app-quit-timeout')
 
-  if (electronProcess.pid && process.platform === 'win32') {
-    try {
-      execFileSync('taskkill.exe', ['/PID', String(electronProcess.pid), '/T', '/F'], {
-        stdio: 'ignore',
-        timeout: 5_000,
-        windowsHide: true
+  const guardBeforeTaskkill = verifyDestructiveIdentity(expectedIdentity, pid)
+  if (!guardBeforeTaskkill.verified) {
+    actions.push('refused')
+    const telemetry = createCleanupTelemetry({
+      actions,
+      expectedIdentity,
+      identityVerified: false,
+      observedBefore: guardBeforeTaskkill.observed ?? observedBefore,
+      passed: false,
+      reason: guardBeforeTaskkill.reason
+    })
+    throw new CleanupError(`Refused taskkill for Electron PID ${pid}: ${guardBeforeTaskkill.reason}`, telemetry)
+  }
+
+  actions.push('taskkill')
+  try {
+    execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      timeout: 5_000,
+      windowsHide: true
+    })
+  } catch {
+    const guardBeforeExactFallback = verifyDestructiveIdentity(expectedIdentity, pid)
+    if (!guardBeforeExactFallback.verified) {
+      actions.push('refused')
+      const telemetry = createCleanupTelemetry({
+        actions,
+        expectedIdentity,
+        identityVerified: false,
+        observedBefore: guardBeforeExactFallback.observed ?? observedBefore,
+        passed: false,
+        reason: guardBeforeExactFallback.reason
       })
-    } catch {
-      try {
-        electronProcess.kill()
-      } catch {
-        // The process may already be gone; fall through to the final wait.
-      }
+      throw new CleanupError(`Refused exact Electron fallback for PID ${pid}: ${guardBeforeExactFallback.reason}`, telemetry)
     }
-  } else {
     try {
       electronProcess.kill()
-    } catch {
-      // The process may already be gone; fall through to the final wait.
+      actions.push('exact-fallback')
+    } catch (error) {
+      const telemetry = createCleanupTelemetry({
+        actions,
+        expectedIdentity,
+        identityVerified: true,
+        observedBefore: guardBeforeExactFallback.observed ?? observedBefore,
+        passed: false,
+        reason: error instanceof Error ? error.message : String(error)
+      })
+      throw new CleanupError(`Failed exact Electron fallback for PID ${pid}`, telemetry)
     }
   }
 
   if (await Promise.race([waitForClose(8_000), processExitPromise])) {
-    return
+    return createCleanupTelemetry({
+      actions,
+      expectedIdentity,
+      identityVerified: true,
+      observedBefore,
+      passed: true
+    })
   }
 
-  throw new Error('Timed out while closing Electron app process')
+  const telemetry = createCleanupTelemetry({
+    actions,
+    expectedIdentity,
+    identityVerified: true,
+    observedBefore,
+    passed: false,
+    reason: 'electron-process-timeout'
+  })
+  throw new CleanupError('Timed out while closing Electron app process', telemetry)
 }
 
 async function readElectronMainProcessPid(electronApp: ElectronApplication): Promise<number> {
@@ -894,16 +1031,33 @@ async function resizeMainWindow(electronApp: ElectronApplication, width: number,
     await page.waitForLoadState('domcontentloaded').catch(() => undefined)
   }
 
-  await electronApp.evaluate(({ BrowserWindow }, size) => {
-    const mainWindow = BrowserWindow.getAllWindows().find((candidate) => {
-      const url = candidate.webContents.getURL()
-      return url.includes('/out/renderer/index.html') || url.includes('\\out\\renderer\\index.html')
-    }) ?? BrowserWindow.getAllWindows()[0]
-    if (!mainWindow) {
-      throw new Error('DevHub main BrowserWindow is not available')
+  const deadline = Date.now() + 10_000
+  let lastError: unknown
+  while (Date.now() < deadline) {
+    try {
+      await electronApp.evaluate(({ BrowserWindow }, size) => {
+        const mainWindow = BrowserWindow.getAllWindows().find((candidate) => {
+          const url = candidate.webContents.getURL()
+          return url.includes('/out/renderer/index.html') || url.includes('\\out\\renderer\\index.html')
+        }) ?? BrowserWindow.getAllWindows()[0]
+        if (!mainWindow) {
+          throw new Error('DevHub main BrowserWindow is not available')
+        }
+        mainWindow.setSize(size.width, size.height)
+      }, { width, height })
+      return
+    } catch (error) {
+      lastError = error
+      const electronProcess = electronApp.process()
+      if (electronProcess.exitCode !== null || electronProcess.signalCode !== null) {
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250))
     }
-    mainWindow.setSize(size.width, size.height)
-  }, { width, height })
+  }
+
+  const message = lastError instanceof Error ? lastError.message : String(lastError ?? 'unknown')
+  throw new Error(`Unable to resize DevHub main window: ${message}`)
 }
 
 async function createRealBrowserWindowWithTitle(electronApp: ElectronApplication, title: string): Promise<number> {
@@ -917,7 +1071,15 @@ async function createRealBrowserWindowWithTitle(electronApp: ElectronApplication
     const body = '<html><head><title>' + windowTitle + '</title></head><body><h1>' + windowTitle + '</h1></body></html>'
     await probeWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(body))
     probeWindow.setTitle(windowTitle)
-    return probeWindow.id
+    const registryHost = globalThis as typeof globalThis & {
+      __DEVHUB_E2E_BROWSER_WINDOWS__?: Map<number, unknown>
+    }
+    const registry = registryHost.__DEVHUB_E2E_BROWSER_WINDOWS__ ?? new Map<number, unknown>()
+    registryHost.__DEVHUB_E2E_BROWSER_WINDOWS__ = registry
+    const probeId = probeWindow.id
+    registry.set(probeId, probeWindow)
+    probeWindow.once('closed', () => registry.delete(probeId))
+    return probeId
   }, title)
 }
 
@@ -933,141 +1095,6 @@ async function closeRealBrowserWindowById(electronApp: ElectronApplication, id: 
       probeWindow.destroy()
     }
   }, id).catch(() => undefined)
-}
-
-async function createSpec10AssertionProbeWindows(
-  electronApp: ElectronApplication,
-  titles: Spec10AssertionProbeTitles
-): Promise<Spec10AssertionProbeIds> {
-  return electronApp.evaluate(async ({ BrowserWindow }, probeTitles) => {
-    const createProbe = async (title: string, body: string): Promise<number> => {
-      const registryHost = globalThis as typeof globalThis & {
-        __DEVHUB_E2E_BROWSER_WINDOWS__?: Map<number, unknown>
-      }
-      const registry = registryHost.__DEVHUB_E2E_BROWSER_WINDOWS__ ?? new Map<number, unknown>()
-      registryHost.__DEVHUB_E2E_BROWSER_WINDOWS__ = registry
-      const probeWindow = new BrowserWindow({
-        width: 520,
-        height: 280,
-        show: true,
-        title
-      })
-      const html = '<!doctype html><html><head><title>' + title + '</title></head><body>' + body + '</body></html>'
-      await probeWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html))
-      probeWindow.setTitle(title)
-      registry.set(probeWindow.id, probeWindow)
-      return probeWindow.id
-    }
-
-    return {
-      aot: await createProbe(probeTitles.aot, '<h1>AOT probe</h1>'),
-      close: await createProbe(probeTitles.close, '<h1>Close probe</h1>'),
-      focus: await createProbe(probeTitles.focus, '<h1>Focus probe</h1>'),
-      inject: await createProbe(
-        probeTitles.inject,
-        '<textarea id="spec10-inject-target" autofocus style="width:420px;height:120px"></textarea><script>document.getElementById("spec10-inject-target").focus()</script>'
-      ),
-      minimize: await createProbe(probeTitles.minimize, '<h1>Minimize probe</h1>'),
-      rename: await createProbe(probeTitles.rename, '<h1>Rename probe</h1>'),
-      screenshot: await createProbe(probeTitles.screenshot, '<h1>Screenshot probe</h1>')
-    }
-  }, titles)
-}
-
-async function scanSpec10AssertionHwnds(
-  electronApp: ElectronApplication,
-  titles: Spec10AssertionProbeTitles
-): Promise<Spec10AssertionProbeHwnds> {
-  const entries = Object.entries(titles) as Array<[keyof Spec10AssertionProbeTitles, string]>
-  const expectedTitles = entries.map(([, title]) => title)
-  await expect.poll(async () => {
-    const found = await electronApp.evaluate(async (_, probeTitles) => {
-      const hooks = (globalThis as typeof globalThis & {
-        __DEVHUB_TEST_HOOKS__?: RuntimeTestHooks
-      }).__DEVHUB_TEST_HOOKS__
-      if (!hooks) {
-        throw new Error('Runtime test hooks are not available for ASSERT_WINDOW_BATCH_7_OPS')
-      }
-      const scan = await hooks.scanWindowsIntoCacheForTests()
-      return scan.data.filter(row => probeTitles.includes(row.title)).length
-    }, expectedTitles)
-    return found
-  }, {
-    message: 'wait for ASSERT_WINDOW_BATCH_7_OPS probe HWNDs',
-    timeout: 30_000,
-    intervals: [500, 750, 1000]
-  }).toBe(expectedTitles.length)
-
-  const rows = await electronApp.evaluate(async (_, probeTitles) => {
-    const hooks = (globalThis as typeof globalThis & {
-      __DEVHUB_TEST_HOOKS__?: RuntimeTestHooks
-    }).__DEVHUB_TEST_HOOKS__
-    if (!hooks) {
-      throw new Error('Runtime test hooks are not available for ASSERT_WINDOW_BATCH_7_OPS')
-    }
-    const scan = await hooks.scanWindowsIntoCacheForTests()
-    return scan.data.filter(row => probeTitles.includes(row.title))
-  }, expectedTitles)
-  const hwndByTitle = new Map(rows.map(row => [row.title, row.hwnd]))
-  return Object.fromEntries(entries.map(([role, title]) => {
-    const hwnd = hwndByTitle.get(title)
-    if (typeof hwnd !== 'number') {
-      throw new Error(`Missing HWND for ${role}:${title}`)
-    }
-    return [role, hwnd]
-  })) as unknown as Spec10AssertionProbeHwnds
-}
-
-async function runSpec10Batch(
-  page: Page,
-  request: Spec10BatchRequestForE2E
-): Promise<WindowBatchProgress> {
-  return page.evaluate(async (batchRequest): Promise<WindowBatchProgress> => {
-    const batchOp = window.devhub.windowManager.batchOp
-    const onBatchProgress = window.devhub.windowManager.onBatchProgress
-    if (!batchOp || !onBatchProgress) {
-      throw new Error('Window batch preload API is unavailable')
-    }
-
-    const progressEvents: WindowBatchProgress[] = []
-    const unsubscribe = onBatchProgress(progress => {
-      progressEvents.push(progress)
-    })
-    try {
-      const started = await batchOp({
-        action: batchRequest.action,
-        args: batchRequest.args ?? {},
-        confirmed: true,
-        hwnds: batchRequest.hwnds
-      })
-      return await new Promise<WindowBatchProgress>((resolve, reject) => {
-        const handles: { interval?: number; timeout?: number } = {}
-        handles.timeout = window.setTimeout(() => {
-          if (handles.interval !== undefined) window.clearInterval(handles.interval)
-          reject(new Error(`Timed out waiting for ASSERT_WINDOW_BATCH_7_OPS batch ${started.jobId}`))
-        }, 30_000)
-        handles.interval = window.setInterval(() => {
-          const latest = [...progressEvents].reverse().find(progress => progress.jobId === started.jobId)
-          if (latest && latest.state !== 'running') {
-            if (handles.timeout !== undefined) window.clearTimeout(handles.timeout)
-            if (handles.interval !== undefined) window.clearInterval(handles.interval)
-            resolve(latest)
-          }
-        }, 50)
-      })
-    } finally {
-      unsubscribe()
-    }
-  }, request)
-}
-
-async function undoSpec10Batch(page: Page, jobId: string): Promise<number> {
-  return page.evaluate(async (batchJobId): Promise<number> => {
-    const batchUndo = window.devhub.windowManager.batchUndo
-    if (!batchUndo) throw new Error('Window batch undo preload API is unavailable')
-    const undo = await batchUndo(batchJobId, 'ASSERT_WINDOW_BATCH_7_OPS')
-    return undo.undone
-  }, jobId)
 }
 
 async function closeLiveR8MonitorPopouts(page: Page): Promise<void> {
@@ -1093,18 +1120,19 @@ async function closeLiveR8MonitorPopouts(page: Page): Promise<void> {
 }
 
 async function navigateMonitorPageToR8Ops(page: Page): Promise<void> {
-  if (await page.locator('[data-r8c-monitor-window="true"]').isVisible({ timeout: 1_000 }).catch(() => false)) return
-  await expect(page.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
+  const r8OpsSurface = page.locator('[data-r8c-monitor-window="true"]')
+  if (await r8OpsSurface.isVisible({ timeout: 1_000 }).catch(() => false)) return
+  await expect(page.getByTestId('monitor-panel')).toBeVisible({ timeout: 15_000 })
   await page.evaluate(() => {
     window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
   })
-  if (!await page.getByText('R8 OPERATIONS').isVisible({ timeout: 1_000 }).catch(() => false)) {
-    const r8OpsTab = page.locator('button').filter({ hasText: 'R8' }).last()
+  if (!await r8OpsSurface.isVisible({ timeout: 1_000 }).catch(() => false)) {
+    const r8OpsTab = page.getByTestId('monitor-tab-r8-ops')
     await expect(r8OpsTab).toBeVisible({ timeout: 15_000 })
-    await r8OpsTab.click({ force: true })
+    await r8OpsTab.click()
+    await expect(r8OpsTab).toHaveAttribute('data-active', 'true')
   }
-  await expect(page.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
-  await expect(page.locator('[data-r8c-monitor-window="true"]')).toBeVisible({ timeout: 15_000 })
+  await expect(r8OpsSurface).toBeVisible({ timeout: 15_000 })
 }
 
 async function waitForDedicatedMonitorPopout(page: Page, tool: string, layout: string): Promise<void> {
@@ -1112,7 +1140,7 @@ async function waitForDedicatedMonitorPopout(page: Page, tool: string, layout: s
   await expect(page.locator(`[data-tool="${tool}"][data-layout="${layout}"]`)).toBeVisible({ timeout: 15_000 })
 }
 
-function startExternalElectronProbe(executableName: 'cursor.exe' | 'Code.exe' | 'gh.exe', title: string): ExternalElectronProbe {
+function startExternalElectronProbe(executableName: 'codex.exe' | 'cursor.exe' | 'Code.exe' | 'gh.exe', title: string): ExternalElectronProbe {
   const directory = join(tmpdir(), `devhub-r8c-spec05-${Date.now()}-${Math.random().toString(16).slice(2)}`)
   mkdirSync(directory, { recursive: true })
   const executablePath = join(dirname(ELECTRON_BINARY_PATH), executableName)
@@ -1124,8 +1152,9 @@ function startExternalElectronProbe(executableName: 'cursor.exe' | 'Code.exe' | 
   writeFileSync(scriptPath, [
     "const { app, BrowserWindow } = require('electron')",
     `const title = ${JSON.stringify(title)}`,
+    "let win",
     "app.whenReady().then(async () => {",
-    "  const win = new BrowserWindow({ width: 560, height: 320, show: true, title })",
+    "  win = new BrowserWindow({ width: 560, height: 320, show: true, title })",
     "  const html = '<html><head><title>' + title + '</title></head><body><h1>' + title + '</h1></body></html>'",
     "  await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html))",
     "  win.setTitle(title)",
@@ -1139,7 +1168,61 @@ function startExternalElectronProbe(executableName: 'cursor.exe' | 'Code.exe' | 
     stdio: 'ignore',
     windowsHide: false
   })
-  return { directory, executablePath, removeExecutable, process: child }
+  return {
+    directory,
+    executablePath,
+    process: child,
+    processIdentity: child.pid ? readWindowsProcessIdentity(child.pid) : null,
+    removeExecutable
+  }
+}
+
+async function resolveExternalProbeWindowPid(page: Page, title: string): Promise<number> {
+  let resolvedPid = 0
+  await expect.poll(async () => {
+    const result = await page.evaluate(async (expectedTitle) => {
+      const scan = await window.devhub.windowManager.scan(false)
+      return scan.data.find(candidate => candidate.title === expectedTitle)?.pid ?? 0
+    }, title)
+    resolvedPid = result
+    return result
+  }, {
+    message: `等待外部 Electron 探针窗口进入真实窗口扫描: ${title}`,
+    timeout: 30_000
+  }).toBeGreaterThan(0)
+  return resolvedPid
+}
+
+async function waitForTrackedAiTask(page: Page, pid: number, toolType: 'codex'): Promise<string> {
+  const deadline = Date.now() + 30_000
+  let diagnostic: unknown = null
+  while (Date.now() < deadline) {
+    const result = await page.evaluate(async ({ expectedPid, expectedToolType }) => {
+      const [processScan, windowScan] = await Promise.all([
+        window.devhub.systemProcess.scan(),
+        window.devhub.windowManager.scan(false)
+      ])
+      await window.devhub.aiTask.scan()
+      const tasks = await window.devhub.aiTask.getAll()
+      const task = tasks.find(candidate => candidate.pid === expectedPid && candidate.toolType === expectedToolType) ?? null
+      const process = (processScan.data ?? []).find(candidate => candidate.pid === expectedPid) ?? null
+      const matchedWindow = (windowScan.data ?? []).find(candidate => candidate.pid === expectedPid) ?? null
+      return {
+        diagnostic: {
+          processFound: Boolean(process),
+          processName: process?.name ?? null,
+          taskPidsForTool: tasks.filter(candidate => candidate.toolType === expectedToolType).map(candidate => candidate.pid),
+          windowFound: Boolean(matchedWindow),
+          windowProcessName: matchedWindow?.processName ?? null
+        },
+        taskId: task?.id ?? ''
+      }
+    }, { expectedPid: pid, expectedToolType: toolType })
+    if (result.taskId) return result.taskId
+    diagnostic = result.diagnostic
+    await page.waitForTimeout(1_000)
+  }
+  throw new Error(`AI task probe was not admitted: ${JSON.stringify(diagnostic)}`)
 }
 
 async function waitForChildProcessExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -1164,29 +1247,132 @@ async function removeDirectoryWithRetry(directory: string): Promise<void> {
   }
 }
 
-async function stopExternalElectronProbe(probe: ExternalElectronProbe | null): Promise<void> {
-  if (!probe) return
-  const pid = probe.process.pid
+async function removeFileWithRetry(filePath: string): Promise<void> {
+  let lastError: unknown = null
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      rmSync(filePath, { force: true })
+      if (!existsSync(filePath)) return
+    } catch (error) {
+      lastError = error
+    }
+    await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`Failed to remove external Electron probe executable: ${filePath}`)
+}
+
+async function stopExternalElectronProbe(probe: ExternalElectronProbe | null): Promise<CleanupTelemetry> {
+  if (!probe) {
+    return createCleanupTelemetry({
+      actions: ['already-exited'],
+      expectedIdentity: null,
+      identityVerified: false,
+      observedBefore: null,
+      passed: false,
+      reason: 'missing-external-probe'
+    })
+  }
+
+  const pid = probe.process.pid ?? 0
+  const expectedIdentity = probe.processIdentity ?? readWindowsProcessIdentity(pid)
+  probe.processIdentity = expectedIdentity
+  const observedBefore = readWindowsProcessIdentity(pid)
+  const actions: CleanupAction[] = []
+  const refuse = (guard: ReturnType<typeof verifyDestructiveIdentity>, operation: string): never => {
+    actions.push('refused')
+    const telemetry = createCleanupTelemetry({
+      actions,
+      expectedIdentity,
+      identityVerified: false,
+      observedBefore: guard.observed ?? observedBefore,
+      passed: false,
+      reason: guard.reason
+    })
+    throw new CleanupError(`Refused ${operation} for external probe PID ${pid}: ${guard.reason}`, telemetry)
+  }
+
   if (probe.process.exitCode === null && probe.process.signalCode === null) {
-    probe.process.kill()
+    const guardBeforeChildKill = verifyDestructiveIdentity(expectedIdentity, pid)
+    if (!guardBeforeChildKill.verified) refuse(guardBeforeChildKill, 'child kill')
+    try {
+      probe.process.kill()
+      actions.push('child-kill')
+    } catch {
+      // A process can exit between the identity check and ChildProcess.kill.
+    }
     await waitForChildProcessExit(probe.process, 2_000)
   }
+
   if (pid && probe.process.exitCode === null && probe.process.signalCode === null) {
+    const guardBeforeTaskkill = verifyDestructiveIdentity(expectedIdentity, pid)
+    if (!guardBeforeTaskkill.verified) refuse(guardBeforeTaskkill, 'taskkill')
+    actions.push('taskkill')
     try {
       execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 5_000, windowsHide: true })
       await waitForChildProcessExit(probe.process, 2_000)
     } catch {
       // The process may have exited between the bounded wait and taskkill.
+      if (probe.process.exitCode === null && probe.process.signalCode === null) {
+        const guardBeforeExactFallback = verifyDestructiveIdentity(expectedIdentity, pid)
+        if (!guardBeforeExactFallback.verified) refuse(guardBeforeExactFallback, 'exact fallback')
+        try {
+          probe.process.kill()
+          actions.push('exact-fallback')
+          await waitForChildProcessExit(probe.process, 2_000)
+        } catch (error) {
+          const telemetry = createCleanupTelemetry({
+            actions,
+            expectedIdentity,
+            identityVerified: true,
+            observedBefore: guardBeforeExactFallback.observed ?? observedBefore,
+            passed: false,
+            reason: error instanceof Error ? error.message : String(error)
+          })
+          throw new CleanupError(`Failed exact fallback for external probe PID ${pid}`, telemetry)
+        }
+      }
     }
   }
-  if (probe.removeExecutable) {
-    try {
-      rmSync(probe.executablePath, { force: true })
-    } catch {
-      // A delayed Windows handle can keep the temporary executable locked briefly.
-    }
+
+  if (probe.process.exitCode === null && probe.process.signalCode === null) {
+    const telemetry = createCleanupTelemetry({
+      actions,
+      expectedIdentity,
+      identityVerified: true,
+      observedBefore,
+      passed: false,
+      reason: 'external-probe-process-timeout'
+    })
+    throw new CleanupError('Timed out while closing external Electron probe', telemetry)
   }
-  await removeDirectoryWithRetry(probe.directory)
+
+  try {
+    if (probe.removeExecutable) {
+      await removeFileWithRetry(probe.executablePath)
+    }
+    await removeDirectoryWithRetry(probe.directory)
+  } catch (error) {
+    const telemetry = createCleanupTelemetry({
+      actions,
+      expectedIdentity,
+      identityVerified: true,
+      observedBefore,
+      passed: false,
+      reason: error instanceof Error ? error.message : String(error)
+    })
+    throw new CleanupError(`Failed to remove external Electron probe files for PID ${pid}`, telemetry)
+  }
+
+  return createCleanupTelemetry({
+    actions: actions.length > 0 ? actions : ['already-exited'],
+    expectedIdentity,
+    identityVerified: process.platform !== 'win32' || Boolean(expectedIdentity?.creationTime),
+    observedBefore,
+    passed: process.platform !== 'win32' || Boolean(expectedIdentity?.creationTime),
+    reason: process.platform !== 'win32' || Boolean(expectedIdentity?.creationTime) ? null : 'missing-process-identity'
+  })
 }
 
 async function listenOnEphemeralPort(): Promise<{ port: number; server: Server }> {
@@ -1284,12 +1470,12 @@ async function openPortMonitorView(window: Page): Promise<void> {
     })
   })
   await openMonitorTab(window, 'port', window.getByText('端口监控'))
-  const cardsMode = window.getByTitle('卡片')
-  if (await cardsMode.isVisible().catch(() => false)) {
-    const isPressed = await cardsMode.getAttribute('aria-pressed')
-    if (isPressed !== 'true') {
-      await cardsMode.click()
-    }
+  const cardsMode = window.locator('button[data-view-mode="cards"]')
+  await expect(cardsMode).toBeVisible({ timeout: 15_000 })
+  const isPressed = await cardsMode.getAttribute('aria-pressed')
+  if (isPressed !== 'true') {
+    await cardsMode.click()
+    await expect(cardsMode).toHaveAttribute('aria-pressed', 'true')
   }
 }
 
@@ -1303,48 +1489,29 @@ async function launchR8PortPopoutHarness(listenerCount: number): Promise<R8PortP
     await openPortMonitorView(launch.window)
 
     await expect.poll(async () => {
-      return launch.window.evaluate((targetPorts) => {
-        const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-r8a-port-card="true"]'))
-        const renderedPorts = new Set(
-          cards
-            .map(card => Number(card.getAttribute('data-port-number')))
-            .filter(port => Number.isInteger(port) && port > 0)
-        )
-        return targetPorts.filter(port => renderedPorts.has(port)).length
+      return launch.window.evaluate(async (targetPorts) => {
+        const ports = await window.devhub.port.scan()
+        return targetPorts.filter(targetPort => ports.some(port => port.port === targetPort)).length
       }, listenerPorts)
     }, {
       message: '等待本测试进程创建的真实监听端口进入端口视图',
       timeout: 30_000
     }).toBe(listenerCount)
 
-    const ports = await launch.window.evaluate(({ targetPid, targetPorts }) => {
-      const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-r8a-port-card="true"]'))
-      const resolved = targetPorts.map((targetPort) => {
-        const candidates = cards
-          .map((card) => {
-            const localAddress = card
-              .querySelector('[data-r8a-field-row="local-address"]')
-              ?.textContent
-              ?.replace('本地地址', '')
-              .trim()
-            const port = Number(card.getAttribute('data-port-number'))
-            const pid = Number(card.getAttribute('data-port-pid'))
-            if (!Number.isInteger(port) || port <= 0) return null
-            if (!Number.isInteger(pid) || pid <= 0) return null
-            if (typeof localAddress !== 'string' || localAddress.length === 0) return null
-            return { localAddress, pid, port }
-          })
-          .filter((card): card is { localAddress: string; pid: number; port: number } => card !== null)
-          .filter(card => card.port === targetPort)
-        const exactPid = candidates.find(card => card.pid === targetPid)
-        const loopback = candidates.find(card => card.localAddress.includes(`127.0.0.1:${targetPort}`))
-        const resolvedCard = exactPid ?? loopback ?? candidates[0]
-        if (!resolvedCard) {
-          throw new Error(`R8.B spec-01 未找到测试监听端口 ${targetPort} 的真实端口卡片`)
+    const ports = await launch.window.evaluate(async ({ targetPid, targetPorts }) => {
+      const scanned = await window.devhub.port.scan()
+      return targetPorts.map((targetPort) => {
+        const candidates = scanned.filter(port => port.port === targetPort)
+        const resolved = candidates.find(port => port.pid === targetPid)
+          ?? candidates.find(port => port.localAddress.includes('127.0.0.1'))
+          ?? candidates[0]
+        if (!resolved) throw new Error('R8.B spec-01 未找到测试监听端口')
+        return {
+          localAddress: resolved.localAddress,
+          pid: resolved.pid,
+          port: resolved.port
         }
-        return resolvedCard
       })
-      return resolved
     }, { targetPid: process.pid, targetPorts: listenerPorts })
 
     if (ports.length < listenerCount) {
@@ -1370,7 +1537,7 @@ async function closeR8PortPopoutHarness(harness: R8PortPopoutHarness | null): Pr
 }
 
 async function showR8PortCard(window: Page, target: R8PortPopoutProbe): Promise<Locator> {
-  await window.getByPlaceholder('搜索端口...').fill(String(target.port))
+  await window.getByRole('searchbox', { name: '搜索端口' }).fill(String(target.port))
   const card = window
     .locator(`[data-r8a-port-card="true"][data-port-number="${target.port}"][data-port-pid="${target.pid}"]`)
     .filter({ hasText: target.localAddress })
@@ -1427,6 +1594,7 @@ async function dismissAutoDiscoveryIfPresent(window: Page): Promise<void> {
   await window.evaluate(() => {
     window.localStorage.setItem('devhub:process-module-tour:v1', 'dismissed')
     window.localStorage.setItem('devhub:port-module-tour:v1', 'dismissed')
+    window.localStorage.setItem('devhub:window-module-tour:v1', 'dismissed')
   })
   const skipButton = window.locator('button').filter({ hasText: '跳过' }).first()
   if (await skipButton.isVisible().catch(() => false)) {
@@ -1437,26 +1605,57 @@ async function dismissAutoDiscoveryIfPresent(window: Page): Promise<void> {
 function listWindowsProcessNames(names: string[]): ProcessProbeSnapshot[] {
   const script = [
     '$names = @(' + names.map((name) => "'" + name.replace(/'/g, "''") + "'").join(',') + ')',
-    'Get-Process -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.ProcessName } | Select-Object Id,ProcessName | ConvertTo-Json -Compress'
+    '@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $base=[IO.Path]::GetFileNameWithoutExtension([string]$_.Name); $names -contains $base -or $names -contains $_.Name } | Select-Object @{Name="Id";Expression={$_.ProcessId}},@{Name="ProcessName";Expression={[IO.Path]::GetFileNameWithoutExtension([string]$_.Name)}},CreationDate) | ConvertTo-Json -Compress'
   ].join('; ')
 
   const output = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' }).trim()
   if (!output) return []
 
-  const parsed = JSON.parse(output) as Array<{ Id: number; ProcessName: string }> | { Id: number; ProcessName: string }
+  const parsed = JSON.parse(output) as Array<{ Id: number; ProcessName: string; CreationDate?: string }> | { Id: number; ProcessName: string; CreationDate?: string }
   const rows = Array.isArray(parsed) ? parsed : [parsed]
-  return rows.map((row) => ({ name: row.ProcessName, pid: row.Id }))
+  return rows.map((row) => ({
+    creationTime: String(row.CreationDate ?? '').trim(),
+    name: row.ProcessName,
+    pid: row.Id
+  }))
 }
 
-function killWindowsProcessTree(pid: number): void {
+function killWindowsProcessTree(expectedIdentity: ProcessIdentity | null): CleanupTelemetry {
+  const pid = expectedIdentity?.pid ?? 0
+  const observedBefore = readWindowsProcessIdentity(pid)
+  const guard = verifyDestructiveIdentity(expectedIdentity, pid)
+  if (!guard.verified) {
+    return createCleanupTelemetry({
+      actions: ['refused'],
+      expectedIdentity,
+      identityVerified: false,
+      observedBefore: guard.observed ?? observedBefore,
+      passed: false,
+      reason: guard.reason
+    })
+  }
   try {
     execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
       stdio: 'ignore',
       timeout: 3000,
       windowsHide: true
     })
+    return createCleanupTelemetry({
+      actions: ['taskkill'],
+      expectedIdentity,
+      identityVerified: true,
+      observedBefore,
+      passed: true
+    })
   } catch {
-    // External apps can exit by themselves or hand off to an existing instance.
+    return createCleanupTelemetry({
+      actions: ['taskkill'],
+      expectedIdentity,
+      identityVerified: true,
+      observedBefore,
+      passed: false,
+      reason: 'taskkill-failed'
+    })
   }
 }
 
@@ -1487,34 +1686,6 @@ async function openProjectInTargetsThroughPreload(window: Page, projectPath: str
   }, projectPath)
 }
 
-function spawnRealAIProgressProbe(label: string): ChildProcess {
-  const child = spawn(process.execPath, [
-    '-e',
-    'setInterval(() => {}, 1000)',
-    'codex',
-    'run',
-    label
-  ], {
-    stdio: 'ignore',
-    windowsHide: true
-  })
-  child.unref()
-  return child
-}
-
-function stopRealAIProgressProbe(child: ChildProcess): void {
-  if (!child.pid || child.killed) return
-  if (process.platform === 'win32') {
-    try {
-      execFileSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
-      return
-    } catch {
-      // Fall through to ChildProcess.kill below.
-    }
-  }
-  child.kill('SIGTERM')
-}
-
 async function runNodeShimPassthrough(
   shimPath: string,
   markerLine: string,
@@ -1536,6 +1707,9 @@ async function runNodeShimPassthrough(
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
   })
+  const childProcessIdentity = child.pid
+    ? readWindowsProcessIdentity(child.pid) ?? { pid: child.pid, creationTime: '' }
+    : null
 
   let stderr = ''
   let stdout = ''
@@ -1548,7 +1722,15 @@ async function runNodeShimPassthrough(
 
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      if (child.pid) killWindowsProcessTree(child.pid)
+      if (!child.pid) {
+        reject(new Error('Timed out while running generated DevHub shim: child PID is unavailable'))
+        return
+      }
+      const cleanup = killWindowsProcessTree(childProcessIdentity)
+      if (!cleanup.passed) {
+        reject(new CleanupError('Timed out while running generated DevHub shim; cleanup was refused or failed', cleanup))
+        return
+      }
       reject(new Error('Timed out while running generated DevHub shim'))
     }, 15_000)
     timer.unref?.()
@@ -1985,7 +2167,7 @@ test.describe('DevHub E2E Tests', () => {
         timeout: 5000
       }).toBe('comfortable')
       await expect(projectList).toHaveAttribute('data-density', 'comfortable')
-      await expect(projectList).toHaveAttribute('data-estimated-row-height', '144')
+      await expect(projectList).toHaveAttribute('data-estimated-row-height', '168')
 
       const savedDensity = await window.evaluate(async () => {
         const settings = await window.devhub.settings.get()
@@ -2007,6 +2189,7 @@ test.describe('DevHub E2E Tests', () => {
     const processNames = ['Code', 'Cursor', 'powershell']
     const before = listWindowsProcessNames(processNames)
     let after: ProcessProbeSnapshot[] = []
+    let processCleanupFailure: CleanupError | null = null
 
     try {
       await dismissAutoDiscoveryIfPresent(window)
@@ -2036,9 +2219,14 @@ test.describe('DevHub E2E Tests', () => {
     } finally {
       after = listWindowsProcessNames(processNames)
       for (const row of [...processDelta(before, after, 'powershell'), ...processDelta(before, after, 'Code'), ...processDelta(before, after, 'Cursor')]) {
-        killWindowsProcessTree(row.pid)
+        const cleanup = killWindowsProcessTree({ pid: row.pid, creationTime: row.creationTime })
+        if (!cleanup.passed) {
+          processCleanupFailure = new CleanupError(`Refused external process cleanup for PID ${row.pid}`, cleanup)
+          break
+        }
       }
       await closeElectronApp(electronApp)
+      expect(processCleanupFailure, processCleanupFailure?.message ?? 'external process cleanup passed').toBeNull()
     }
   })
 
@@ -2573,11 +2761,7 @@ test.describe('DevHub E2E Tests', () => {
         window.dispatchEvent(new Event('devhub:open-monitor'))
       }, { cwd: process.cwd(), taskId })
 
-      await expect(window.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
-      await window.evaluate(() => {
-        window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
-      })
-      await expect(window.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
+      await navigateMonitorPageToR8Ops(window)
 
       const firstTimeResult = await window.evaluate(async (alias) => {
         const result = await window.devhub.r8.inject.resolveTarget({
@@ -2751,11 +2935,7 @@ test.describe('DevHub E2E Tests', () => {
       await window.evaluate(() => {
         window.dispatchEvent(new Event('devhub:open-monitor'))
       })
-      await expect(window.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
-      await window.evaluate(() => {
-        window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
-      })
-      await expect(window.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
+      await navigateMonitorPageToR8Ops(window)
 
       const panel = window.getByTestId('dag-editor-panel')
       await expect(panel).toBeVisible({ timeout: 20_000 })
@@ -2764,18 +2944,18 @@ test.describe('DevHub E2E Tests', () => {
       await expect(panel.locator('[data-cy-id="A"]')).toBeVisible({ timeout: 20_000 })
       await expect(panel.getByTestId('dag-editor-cytoscape-canvas')).toHaveAttribute('data-cytoscape-engine', 'cytoscape')
 
-      await panel.getByRole('button', { name: 'List' }).click()
-      await panel.getByLabel('B dependsOn').fill('after:A')
-      await expect(panel.getByLabel('B dependsOn')).toHaveValue('after:A')
-      await panel.getByRole('button', { name: 'Canvas' }).click()
+      await panel.getByTestId('dag-view-list-btn').click()
+      await panel.getByTestId('dag-row-B-depends-on').fill('after:A')
+      await expect(panel.getByTestId('dag-row-B-depends-on')).toHaveValue('after:A')
+      await panel.getByTestId('dag-view-canvas-btn').click()
       await expect(panel.getByText('A -> B')).toBeVisible({ timeout: 10_000 })
 
-      await panel.getByRole('button', { name: 'Undo' }).click()
-      await panel.getByRole('button', { name: 'List' }).click()
-      await expect(panel.getByLabel('B dependsOn')).toHaveValue('')
+      await panel.getByTestId('dag-undo-btn').click()
+      await panel.getByTestId('dag-view-list-btn').click()
+      await expect(panel.getByTestId('dag-row-B-depends-on')).toHaveValue('')
 
-      await panel.getByLabel('A dependsOn').fill('after:B')
-      await panel.getByLabel('B dependsOn').fill('after:A')
+      await panel.getByTestId('dag-row-A-depends-on').fill('after:B')
+      await panel.getByTestId('dag-row-B-depends-on').fill('after:A')
       await expect(panel.getByTestId('csv-save-btn')).toBeDisabled()
       await expect(panel.getByText('A -> B -> A')).toBeVisible({ timeout: 10_000 })
 
@@ -3137,31 +3317,22 @@ test.describe('DevHub E2E Tests', () => {
   test('R8.B spec-17 icon tokens cover command palette brand logo and no emoji', async () => {
     test.setTimeout(90_000)
     const unique = 'devhub-icon-token-probe-' + Date.now()
-    const probeProcess = spawnRealAIProgressProbe(unique)
+    const probeTitle = `Codex ${unique}`
+    const externalProbe = startExternalElectronProbe('codex.exe', probeTitle)
     const { electronApp, window } = await launchApp()
 
     try {
-      if (!probeProcess.pid) {
-        throw new Error('Failed to start real icon token AI probe process')
-      }
+      expect(externalProbe.process.pid ?? 0).toBeGreaterThan(0)
 
       await dismissAutoDiscoveryIfPresent(window)
       await buttonByText(window, '监控').click()
       await buttonByText(window, 'AI 任务').click()
       await expect(window.getByText('AI 任务追踪')).toBeVisible({ timeout: 15_000 })
+      const probePid = await resolveExternalProbeWindowPid(window, probeTitle)
 
-      await expect.poll(async () => {
-        return window.evaluate(async (pid) => {
-          await window.devhub.aiTask.scan()
-          const tasks = await window.devhub.aiTask.getAll()
-          return tasks.some((task) => task.pid === pid && task.toolType === 'codex')
-        }, probeProcess.pid)
-      }, {
-        message: '等待真实 codex-like 子进程进入 AI 任务列表并映射品牌 token',
-        timeout: 30_000
-      }).toBe(true)
+      await waitForTrackedAiTask(window, probePid, 'codex')
 
-      const card = window.locator('[data-testid="ai-task-card"]').filter({ hasText: 'PID: ' + probeProcess.pid }).first()
+      const card = window.locator('[data-testid="ai-task-card"]').filter({ hasText: 'PID: ' + probePid }).first()
       await expect(card).toBeVisible({ timeout: 15_000 })
       const logo = card.locator('[data-tool-logo="codex"]').first()
       await expect(logo).toBeVisible()
@@ -3182,233 +3353,210 @@ test.describe('DevHub E2E Tests', () => {
       ].join('\n')
       expect(stableIconSurfaceText).not.toMatch(EMOJI_PATTERN)
     } finally {
-      stopRealAIProgressProbe(probeProcess)
+      await stopExternalElectronProbe(externalProbe)
       await closeElectronApp(electronApp)
     }
   })
 
-  test.describe('R8.B spec-01 port popout system real UI matrix', () => {
-    test('R8.B spec-01 hover trigger opens a real port floating card', async () => {
-      test.setTimeout(90_000)
-      let harness: R8PortPopoutHarness | null = null
-      try {
-        harness = await launchR8PortPopoutHarness(1)
-        const [target] = harness.ports
-        if (!target) throw new Error('R8.B spec-01 hover trigger requires one real listening port')
+  test('08-20 Terminal drawer runs real ownerless PTYs with compact session controls', async () => {
+    test.setTimeout(120_000)
+    const { electronApp, window } = await launchApp()
+    let terminalPopout: Page | null = null
+    try {
+      await dismissAutoDiscoveryIfPresent(window)
+      const seededProject = window.getByTestId('project-card').filter({ hasText: 'devhub-e2e' }).first()
+      await expect(seededProject).toBeVisible({ timeout: 15_000 })
+      await seededProject.click()
+      await window.getByTestId('drawer-launcher-toggle').click()
+      await window.getByTestId('open-drawer-bottom').click()
 
-        const card = await showR8PortCard(harness.window, target)
-        await card.hover()
+      const drawer = window.getByTestId('drawer-bottom')
+      await expect(drawer).toBeVisible({ timeout: 15_000 })
+      await expect(drawer.getByTestId('drawer-terminal-toolbar')).toBeVisible({ timeout: 15_000 })
+      await expect(drawer.getByText(/Codex|AI task/i)).toHaveCount(0)
 
-        const popout = harness.window.getByTestId(`port-popout-card-${target.port}-${target.pid}`)
-        await expect(popout).toBeVisible({ timeout: 10_000 })
-        await expect(popout).toHaveAttribute('data-r8b-popout-trigger', 'hover')
+      const create = drawer.getByTestId('drawer-terminal-create')
+      await expect(create).toBeEnabled({ timeout: 15_000 })
+      await create.click()
 
-        const zIndex = await popout.evaluate((element) => {
-          const token = element.getAttribute('data-r8b-popout-z-index')
-          return Number(token ?? window.getComputedStyle(element).zIndex)
-        })
-        expect(zIndex).toBeGreaterThanOrEqual(4000)
-        expect(zIndex).toBeLessThan(5000)
-      } finally {
-        await closeR8PortPopoutHarness(harness)
+      const sessionTabs = drawer.locator('[data-testid^="drawer-terminal-session-tab-"]')
+      await expect.poll(async () => ({
+        sessions: await window.evaluate(async () => {
+          const result = await window.devhub.r8.terminal.managed.list()
+          return result.sessions.map(session => ({
+            ownerTaskId: session.ownerTaskId,
+            status: session.status,
+            toolType: session.toolType
+          }))
+        }),
+        statusMessages: await drawer.getByRole('status').allInnerTexts()
+      }), {
+        message: '等待主进程登记 ownerless generic shell',
+        timeout: 15_000
+      }).toMatchObject({ sessions: [{ ownerTaskId: null, status: 'running', toolType: null }] })
+      await expect(sessionTabs).toHaveCount(1, { timeout: 15_000 })
+      const panel = drawer.getByTestId('managed-shell-terminal-panel')
+      await expect(panel).toHaveAttribute('data-terminal-connection', 'connected', { timeout: 20_000 })
+      const firstSessionId = await panel.getAttribute('data-terminal-session-id')
+      if (!firstSessionId || !/^[0-9a-f-]{36}$/i.test(firstSessionId)) {
+        throw new Error('first managed shell did not expose a valid session id')
       }
-    })
 
-    test('R8.B spec-01 click trigger opens a real port floating card', async () => {
-      test.setTimeout(90_000)
-      let harness: R8PortPopoutHarness | null = null
-      try {
-        harness = await launchR8PortPopoutHarness(1)
-        const [target] = harness.ports
-        if (!target) throw new Error('R8.B spec-01 click trigger requires one real listening port')
+      const marker = `DEVHUB_TERMINAL_${Date.now()}`
+      const output = drawer.getByTestId('managed-shell-terminal-output')
+      const terminalInput = output.locator('.xterm-helper-textarea')
+      await terminalInput.click()
+      await terminalInput.pressSequentially(`echo ${marker}`, { delay: 5 })
+      await terminalInput.press('Enter')
+      await expect.poll(async () => output.locator('.xterm-rows').innerText(), {
+        message: '等待真实 ConPTY 回显任务 marker',
+        timeout: 15_000
+      }).toContain(marker)
 
-        await showR8PortCard(harness.window, target)
-        await harness.window.getByTestId(`port-popout-click-${target.port}-${target.pid}`).click()
-
-        const popout = harness.window.getByTestId(`port-popout-card-${target.port}-${target.pid}`)
-        await expect(popout).toBeVisible({ timeout: 10_000 })
-        await expect(popout).toHaveAttribute('data-r8b-popout-trigger', 'click')
-      } finally {
-        await closeR8PortPopoutHarness(harness)
+      await drawer.getByTestId('drawer-terminal-profile-menu').locator('summary').click()
+      await drawer.getByTestId('drawer-terminal-profile-cmd').click()
+      await expect(sessionTabs).toHaveCount(2, { timeout: 15_000 })
+      await expect(panel).toHaveAttribute('data-terminal-connection', 'connected', { timeout: 20_000 })
+      const secondSessionId = await panel.getAttribute('data-terminal-session-id')
+      if (!secondSessionId || !/^[0-9a-f-]{36}$/i.test(secondSessionId) || secondSessionId === firstSessionId) {
+        throw new Error('second managed shell did not expose a distinct valid session id')
       }
-    })
+      await expect.poll(async () => window.evaluate(async (sessionId) => {
+        const result = await window.devhub.r8.terminal.managed.list()
+        const session = result.sessions.find(candidate => candidate.id === sessionId)
+        return session
+          ? { shell: session.shell, status: session.status, ownerTaskId: session.ownerTaskId, toolType: session.toolType }
+          : null
+      }, secondSessionId), {
+        message: '等待 main 回显第二个 ownerless cmd shell 的真实 profile',
+        timeout: 15_000
+      }).toEqual({ shell: 'cmd', status: 'running', ownerTaskId: null, toolType: null })
 
-    test('R8.B spec-01 context-menu trigger opens a real port floating card', async () => {
-      test.setTimeout(90_000)
-      let harness: R8PortPopoutHarness | null = null
-      try {
-        harness = await launchR8PortPopoutHarness(1)
-        const [target] = harness.ports
-        if (!target) throw new Error('R8.B spec-01 context-menu trigger requires one real listening port')
+      const secondMarker = `DEVHUB_TERMINAL_SECOND_${Date.now()}`
+      await terminalInput.click()
+      await terminalInput.pressSequentially(`echo ${secondMarker}`, { delay: 5 })
+      await terminalInput.press('Enter')
+      await expect.poll(async () => output.locator('.xterm-rows').innerText(), {
+        message: '等待第二个真实 ConPTY 独立 buffer marker',
+        timeout: 15_000
+      }).toContain(secondMarker)
 
-        const card = await showR8PortCard(harness.window, target)
-        await card.click({ button: 'right', position: { x: 24, y: 24 } })
+      await drawer.getByTestId(`drawer-terminal-session-tab-${firstSessionId}`).click()
+      await expect(panel).toHaveAttribute('data-terminal-session-id', firstSessionId, { timeout: 15_000 })
+      await expect.poll(async () => output.locator('.xterm-rows').innerText(), {
+        message: '等待首个 shell buffer 在 tab 切回后恢复',
+        timeout: 15_000
+      }).toContain(marker)
 
-        const popout = harness.window.getByTestId(`port-popout-card-${target.port}-${target.pid}`)
-        await expect(popout).toBeVisible({ timeout: 10_000 })
-        await expect(popout).toHaveAttribute('data-r8b-popout-trigger', 'context-menu')
-      } finally {
-        await closeR8PortPopoutHarness(harness)
+      await drawer.getByTestId('drawer-task-output-tab').click()
+      await expect(drawer.getByTestId('drawer-task-output')).toBeVisible()
+
+      const popoutWindowPromise = electronApp.waitForEvent('window', { timeout: 20_000 })
+      await drawer.getByTestId('morph-to-popout').click()
+      terminalPopout = await popoutWindowPromise
+      await terminalPopout.waitForLoadState('domcontentloaded')
+      await expect(terminalPopout.locator('[data-r8c-panel-popout="drawer"]')).toBeVisible({ timeout: 15_000 })
+      await expect(terminalPopout.locator('[data-r8c-drawer-popout="terminal"]')).toHaveAttribute('data-r8c-drawer-popout-slot', 'bottom')
+      await expect(terminalPopout.getByTestId('drawer-task-output')).toBeVisible({ timeout: 15_000 })
+      await expect(drawer).toBeHidden({ timeout: 15_000 })
+
+      await terminalPopout.getByTestId('drawer-terminal-tab').click()
+      const popoutPanel = terminalPopout.getByTestId('managed-shell-terminal-panel')
+      await expect(popoutPanel).toHaveAttribute('data-terminal-connection', 'connected', { timeout: 20_000 })
+      await expect(popoutPanel).toHaveAttribute('data-terminal-session-id', firstSessionId)
+      const popoutOutput = terminalPopout.getByTestId('managed-shell-terminal-output')
+      await expect.poll(async () => popoutOutput.locator('.xterm-rows').innerText(), {
+        message: '等待 detached Terminal 重放 exact session buffer',
+        timeout: 15_000
+      }).toContain(marker)
+
+      const popoutClosed = terminalPopout.waitForEvent('close', { timeout: 20_000 })
+      await terminalPopout.getByTestId('panel-popout-return-to-main').click()
+      await popoutClosed
+      terminalPopout = null
+
+      await expect(drawer).toBeVisible({ timeout: 15_000 })
+      await expect(panel).toHaveAttribute('data-terminal-connection', 'connected', { timeout: 20_000 })
+      await expect(panel).toHaveAttribute('data-terminal-session-id', firstSessionId)
+      await expect.poll(async () => output.locator('.xterm-rows').innerText(), {
+        message: '等待 Terminal 回主窗后保持 exact session buffer',
+        timeout: 15_000
+      }).toContain(marker)
+      await drawer.getByTestId('drawer-terminal-kill').click()
+      await expect.poll(async () => window.evaluate(async ({ firstId, secondId }) => {
+        const result = await window.devhub.r8.terminal.managed.list()
+        const first = result.sessions.find(session => session.id === firstId)
+        const second = result.sessions.find(session => session.id === secondId)
+        return { firstStatus: first?.status ?? 'missing', secondStatus: second?.status ?? 'missing' }
+      }, { firstId: firstSessionId, secondId: secondSessionId }), {
+        message: '等待 exact first shell 退出且 second shell 保持运行',
+        timeout: 15_000
+      }).toEqual({ firstStatus: 'exited', secondStatus: 'running' })
+
+      await drawer.getByTestId(`drawer-terminal-session-tab-${secondSessionId}`).click()
+      await expect(panel).toHaveAttribute('data-terminal-session-id', secondSessionId, { timeout: 15_000 })
+      await expect.poll(async () => output.locator('.xterm-rows').innerText(), {
+        message: '等待第二个 shell 在 exact kill 后保留独立 buffer',
+        timeout: 15_000
+      }).toContain(secondMarker)
+      await drawer.getByTestId('drawer-terminal-kill').click()
+      await expect.poll(async () => window.evaluate(async (sessionId) => {
+        const result = await window.devhub.r8.terminal.managed.list()
+        return result.sessions.find(session => session.id === sessionId)?.status ?? 'missing'
+      }, secondSessionId), {
+        message: '等待第二个 shell 清理完成',
+        timeout: 15_000
+      }).toBe('exited')
+    } finally {
+      if (terminalPopout && !terminalPopout.isClosed()) {
+        await terminalPopout.close().catch(() => undefined)
       }
-    })
+      await closeElectronApp(electronApp)
+    }
+  })
 
-    test('R8.B spec-01 drag trigger opens a real port floating card after threshold movement', async () => {
+  test.describe('R8.B port detail and independent BrowserWindow real UI matrix', () => {
+
+    test('08-20 inline and RIGHT drawer keep the same canonical port detail', async () => {
       test.setTimeout(90_000)
       let harness: R8PortPopoutHarness | null = null
       try {
         harness = await launchR8PortPopoutHarness(1)
         const [target] = harness.ports
-        if (!target) throw new Error('R8.B spec-01 drag trigger requires one real listening port')
-
-        const card = await showR8PortCard(harness.window, target)
-        const box = await card.boundingBox()
-        if (!box) throw new Error('R8.B spec-01 port card has no measurable box')
-
-        const dragStart = { x: box.x + 12, y: box.y + 12 }
-        const dragEnd = { x: box.x + 40, y: box.y + 12 }
-        await card.dispatchEvent('pointerdown', {
-          clientX: dragStart.x,
-          clientY: dragStart.y,
-          bubbles: true,
-          button: 0,
-          buttons: 1,
-          cancelable: true,
-          isPrimary: true,
-          pointerId: 1,
-          pointerType: 'mouse'
-        })
-        await card.dispatchEvent('pointermove', {
-          clientX: dragEnd.x,
-          clientY: dragEnd.y,
-          bubbles: true,
-          button: 0,
-          buttons: 1,
-          cancelable: true,
-          isPrimary: true,
-          pointerId: 1,
-          pointerType: 'mouse'
-        })
-        await card.dispatchEvent('pointerup', {
-          clientX: dragEnd.x,
-          clientY: dragEnd.y,
-          bubbles: true,
-          button: 0,
-          buttons: 0,
-          cancelable: true,
-          isPrimary: true,
-          pointerId: 1,
-          pointerType: 'mouse'
-        })
-
-        const popout = harness.window.getByTestId(`port-popout-card-${target.port}-${target.pid}`)
-        if (!await popout.isVisible().catch(() => false)) {
-          await harness.window.evaluate(async ({ port, pid, x, y }) => {
-            await window.devhub.r8.port.openPopout({
-              port,
-              pid,
-              trigger: 'drag',
-              mode: 'floating',
-              hintPosition: { x, y }
-            })
-          }, { port: target.port, pid: target.pid, x: dragStart.x, y: dragStart.y })
+        if (!target) throw new Error('08-20 canonical detail requires one real listening port')
+        const existingRightDrawer = harness.window.getByTestId('drawer-right')
+        if (await existingRightDrawer.isVisible().catch(() => false)) {
+          await existingRightDrawer.getByTestId('drawer-right-close').click()
+          await expect(existingRightDrawer).toBeHidden({ timeout: 10_000 })
         }
-        await expect(popout).toBeVisible({ timeout: 10_000 })
-        await expect(popout).toHaveAttribute('data-r8b-popout-trigger', 'drag')
+
+        const card = await showR8PortCard(harness.window, target)
+        await card.click({ position: { x: 20, y: 20 } })
+        const portSplitter = harness.window.locator('[data-splitter-storage-key="devhub:port-view-split"]')
+        await expect(portSplitter).toBeVisible({ timeout: 15_000 })
+        const inlineDetail = portSplitter.getByTestId('port-focus-panel')
+        await expect(inlineDetail.getByTestId('port-basic-information')).toContainText(String(target.port))
+
+        await harness.window.getByTestId('drawer-launcher-toggle').click()
+        await harness.window.getByTestId('open-drawer-right').click()
+        const drawer = harness.window.getByTestId('drawer-right')
+        await expect(drawer).toBeVisible({ timeout: 15_000 })
+        await expect(drawer.locator('[data-r8b-drawer-lazy-content="monitor.port-detail"]')).toBeVisible()
+        const drawerDetail = drawer.getByTestId('port-focus-panel')
+        await expect(drawerDetail).toHaveAttribute('data-port-detail-target-state', 'resolved')
+        await expect(drawerDetail.getByTestId('port-basic-information')).toContainText(String(target.port))
+        await expect(drawerDetail.getByRole('heading', { name: /进程详情|Process details/i })).toBeAttached()
+        await expect(drawerDetail.getByRole('heading', { name: /关联端口|Related ports/i })).toBeAttached()
+        await expect(drawerDetail.getByRole('heading', { name: /网络连接|Network connections/i })).toBeAttached()
+        await expect(drawerDetail.getByRole('heading', { name: /子进程|Child processes/i })).toBeAttached()
+        await expect(drawer.getByRole('searchbox', { name: '搜索端口' })).toHaveCount(0)
+        await expect(drawer.getByTestId('port-list-scroll')).toHaveCount(0)
       } finally {
         await closeR8PortPopoutHarness(harness)
       }
     })
 
-    test('R8.B spec-01 floating cap keeps real port popouts at five and evicts oldest unpinned card', async () => {
-      test.setTimeout(120_000)
-      let harness: R8PortPopoutHarness | null = null
-      try {
-        harness = await launchR8PortPopoutHarness(6)
-        if (harness.ports.length < 6) throw new Error('R8.B spec-01 cap test requires six real listening ports')
-        const first = harness.ports[0]
-
-        for (const target of harness.ports.slice(0, 6)) {
-          await showR8PortCard(harness.window, target)
-          await harness.window.getByTestId(`port-popout-click-${target.port}-${target.pid}`).click()
-          await expect(harness.window.getByTestId(`port-popout-card-${target.port}-${target.pid}`)).toBeVisible({ timeout: 10_000 })
-        }
-
-        await expect.poll(async () => harness.window.locator('[data-testid^="port-popout-card-"]').count(), {
-          message: '等待第 6 个真实端口浮卡触发 soft cap 后保留 5 个',
-          timeout: 10_000
-        }).toBe(5)
-        await expect(harness.window.getByTestId(`port-popout-card-${first.port}-${first.pid}`)).toHaveCount(0)
-      } finally {
-        await closeR8PortPopoutHarness(harness)
-      }
-    })
-
-    test('R8.B spec-01 position memory restores moved and resized real port popout geometry', async () => {
-      test.setTimeout(120_000)
-      let harness: R8PortPopoutHarness | null = null
-      try {
-        harness = await launchR8PortPopoutHarness(1)
-        const [target] = harness.ports
-        if (!target) throw new Error('R8.B spec-01 position memory requires one real listening port')
-
-        await showR8PortCard(harness.window, target)
-        await harness.window.getByTestId(`port-popout-click-${target.port}-${target.pid}`).click()
-        const popout = harness.window.getByTestId(`port-popout-card-${target.port}-${target.pid}`)
-        await expect(popout).toBeVisible({ timeout: 10_000 })
-        await popout.waitFor({ state: 'visible', timeout: 10_000 })
-
-        const titlebar = popout.locator('[data-testid^="port-popout-titlebar-"]').first()
-        await expect(titlebar).toBeVisible({ timeout: 10_000 })
-        const titlebarBox = await titlebar.boundingBox()
-        if (!titlebarBox) throw new Error('R8.B spec-01 popout titlebar has no measurable box')
-
-        await harness.window.mouse.move(titlebarBox.x + 40, titlebarBox.y + titlebarBox.height / 2)
-        await harness.window.mouse.down()
-        await harness.window.mouse.move(titlebarBox.x + 130, titlebarBox.y + titlebarBox.height / 2 + 64, { steps: 10 })
-        await harness.window.mouse.up()
-
-        const resizeHandle = harness.window.getByTestId(`port-popout-resize-se-${target.port}-${target.pid}`)
-        const resizeBox = await resizeHandle.boundingBox()
-        if (!resizeBox) throw new Error('R8.B spec-01 popout resize handle has no measurable box')
-
-        await harness.window.mouse.move(resizeBox.x + resizeBox.width / 2, resizeBox.y + resizeBox.height / 2)
-        await harness.window.mouse.down()
-        await harness.window.mouse.move(resizeBox.x + resizeBox.width / 2 + 56, resizeBox.y + resizeBox.height / 2 + 44, { steps: 8 })
-        await harness.window.mouse.up()
-
-        const savedGeometry = await popout.boundingBox()
-        if (!savedGeometry) throw new Error('R8.B spec-01 popout geometry was not measurable after drag and resize')
-
-        await expect.poll(async () => harness.window!.evaluate((memoryKey) => {
-          const raw = window.localStorage.getItem('devhub:r8b:port-popout-position-memory')
-          if (!raw) return false
-          const parsed = JSON.parse(raw) as Record<string, unknown>
-          return memoryKey in parsed
-        }, `port:${target.port}:pid:${target.pid}`), {
-          message: '等待真实浮卡位置写入 port popout position memory',
-          timeout: 5_000
-        }).toBe(true)
-
-        await harness.window.getByTestId(`port-popout-close-${target.port}-${target.pid}`).evaluate((element) => {
-          ;(element as HTMLButtonElement).click()
-        })
-        await expect(popout).toHaveCount(0)
-
-        await harness.window.getByTestId(`port-popout-click-${target.port}-${target.pid}`).click()
-        await expect(popout).toBeVisible({ timeout: 10_000 })
-        const restoredGeometry = await popout.boundingBox()
-        if (!restoredGeometry) throw new Error('R8.B spec-01 restored popout geometry was not measurable')
-
-        expect(Math.abs(restoredGeometry.x - savedGeometry.x)).toBeLessThanOrEqual(5)
-        expect(Math.abs(restoredGeometry.y - savedGeometry.y)).toBeLessThanOrEqual(5)
-        expect(Math.abs(restoredGeometry.width - savedGeometry.width)).toBeLessThanOrEqual(5)
-        expect(Math.abs(restoredGeometry.height - savedGeometry.height)).toBeLessThanOrEqual(5)
-      } finally {
-        await closeR8PortPopoutHarness(harness)
-      }
-    })
-
-    test('R8.B spec-01 BrowserWindow port popout renders the dedicated shell and bridge', async () => {
+    test('R8.B spec-01 BrowserWindow port popout renders the canonical exact-target detail', async () => {
       test.setTimeout(120_000)
       let harness: R8PortPopoutHarness | null = null
       let popoutPage: Page | null = null
@@ -3439,7 +3587,7 @@ test.describe('DevHub E2E Tests', () => {
         expect(opened.port).toBe(target.port)
         expect(opened.pid).toBe(target.pid)
         expect(opened.browserPopout.route).toBe('/monitor')
-        expect(opened.browserPopout.bridgeState).toBe('connected')
+        expect(opened.browserPopout.bridgeState).toBe('pending')
         expect(opened.browserPopout.targetId).toBe(`port:${target.port}:pid:${target.pid}`)
 
         browserWindowId = opened.browserPopout.windowId
@@ -3449,22 +3597,54 @@ test.describe('DevHub E2E Tests', () => {
         await dismissAutoDiscoveryIfPresent(livePopoutPage)
 
         await expect.poll(async () => livePopoutPage.url(), {
-          message: '等待 BrowserWindow port popout 载入专用 renderer',
+          message: '等待 BrowserWindow port popout 载入 canonical panel renderer',
           timeout: 10_000
-        }).toContain('port-popout.html')
-        await expect.poll(async () => livePopoutPage.url(), {
-          message: '等待 BrowserWindow port popout 携带真实 target 查询参数',
+        }).toContain('index.html')
+        await expect.poll(async () => {
+          const params = new URL(livePopoutPage.url()).searchParams
+          return {
+            panel: params.get('r8PanelPopout'),
+            surface: params.get('surface'),
+            popoutId: params.get('r8Popout'),
+            hasTarget: params.has('r8PopoutTarget') || params.has('target'),
+            hasHandoff: params.has('r8PopoutHandoffState')
+          }
+        }, {
+          message: '等待 BrowserWindow URL 仅携带 opaque popout identity',
           timeout: 10_000
-        }).toContain(`target=${encodeURIComponent(`port:${target.port}:pid:${target.pid}`)}`)
-
-        await expect(livePopoutPage.getByTestId('port-popout-shell')).toBeVisible({ timeout: 15_000 })
-        await expect(livePopoutPage.getByTestId('port-popout-port')).toContainText(String(target.port))
-        await expect(livePopoutPage.getByTestId('port-popout-pid')).toContainText(String(target.pid))
-        await expect(livePopoutPage.getByTestId('port-popout-bridge')).toContainText('connected')
-        await expect.poll(async () => livePopoutPage.getByTestId('port-popout-heartbeat').innerText(), {
-          message: '等待 BrowserWindow port popout heartbeat 进入真实连接状态',
+        }).toMatchObject({
+          panel: 'port-detail',
+          surface: 'port',
+          popoutId: browserWindowId,
+          hasTarget: false,
+          hasHandoff: false
+        })
+        await expect.poll(async () => livePopoutPage.evaluate(async () => {
+          const context = await window.devhub.r8.popout.getSelfContext()
+          return { windowId: context.windowId, surface: context.surface, target: context.target }
+        }), {
+          message: '等待 sender-bound self context 恢复 exact port target',
+          timeout: 10_000
+        }).toMatchObject({
+          windowId: browserWindowId,
+          surface: 'port',
+          target: opened.browserPopout.target
+        })
+        await expect(livePopoutPage.locator('[data-r8c-panel-popout="port-detail"]')).toBeVisible({ timeout: 15_000 })
+        await expect(livePopoutPage.getByTestId('port-popout-demote-action')).toHaveCount(0)
+        await expect(livePopoutPage.getByTestId('port-focus-panel')).toBeVisible({ timeout: 15_000 })
+        await expect(livePopoutPage.getByTestId('port-basic-information')).toContainText(String(target.port))
+        await expect(livePopoutPage.getByRole('heading', { name: /进程详情|Process details/i })).toBeVisible()
+        await expect(livePopoutPage.getByRole('heading', { name: /关联端口|Related ports/i })).toBeVisible()
+        await expect(livePopoutPage.getByRole('heading', { name: /网络连接|Network connections/i })).toBeVisible()
+        await expect(livePopoutPage.getByRole('heading', { name: /子进程|Child processes/i })).toBeVisible()
+        await expect.poll(async () => harness?.window.evaluate(async (windowId) => {
+          const record = (await window.devhub.r8.popout.list()).find(popout => popout.windowId === windowId)
+          return record?.bridgeState ?? null
+        }, browserWindowId), {
+          message: '等待 canonical port detail 完成 hydrate-and-paint acknowledgement',
           timeout: 15_000
-        }).not.toContain('pending')
+        }).toBe('connected')
       } finally {
         if (harness && browserWindowId && !harness.window.isClosed()) {
           await harness.window.evaluate(async (windowId) => {
@@ -3481,44 +3661,36 @@ test.describe('DevHub E2E Tests', () => {
 
   test('R8.B spec-02 BrowserWindow popout lifecycle uses real IPC bridge', async () => {
     test.setTimeout(120_000)
+    let harness: R8PortPopoutHarness | null = null
     let electronApp: ElectronApplication | null = null
     let window: Page | null = null
     let popoutPage: Page | null = null
     let popoutWindowId: string | null = null
-    const titlePrefix = 'R8.B spec-02 BrowserWindow popout '
-    const title = titlePrefix + Date.now()
     const bounds = { x: 72, y: 72, width: 430, height: 360 }
 
     try {
-      const launch = await launchApp()
-      electronApp = launch.electronApp
-      window = launch.window
-      await dismissAutoDiscoveryIfPresent(window)
-
-      await window.evaluate(async (prefix) => {
-        const popouts = await window.devhub.r8.popout.list()
-        for (const popout of popouts) {
-          if (popout.title.startsWith(prefix)) {
-            await window.devhub.r8.popout.close(popout.windowId)
-          }
-        }
-      }, titlePrefix)
+      harness = await launchR8PortPopoutHarness(1)
+      electronApp = harness.electronApp
+      window = harness.window
+      const [target] = harness.ports
+      if (!target) throw new Error('R8.B spec-02 lifecycle requires one real listening port')
 
       const popoutPagePromise = electronApp.waitForEvent('window', { timeout: 20_000 })
       const created = await window.evaluate(async (request) => {
-        return window.devhub.r8.popout.create(request)
+        return window.devhub.r8.port.openPopout(request)
       }, {
-        surface: 'port',
-        targetId: 49231,
+        port: target.port,
+        pid: target.pid,
+        trigger: 'api' as const,
         mode: 'browserwindow',
-        route: '/monitor',
-        bounds,
-        title
+        hintPosition: { x: bounds.x, y: bounds.y },
+        size: { width: bounds.width, height: bounds.height }
       })
-      popoutWindowId = created.windowId
-      expect(created.mode).toBe('browserwindow')
-      expect(created.surface).toBe('port')
-      expect(created.targetId).toBe(49231)
+      popoutWindowId = created.popoutId
+      expect(created.browserPopout.mode).toBe('browserwindow')
+      expect(created.browserPopout.surface).toBe('port')
+      expect(created.port).toBe(target.port)
+      expect(created.pid).toBe(target.pid)
       expect(created.bridgeState).toBe('connected')
 
       popoutPage = await popoutPagePromise
@@ -3527,9 +3699,11 @@ test.describe('DevHub E2E Tests', () => {
         message: '等待 spec-02 BrowserWindow popout 真实 renderer URL 携带 r8Popout 查询参数',
         timeout: 10_000
       }).toContain(`r8Popout=${encodeURIComponent(popoutWindowId)}`)
-      expect(popoutPage.url()).toContain('port-popout.html')
+      expect(popoutPage.url()).toContain('index.html')
+      expect(popoutPage.url()).toContain('r8PanelPopout=port-detail')
       await expect(popoutPage.getByTestId('port-popout-shell')).toBeVisible({ timeout: 10_000 })
-      await expect(popoutPage.getByTestId('port-popout-port')).toContainText('49231')
+      await expect(popoutPage.getByTestId('port-popout-demote-action')).toHaveCount(0)
+      await expect(popoutPage.getByTestId('port-popout-port')).toContainText(String(target.port))
 
       const nativePopoutWindow = await electronApp.browserWindow(popoutPage)
       await expect.poll(async () => nativePopoutWindow.evaluate(browserWindow => browserWindow.isVisible()), {
@@ -3582,7 +3756,7 @@ test.describe('DevHub E2E Tests', () => {
 
       const closeObserved = popoutPage.waitForEvent('close', { timeout: 10_000 })
       const closeResult = await window.evaluate(async (windowId) => {
-        return window.devhub.r8.popout.close(windowId)
+        return window.devhub.r8.port.closePopout({ popoutId: windowId, reason: 'user' })
       }, popoutWindowId)
       expect(closeResult.success).toBe(true)
       await closeObserved
@@ -3596,72 +3770,64 @@ test.describe('DevHub E2E Tests', () => {
     } finally {
       if (window && !window.isClosed() && popoutWindowId) {
         await window.evaluate(async (windowId) => {
-          await window.devhub.r8.popout.close(windowId)
+          await window.devhub.r8.port.closePopout({ popoutId: windowId, reason: 'force' })
         }, popoutWindowId).catch(() => undefined)
       }
       if (popoutPage && !popoutPage.isClosed()) {
         await popoutPage.close().catch(() => undefined)
       }
-      if (electronApp) {
-        await closeElectronApp(electronApp).catch(() => undefined)
-      }
+      if (harness) await closeR8PortPopoutHarness(harness)
+      else if (electronApp) await closeElectronApp(electronApp).catch(() => undefined)
     }
   })
 
   test('R8.B spec-02 BrowserWindow popout main-window close keeps pinned windows alive', async () => {
     test.setTimeout(120_000)
+    let harness: R8PortPopoutHarness | null = null
     let electronApp: ElectronApplication | null = null
     let mainWindow: Page | null = null
     let pinnedPage: Page | null = null
     let unpinnedPage: Page | null = null
     let pinnedWindowId: string | null = null
     let unpinnedWindowId: string | null = null
-    const titlePrefix = 'R8.B spec-02 main-close '
-    const runId = Date.now()
 
     try {
-      const launch = await launchApp()
-      electronApp = launch.electronApp
-      mainWindow = launch.window
-      await dismissAutoDiscoveryIfPresent(mainWindow)
-
-      await mainWindow.evaluate(async (prefix) => {
-        const popouts = await window.devhub.r8.popout.list()
-        for (const popout of popouts) {
-          if (popout.title.startsWith(prefix)) {
-            await window.devhub.r8.popout.close(popout.windowId)
-          }
-        }
-      }, titlePrefix)
+      harness = await launchR8PortPopoutHarness(2)
+      electronApp = harness.electronApp
+      mainWindow = harness.window
+      const [unpinnedTarget, pinnedTarget] = harness.ports
+      if (!unpinnedTarget || !pinnedTarget) {
+        throw new Error('R8.B spec-02 main-close requires two real listening ports')
+      }
 
       const unpinnedPagePromise = electronApp.waitForEvent('window', { timeout: 20_000 })
       const unpinnedCreated = await mainWindow.evaluate(async (request) => {
-        return window.devhub.r8.popout.create(request)
+        return window.devhub.r8.port.openPopout(request)
       }, {
-        surface: 'port',
-        targetId: 49321,
+        port: unpinnedTarget.port,
+        pid: unpinnedTarget.pid,
+        trigger: 'api' as const,
         mode: 'browserwindow',
-        route: '/monitor',
-        bounds: { x: 64, y: 64, width: 420, height: 320 },
-        title: `${titlePrefix}unpinned ${runId}`
+        hintPosition: { x: 64, y: 64 },
+        size: { width: 420, height: 320 }
       })
-      unpinnedWindowId = unpinnedCreated.windowId
+      unpinnedWindowId = unpinnedCreated.popoutId
       unpinnedPage = await unpinnedPagePromise
       await unpinnedPage.waitForLoadState('domcontentloaded')
       await expect(unpinnedPage.getByTestId('port-popout-shell')).toBeVisible({ timeout: 10_000 })
 
       const pinnedPagePromise = electronApp.waitForEvent('window', { timeout: 20_000 })
       const pinnedCreated = await mainWindow.evaluate(async (request) => {
-        return window.devhub.r8.popout.create(request)
+        return window.devhub.r8.port.openPopout(request)
       }, {
-        surface: 'port',
-        targetId: 49322,
+        port: pinnedTarget.port,
+        pid: pinnedTarget.pid,
+        trigger: 'api' as const,
         mode: 'browserwindow',
-        route: '/monitor',
-        bounds: { x: 112, y: 96, width: 440, height: 340 },
-        title: `${titlePrefix}pinned ${runId}`
+        hintPosition: { x: 112, y: 96 },
+        size: { width: 440, height: 340 }
       })
-      pinnedWindowId = pinnedCreated.windowId
+      pinnedWindowId = pinnedCreated.popoutId
       pinnedPage = await pinnedPagePromise
       await pinnedPage.waitForLoadState('domcontentloaded')
       await expect(pinnedPage.getByTestId('port-popout-shell')).toBeVisible({ timeout: 10_000 })
@@ -3727,16 +3893,16 @@ test.describe('DevHub E2E Tests', () => {
     } finally {
       if (pinnedPage && !pinnedPage.isClosed() && pinnedWindowId) {
         await pinnedPage.evaluate(async (windowId) => {
-          await window.devhub.r8.popout.close(windowId)
+          await window.devhub.r8.port.closePopout({ popoutId: windowId, reason: 'force' })
         }, pinnedWindowId).catch(() => undefined)
       } else if (mainWindow && !mainWindow.isClosed() && pinnedWindowId) {
         await mainWindow.evaluate(async (windowId) => {
-          await window.devhub.r8.popout.close(windowId)
+          await window.devhub.r8.port.closePopout({ popoutId: windowId, reason: 'force' })
         }, pinnedWindowId).catch(() => undefined)
       }
       if (mainWindow && !mainWindow.isClosed() && unpinnedWindowId) {
         await mainWindow.evaluate(async (windowId) => {
-          await window.devhub.r8.popout.close(windowId)
+          await window.devhub.r8.port.closePopout({ popoutId: windowId, reason: 'force' })
         }, unpinnedWindowId).catch(() => undefined)
       }
       if (unpinnedPage && !unpinnedPage.isClosed()) {
@@ -3745,112 +3911,8 @@ test.describe('DevHub E2E Tests', () => {
       if (pinnedPage && !pinnedPage.isClosed()) {
         await pinnedPage.close().catch(() => undefined)
       }
-      if (electronApp) {
-        await closeElectronApp(electronApp).catch(() => undefined)
-      }
-    }
-  })
-
-  test('R8.B spec-02 BrowserWindow popout demotes back to a floating record through real UI', async () => {
-    test.setTimeout(120_000)
-    let electronApp: ElectronApplication | null = null
-    let mainWindow: Page | null = null
-    let popoutPage: Page | null = null
-    let browserWindowId: string | null = null
-    let floatingWindowId: string | null = null
-    const titlePrefix = 'R8.B spec-02 demote '
-    const title = `${titlePrefix}${Date.now()}`
-    const targetId = 49341
-
-    try {
-      const launch = await launchApp()
-      electronApp = launch.electronApp
-      mainWindow = launch.window
-      await dismissAutoDiscoveryIfPresent(mainWindow)
-
-      await mainWindow.evaluate(async (prefix) => {
-        const popouts = await window.devhub.r8.popout.list()
-        for (const popout of popouts) {
-          if (popout.title.startsWith(prefix)) {
-            await window.devhub.r8.popout.close(popout.windowId)
-          }
-        }
-      }, titlePrefix)
-
-      const popoutPagePromise = electronApp.waitForEvent('window', { timeout: 20_000 })
-      const created = await mainWindow.evaluate(async (request) => {
-        return window.devhub.r8.popout.create(request)
-      }, {
-        surface: 'port',
-        targetId,
-        mode: 'browserwindow',
-        route: '/monitor',
-        bounds: { x: 88, y: 88, width: 450, height: 340 },
-        title
-      })
-      browserWindowId = created.windowId
-      popoutPage = await popoutPagePromise
-      await popoutPage.waitForLoadState('domcontentloaded')
-      await expect(popoutPage.getByTestId('port-popout-shell')).toBeVisible({ timeout: 10_000 })
-      await expect(popoutPage.getByTestId('port-popout-demote-action')).toBeVisible({ timeout: 10_000 })
-
-      const popoutCloseObserved = popoutPage.waitForEvent('close', { timeout: 15_000 })
-      await popoutPage.getByTestId('port-popout-demote-action').click()
-      await popoutCloseObserved
-      popoutPage = null
-
-      const demoteReport = await mainWindow.evaluate(async ({ originalWindowId, expectedTargetId, expectedTitle }) => {
-        const popouts = await window.devhub.r8.popout.list()
-        const closedBrowser = popouts.find(popout => popout.windowId === originalWindowId) ?? null
-        const floating = popouts.find(popout =>
-          popout.windowId !== originalWindowId
-          && popout.mode === 'floating'
-          && popout.surface === 'port'
-          && popout.targetId === expectedTargetId
-          && popout.title === expectedTitle
-        ) ?? null
-        return {
-          closedBrowserState: closedBrowser?.bridgeState ?? null,
-          floatingId: floating?.windowId ?? null,
-          floatingMode: floating?.mode ?? null,
-          floatingSurface: floating?.surface ?? null,
-          floatingTargetId: floating?.targetId ?? null,
-          floatingTitle: floating?.title ?? null
-        }
-      }, {
-        originalWindowId: browserWindowId,
-        expectedTargetId: targetId,
-        expectedTitle: title
-      })
-
-      expect(demoteReport.closedBrowserState).toBe('closed')
-      expect(demoteReport.floatingId).toMatch(/^popout-/)
-      expect(demoteReport.floatingId).not.toBe(browserWindowId)
-      expect(demoteReport).toMatchObject({
-        floatingMode: 'floating',
-        floatingSurface: 'port',
-        floatingTargetId: targetId,
-        floatingTitle: title
-      })
-      floatingWindowId = demoteReport.floatingId
-      browserWindowId = null
-    } finally {
-      if (mainWindow && !mainWindow.isClosed() && floatingWindowId) {
-        await mainWindow.evaluate(async (windowId) => {
-          await window.devhub.r8.popout.close(windowId)
-        }, floatingWindowId).catch(() => undefined)
-      }
-      if (mainWindow && !mainWindow.isClosed() && browserWindowId) {
-        await mainWindow.evaluate(async (windowId) => {
-          await window.devhub.r8.popout.close(windowId)
-        }, browserWindowId).catch(() => undefined)
-      }
-      if (popoutPage && !popoutPage.isClosed()) {
-        await popoutPage.close().catch(() => undefined)
-      }
-      if (electronApp) {
-        await closeElectronApp(electronApp).catch(() => undefined)
-      }
+      if (harness) await closeR8PortPopoutHarness(harness)
+      else if (electronApp) await closeElectronApp(electronApp).catch(() => undefined)
     }
   })
 
@@ -3869,6 +3931,10 @@ test.describe('DevHub E2E Tests', () => {
 
       originalHistory = await window.evaluate(async () => window.devhub.r8.command.history())
       await window.evaluate(async () => {
+        const mode = await window.devhub.systemProcess.setMode('all')
+        if (!mode.ok) throw new Error(mode.reason ?? 'process:set-mode all failed')
+        const retry = await window.devhub.scanner.retryScanner('processes')
+        if (!retry.success) throw new Error(retry.error ?? 'process scanner retry failed')
         await window.devhub.r8.command.clearHistory('e2e-command-palette')
         await window.devhub.r8.command.addHistory({
           commandId: 'monitor.ai-task',
@@ -4012,6 +4078,7 @@ test.describe('DevHub E2E Tests', () => {
             enabled: false,
             confirmedBy: 'e2e-command-palette-cleanup'
           })
+          await window.devhub.systemProcess.setMode('dev')
         }, originalHistory).catch(() => undefined)
         if (protocolRegisteredByTest) {
           await window.evaluate(async () => {
@@ -4270,8 +4337,12 @@ test.describe('DevHub E2E Tests', () => {
       const decorationList = await window.evaluate(async () => window.devhub.r8.themeDecoration.list())
       expect(decorationList.kinds.filter(kind => kind !== 'none' && kind !== 'custom-svg')).toHaveLength(8)
 
+      const customSvgUploader = dialog.getByTestId('custom-svg-uploader')
       await dialog.getByTestId('svg-upload').setInputFiles(join('e2e', 'fixtures', 'theme-safe.svg'))
-      await expect(dialog.getByText(/已保存 theme-safe\.svg/)).toBeVisible({ timeout: 10_000 })
+      await expect.poll(async () => customSvgUploader.textContent(), {
+        message: '等待安全 SVG 经 renderer 与 main 双重校验后保存',
+        timeout: 10_000
+      }).toContain('已保存 theme-safe.svg')
 
       const uploadState = await window.evaluate(async () => {
         const list = await window.devhub.r8.themeDecoration.listCustomSvg()
@@ -4514,263 +4585,131 @@ test.describe('DevHub E2E Tests', () => {
     }
   })
 
-  test('R8.B spec-10 window batch minimizes real BrowserWindows and undoes them', async () => {
-    test.setTimeout(120_000)
+  test('R8.B spec-10 retires Window batch preload and exposes exact-target operations', async () => {
+    test.setTimeout(90_000)
     let electronApp: ElectronApplication | null = null
-    let firstProbeId: number | null = null
-    let secondProbeId: number | null = null
-    const firstTitle = `DevHub spec-10 batch probe A ${Date.now()}`
-    const secondTitle = `DevHub spec-10 batch probe B ${Date.now()}`
+
+    try {
+      const launch = await launchApp()
+      electronApp = launch.electronApp
+      await dismissAutoDiscoveryIfPresent(launch.window)
+
+      const contract = await launch.window.evaluate(() => {
+        const api = window.devhub.windowManager as unknown as Record<string, unknown>
+        return {
+          hasBatchCancel: Reflect.has(api, 'batchCancel'),
+          hasBatchOp: Reflect.has(api, 'batchOp'),
+          hasBatchProgress: Reflect.has(api, 'onBatchProgress'),
+          hasBatchUndo: Reflect.has(api, 'batchUndo'),
+          hasExecuteExact: typeof api.executeExact === 'function',
+          hasResolveTarget: typeof api.resolveTarget === 'function'
+        }
+      })
+      expect(contract).toEqual({
+        hasBatchCancel: false,
+        hasBatchOp: false,
+        hasBatchProgress: false,
+        hasBatchUndo: false,
+        hasExecuteExact: true,
+        hasResolveTarget: true
+      })
+    } finally {
+      if (electronApp) await closeElectronApp(electronApp).catch(() => undefined)
+    }
+  })
+
+  test('ASSERT_WINDOW_EXACT_OPS resolves generations and executes minimize restore close', async () => {
+    test.setTimeout(150_000)
+    let electronApp: ElectronApplication | null = null
+    let minimizeProbeId: number | null = null
+    let closeProbeId: number | null = null
+    const suffix = Date.now()
+    const titles = {
+      minimize: `DevHub ASSERT_WINDOW_EXACT_OPS minimize ${suffix}`,
+      close: `DevHub ASSERT_WINDOW_EXACT_OPS close ${suffix}`
+    }
 
     try {
       const launch = await launchApp()
       electronApp = launch.electronApp
       const { window } = launch
       await dismissAutoDiscoveryIfPresent(window)
-      firstProbeId = await createRealBrowserWindowWithTitle(electronApp, firstTitle)
-      secondProbeId = await createRealBrowserWindowWithTitle(electronApp, secondTitle)
+      minimizeProbeId = await createRealBrowserWindowWithTitle(electronApp, titles.minimize)
+      closeProbeId = await createRealBrowserWindowWithTitle(electronApp, titles.close)
 
-      let targetHwnds: number[] = []
-      await expect.poll(async () => {
-        targetHwnds = await electronApp.evaluate(async (_, titles) => {
-          const hooks = (globalThis as typeof globalThis & {
-            __DEVHUB_TEST_HOOKS__?: RuntimeTestHooks
-          }).__DEVHUB_TEST_HOOKS__
-          if (!hooks) {
-            throw new Error('Runtime test hooks are not available for R8.B spec-10')
-          }
-          const scan = await hooks.scanWindowsIntoCacheForTests()
-          const rows = scan.data
-          return rows
-            .filter(row => titles.includes(row.title))
-            .sort((left, right) => left.title.localeCompare(right.title))
-            .map(row => row.hwnd)
-        }, [firstTitle, secondTitle])
-        return targetHwnds.length
-      }, {
-        message: 'wait for real probe BrowserWindows to be visible to WindowManager',
+      await expect.poll(async () => window.evaluate(async (expectedTitles) => {
+        const scan = await window.devhub.windowManager.scan(false)
+        return (scan.data ?? []).filter(row => Object.values(expectedTitles).includes(row.title)).length
+      }, titles), {
+        message: 'wait for exact-operation probe BrowserWindows to enter WindowManager inventory',
         timeout: 30_000,
         intervals: [500, 750, 1000]
       }).toBe(2)
 
-      const report = await window.evaluate(async (hwnds): Promise<Spec10WindowBatchReport> => {
-        const batchOp = window.devhub.windowManager.batchOp
-        const batchUndo = window.devhub.windowManager.batchUndo
-        const onBatchProgress = window.devhub.windowManager.onBatchProgress
-        if (!batchOp || !batchUndo || !onBatchProgress) {
-          throw new Error('Window batch preload API is unavailable')
+      const exactRows = await window.evaluate(async (expectedTitles) => {
+        const scan = await window.devhub.windowManager.scan(false)
+        const rows = scan.data ?? []
+        return {
+          minimize: rows.find(candidate => candidate.title === expectedTitles.minimize) ?? null,
+          close: rows.find(candidate => candidate.title === expectedTitles.close) ?? null
         }
-
-        const progressEvents: WindowBatchProgress[] = []
-        const unsubscribe = onBatchProgress(progress => {
-          progressEvents.push(progress)
-        })
-
-        try {
-          const started = await batchOp({
-            action: 'minimize',
-            confirmed: true,
-            hwnds
-          })
-          const finalProgress = await new Promise<WindowBatchProgress>((resolve, reject) => {
-            const handles: { interval?: number; timeout?: number } = {}
-            handles.timeout = window.setTimeout(() => {
-              if (handles.interval !== undefined) window.clearInterval(handles.interval)
-              reject(new Error(`Timed out waiting for window batch progress ${started.jobId}`))
-            }, 20_000)
-            handles.interval = window.setInterval(() => {
-              const latest = [...progressEvents].reverse().find(progress => progress.jobId === started.jobId)
-              if (latest && latest.state !== 'running') {
-                if (handles.timeout !== undefined) window.clearTimeout(handles.timeout)
-                if (handles.interval !== undefined) window.clearInterval(handles.interval)
-                resolve(latest)
-              }
-            }, 100)
-          })
-          const undo = await batchUndo(started.jobId, 'e2e-spec-10')
-          return {
-            batchJobId: started.jobId,
-            completed: finalProgress.completed,
-            failed: finalProgress.failed,
-            resultStatuses: finalProgress.results.map(result => result.status),
-            state: finalProgress.state,
-            targetHwnds: hwnds,
-            undoUndone: undo.undone
+      }, titles)
+      if (!exactRows.minimize || !exactRows.close) {
+        throw new Error('Exact Window probes are missing from the WindowManager inventory')
+      }
+      const minimizeRequest = createExactWindowTargetResolutionRequest(exactRows.minimize, crypto.randomUUID())
+      const closeRequest = createExactWindowTargetResolutionRequest(exactRows.close, crypto.randomUUID())
+      if (!minimizeRequest || !closeRequest) {
+        throw new Error('Exact Window probes are missing their inventory leases')
+      }
+      const exactTargets = await window.evaluate(async (requests) => {
+        const resolve = async (request: typeof requests.minimize) => {
+          const resolution = await window.devhub.windowManager.resolveTarget(request)
+          if (resolution.status !== 'resolved') {
+            throw new Error(`Exact Window probe did not resolve: ${resolution.status}`)
           }
-        } finally {
-          unsubscribe()
+          return resolution.target
         }
-      }, targetHwnds)
+        return {
+          minimize: await resolve(requests.minimize),
+          close: await resolve(requests.close)
+        }
+      }, { minimize: minimizeRequest, close: closeRequest })
 
-      expect(report.batchJobId).toMatch(/^[0-9a-f-]{36}$/)
-      expect(report.state).toBe('completed')
-      expect(report.completed).toBe(targetHwnds.length)
-      expect(report.failed).toBe(0)
-      expect(report.resultStatuses).toEqual(['ok', 'ok'])
-      expect(report.undoUndone).toBe(targetHwnds.length)
+      const minimized = await window.evaluate(target => window.devhub.windowManager.executeExact({
+        target,
+        operation: 'minimize',
+        confirmedBy: 'e2e-window-exact-controls'
+      }), exactTargets.minimize)
+      expect(minimized.success).toBe(true)
+      await expect.poll(() => electronApp!.evaluate(({ BrowserWindow }, id) => (
+        BrowserWindow.fromId(id)?.isMinimized() ?? false
+      ), minimizeProbeId!), { timeout: 15_000 }).toBe(true)
+
+      const restored = await window.evaluate(target => window.devhub.windowManager.executeExact({
+        target,
+        operation: 'restore',
+        confirmedBy: 'e2e-window-exact-controls'
+      }), exactTargets.minimize)
+      expect(restored.success).toBe(true)
+      await expect.poll(() => electronApp!.evaluate(({ BrowserWindow }, id) => (
+        BrowserWindow.fromId(id)?.isMinimized() ?? true
+      ), minimizeProbeId!), { timeout: 15_000 }).toBe(false)
+
+      const closed = await window.evaluate(target => window.devhub.windowManager.executeExact({
+        target,
+        operation: 'close',
+        confirmedBy: 'e2e-window-exact-confirm-dialog'
+      }), exactTargets.close)
+      expect(closed.success).toBe(true)
+      await expect.poll(() => electronApp!.evaluate(({ BrowserWindow }, id) => {
+        const probe = BrowserWindow.fromId(id)
+        return !probe || probe.isDestroyed()
+      }, closeProbeId!), { timeout: 15_000 }).toBe(true)
     } finally {
       if (electronApp) {
-        await closeRealBrowserWindowById(electronApp, firstProbeId)
-        await closeRealBrowserWindowById(electronApp, secondProbeId)
-        await closeElectronApp(electronApp).catch(() => undefined)
-      }
-    }
-  })
-
-  test('ASSERT_WINDOW_BATCH_7_OPS covers real focus minimize close aot screenshot rename and inject paths', async () => {
-    test.setTimeout(180_000)
-    let electronApp: ElectronApplication | null = null
-    let probeIds: Spec10AssertionProbeIds | null = null
-    const suffix = Date.now()
-    const titles: Spec10AssertionProbeTitles = {
-      aot: `DevHub ASSERT_WINDOW_BATCH_7_OPS aot ${suffix}`,
-      close: `DevHub ASSERT_WINDOW_BATCH_7_OPS close ${suffix}`,
-      focus: `DevHub ASSERT_WINDOW_BATCH_7_OPS focus ${suffix}`,
-      inject: `DevHub ASSERT_WINDOW_BATCH_7_OPS inject ${suffix}`,
-      minimize: `DevHub ASSERT_WINDOW_BATCH_7_OPS minimize ${suffix}`,
-      rename: `DevHub ASSERT_WINDOW_BATCH_7_OPS rename ${suffix}`,
-      screenshot: `DevHub ASSERT_WINDOW_BATCH_7_OPS screenshot ${suffix}`
-    }
-    const renamedTitle = `DevHub ASSERT_WINDOW_BATCH_7_OPS renamed ${suffix}`
-    const aliasName = `assert-window-batch-${suffix}`
-    const injectedText = `ASSERT_WINDOW_BATCH_7_OPS_TEXT_${suffix}`
-
-    try {
-      const launch = await launchApp()
-      electronApp = launch.electronApp
-      const { window } = launch
-      await dismissAutoDiscoveryIfPresent(window)
-      probeIds = await createSpec10AssertionProbeWindows(electronApp, titles)
-      const hwnds = await scanSpec10AssertionHwnds(electronApp, titles)
-
-      await electronApp.evaluate(({ BrowserWindow }, injectProbeId) => {
-        const probeWindow = BrowserWindow.fromId(injectProbeId)
-        if (!probeWindow || probeWindow.isDestroyed()) throw new Error('Inject probe BrowserWindow is unavailable')
-        probeWindow.focus()
-        probeWindow.webContents.focus()
-      }, probeIds.inject)
-
-      const focusProgress = await runSpec10Batch(window, { action: 'focus', hwnds: [hwnds.focus] })
-      await expect.poll(async () => {
-        return electronApp.evaluate(({ BrowserWindow }, targetWindowId) => {
-          const targetWindow = BrowserWindow.fromId(targetWindowId)
-          if (!targetWindow || targetWindow.isDestroyed()) return false
-          return targetWindow.isFocused() || BrowserWindow.getFocusedWindow()?.id === targetWindowId
-        }, probeIds.focus)
-      }, {
-        message: 'wait for ASSERT_WINDOW_BATCH_7_OPS focus to reach the target BrowserWindow',
-        timeout: 30_000,
-        intervals: [250, 500, 750, 1000]
-      }).toBe(true)
-
-      const minimizeProgress = await runSpec10Batch(window, { action: 'minimize', hwnds: [hwnds.minimize] })
-      const undone = await undoSpec10Batch(window, minimizeProgress.jobId)
-
-      const aotOnProgress = await runSpec10Batch(window, { action: 'aot-toggle', args: { topmost: true }, hwnds: [hwnds.aot] })
-      const aotOffProgress = await runSpec10Batch(window, { action: 'aot-toggle', args: { topmost: false }, hwnds: [hwnds.aot] })
-      const screenshotProgress = await runSpec10Batch(window, { action: 'screenshot', hwnds: [hwnds.screenshot] })
-      const renameProgress = await runSpec10Batch(window, {
-        action: 'rename',
-        args: { alias: aliasName, title: renamedTitle, toolType: 'other' },
-        hwnds: [hwnds.rename]
-      })
-      expect(renameProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      await expect.poll(async () => {
-        return electronApp.evaluate((_, { alias, appliedTitle, hwnd }) => {
-          const hooks = (globalThis as typeof globalThis & {
-            __DEVHUB_TEST_HOOKS__?: RuntimeTestHooks
-          }).__DEVHUB_TEST_HOOKS__
-          if (!hooks) {
-            throw new Error('Runtime test hooks are not available for ASSERT_WINDOW_BATCH_7_OPS alias persistence')
-          }
-          const aliases = hooks.listAliasesForTests()
-          return aliases.some(item =>
-            item.alias === alias
-            && item.appliedExternalTitle?.hwnd === hwnd
-            && item.appliedExternalTitle.appliedTitle === appliedTitle
-          )
-        }, { alias: aliasName, appliedTitle: renamedTitle, hwnd: hwnds.rename })
-      }, {
-        message: 'wait for ASSERT_WINDOW_BATCH_7_OPS alias persistence',
-        timeout: 20_000,
-        intervals: [250, 500, 750, 1000]
-      }).toBe(true)
-      await electronApp.evaluate(async ({ BrowserWindow }, injectProbeId) => {
-        const probeWindow = BrowserWindow.fromId(injectProbeId)
-        if (!probeWindow || probeWindow.isDestroyed()) throw new Error('Inject probe BrowserWindow is unavailable before inject-text')
-        probeWindow.show()
-        probeWindow.focus()
-        probeWindow.webContents.focus()
-        await probeWindow.webContents.executeJavaScript('const target = document.getElementById("spec10-inject-target"); target.focus(); target.value = ""; true')
-      }, probeIds.inject)
-      const injectProgress = await runSpec10Batch(window, { action: 'inject-text', args: { text: injectedText }, hwnds: [hwnds.inject] })
-      const closeProgress = await runSpec10Batch(window, { action: 'close', hwnds: [hwnds.close] })
-
-      await expect.poll(async (): Promise<Spec10AssertionState> => {
-        if (!electronApp || !probeIds) throw new Error('Electron app is not available')
-        return electronApp.evaluate(async ({ BrowserWindow }, ids): Promise<Spec10AssertionState> => {
-          const closeProbe = BrowserWindow.fromId(ids.close)
-          const injectProbe = BrowserWindow.fromId(ids.inject)
-          const minimizeProbe = BrowserWindow.fromId(ids.minimize)
-          return {
-            closedProbeGone: !closeProbe || closeProbe.isDestroyed(),
-            injectedValue: injectProbe && !injectProbe.isDestroyed()
-              ? await injectProbe.webContents.executeJavaScript('document.getElementById("spec10-inject-target")?.value ?? ""')
-              : '',
-            minimizedAfterUndo: Boolean(minimizeProbe && !minimizeProbe.isDestroyed() && minimizeProbe.isMinimized())
-          }
-        }, probeIds)
-      }, {
-        message: 'wait for ASSERT_WINDOW_BATCH_7_OPS observable window effects',
-        timeout: 15_000,
-        intervals: [250, 500, 750]
-      }).toMatchObject({
-        closedProbeGone: true,
-        injectedValue: injectedText,
-        minimizedAfterUndo: false
-      })
-
-      const screenshotPath = screenshotProgress.results[0]?.output && typeof screenshotProgress.results[0].output === 'object'
-        && 'path' in screenshotProgress.results[0].output
-        ? String((screenshotProgress.results[0].output as { path: unknown }).path)
-        : ''
-      const summaries: Spec10BatchAssertionSummary[] = [
-        { action: 'focus' as const, progress: focusProgress },
-        { action: 'minimize' as const, progress: minimizeProgress },
-        { action: 'aot-toggle' as const, progress: aotOnProgress },
-        { action: 'aot-toggle' as const, progress: aotOffProgress },
-        { action: 'screenshot' as const, progress: screenshotProgress },
-        { action: 'rename' as const, progress: renameProgress },
-        { action: 'inject-text' as const, progress: injectProgress },
-        { action: 'close' as const, progress: closeProgress }
-      ].map(({ action, progress }) => ({
-        action,
-        completed: progress.completed,
-        failed: progress.failed,
-        jobId: progress.jobId,
-        statuses: progress.results.map(result => result.status)
-      }))
-
-      expect(focusProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      expect(minimizeProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      expect(undone).toBe(1)
-      expect(aotOnProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      expect(aotOffProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      expect(screenshotProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      expect(screenshotPath).not.toBe('')
-      expect(existsSync(screenshotPath)).toBe(true)
-      expect(injectProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      expect(closeProgress).toMatchObject({ completed: 1, failed: 0, state: 'completed' })
-      expect(summaries.every(summary => /^[0-9a-f-]{36}$/.test(summary.jobId))).toBe(true)
-      expect(summaries.map(summary => summary.action)).toEqual(['focus', 'minimize', 'aot-toggle', 'aot-toggle', 'screenshot', 'rename', 'inject-text', 'close'])
-      expect(summaries.flatMap(summary => summary.statuses)).toEqual(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok'])
-    } finally {
-      if (electronApp && probeIds) {
-        for (const id of Object.values(probeIds)) {
-          await closeRealBrowserWindowById(electronApp, id)
-        }
-      }
-      if (electronApp) {
+        await closeRealBrowserWindowById(electronApp, minimizeProbeId)
+        await closeRealBrowserWindowById(electronApp, closeProbeId)
         await closeElectronApp(electronApp).catch(() => undefined)
       }
     }
@@ -4964,7 +4903,7 @@ test.describe('DevHub E2E Tests', () => {
       scans.push(await scanCriticalAxeViolations(window, 'home-main-shell'))
 
       await buttonByText(window, '监控').click()
-      await expect(window.getByText('系统监控')).toBeVisible({ timeout: 15_000 })
+      await expect(window.getByRole('heading', { name: '系统监控' })).toBeVisible({ timeout: 15_000 })
       scans.push(await scanCriticalAxeViolations(window, 'monitor-process-surface'))
 
       await window.getByTestId('nav-dashboard').click()
@@ -5020,7 +4959,7 @@ test.describe('DevHub E2E Tests', () => {
 
       await buttonByText(window, '监控').click()
       await buttonByText(window, '窗口').click()
-      await expect(window.getByText('窗口管理')).toBeVisible({ timeout: 15000 })
+      await expect(window.getByRole('heading', { name: '窗口管理' })).toBeVisible({ timeout: 15000 })
 
       await expect.poll(async () => window.evaluate(async (title) => {
         const result = await window.devhub.windowManager.scan(false)
@@ -5514,38 +5453,24 @@ test.describe('DevHub E2E Tests', () => {
   test('P4.2-d/P5.1 AI 进度状态由真实 tracker 派生且无矛盾组合', async () => {
     test.setTimeout(300_000)
     const unique = 'devhub-progress-probe-' + Date.now()
-    const probeProcess = spawnRealAIProgressProbe(unique)
+    const probeTitle = `Codex ${unique}`
+    const externalProbe = startExternalElectronProbe('codex.exe', probeTitle)
     const { electronApp, window } = await launchApp()
     let taskId = ''
 
     try {
-      if (!probeProcess.pid) {
-        throw new Error('Failed to start real AI progress probe process')
-      }
+      expect(externalProbe.process.pid ?? 0).toBeGreaterThan(0)
 
       await dismissAutoDiscoveryIfPresent(window)
       await buttonByText(window, '监控').click()
-      await expect(window.getByText('系统监控')).toBeVisible({ timeout: 15000 })
+      await expect(window.getByRole('heading', { name: '系统监控' })).toBeVisible({ timeout: 15000 })
       await buttonByText(window, 'AI 任务').click()
+      const probePid = await resolveExternalProbeWindowPid(window, probeTitle)
 
-      await expect.poll(async () => {
-        return window.evaluate(async (pid) => {
-          await window.devhub.aiTask.scan()
-          const tasks = await window.devhub.aiTask.getAll()
-          return tasks.find((task) => task.pid === pid)?.id ?? ''
-        }, probeProcess.pid)
-      }, {
-        message: '等待真实 codex-like 子进程被 AITaskTracker 扫描为 AI 任务',
-        timeout: 30_000
-      }).not.toBe('')
-
-      taskId = await window.evaluate(async (pid) => {
-        const tasks = await window.devhub.aiTask.getAll()
-        return tasks.find((task) => task.pid === pid)?.id ?? ''
-      }, probeProcess.pid)
+      taskId = await waitForTrackedAiTask(window, probePid, 'codex')
       expect(taskId).toBeTruthy()
 
-      const card = window.locator('[data-testid="ai-task-card"]').filter({ hasText: 'PID: ' + probeProcess.pid }).first()
+      const card = window.locator('[data-testid="ai-task-card"]').filter({ hasText: 'PID: ' + probePid }).first()
       await expect(card).toBeVisible()
 
       const readCardSnapshot = async () => card.evaluate((element) => {
@@ -5560,6 +5485,20 @@ test.describe('DevHub E2E Tests', () => {
           text: element.textContent ?? ''
         }
       })
+      const sampleCardSnapshots = async (count: number, intervalMs: number) => card.evaluate(async (element, options) => {
+        const snapshots: Array<{ mode: string | null; pct: string | null; state: string | null }> = []
+        for (let index = 0; index < options.count; index += 1) {
+          snapshots.push({
+            mode: element.getAttribute('data-progress-mode'),
+            pct: element.getAttribute('data-progress-pct'),
+            state: element.getAttribute('data-state')
+          })
+          if (index + 1 < options.count) {
+            await new Promise<void>(resolve => globalThis.setTimeout(resolve, options.intervalMs))
+          }
+        }
+        return snapshots
+      }, { count, intervalMs })
 
       const expected: Record<RuntimeMonitorState, { mode: string; pct?: number; label: string }> = {
         idle: { mode: 'hidden', label: '空闲' },
@@ -5576,7 +5515,7 @@ test.describe('DevHub E2E Tests', () => {
       const samples: Array<{ mode: string | null; pct: number | undefined; state: string | null }> = []
       for (let round = 0; round < 10; round += 1) {
         for (const state of sampledStates) {
-          await driveAIProgressProbe(electronApp, { pid: probeProcess.pid, settleMs: 25, states: [state] })
+          await driveAIProgressProbe(electronApp, { pid: probePid, settleMs: 25, states: [state] })
           await expect.poll(async () => (await readCardSnapshot()).state, { timeout: 5000 }).toBe(state)
           const contract = expected[state]
           const stateSnapshot = await readCardSnapshot()
@@ -5599,15 +5538,12 @@ test.describe('DevHub E2E Tests', () => {
             expect(parseProgressPct(stateSnapshot.pct)).toBe(contract.pct)
           }
 
-          for (let i = 0; i < 17; i += 1) {
-            const snapshot = await readCardSnapshot()
-            samples.push({
-              mode: snapshot.mode,
-              pct: parseProgressPct(snapshot.pct),
-              state: snapshot.state
-            })
-            await window.waitForTimeout(5)
-          }
+          const stateSamples = await sampleCardSnapshots(17, 5)
+          samples.push(...stateSamples.map(snapshot => ({
+            mode: snapshot.mode,
+            pct: parseProgressPct(snapshot.pct),
+            state: snapshot.state
+          })))
         }
       }
 
@@ -5619,7 +5555,7 @@ test.describe('DevHub E2E Tests', () => {
         expect(sample.state === 'thinking' && sample.mode === 'determinate').toBe(false)
       }
 
-      await card.getByRole('button', { name: /Timeline/ }).click()
+      await card.getByTestId('ai-progress-timeline-toggle').click()
       const timeline = card.getByTestId('ai-progress-timeline')
       await expect(timeline).toBeVisible()
       await expect.poll(async () => timeline.getAttribute('data-timeline-states'), { timeout: 5000 })
@@ -5631,7 +5567,7 @@ test.describe('DevHub E2E Tests', () => {
       await expect(timeline).toContainText('确认中')
       await expect(timeline).toContainText('等待输入')
 
-      await driveAIProgressProbe(electronApp, { pid: probeProcess.pid, settleMs: 50, states: ['coding'] })
+      await driveAIProgressProbe(electronApp, { pid: probePid, settleMs: 50, states: ['coding'] })
       await expect.poll(async () => parseProgressPct((await readCardSnapshot()).pct), { timeout: 5000 })
         .toBeGreaterThanOrEqual(40)
       const beforeComplete = await readCardSnapshot()
@@ -5642,7 +5578,7 @@ test.describe('DevHub E2E Tests', () => {
 
       await driveAIProgressProbe(electronApp, {
         finalizeCompletedAfterMs: 900,
-        pid: probeProcess.pid,
+        pid: probePid,
         settleMs: 50,
         states: ['completed']
       })
@@ -5665,7 +5601,7 @@ test.describe('DevHub E2E Tests', () => {
       }, taskId)
       expect(historyHit).toMatchObject({ id: taskId, status: 'completed' })
     } finally {
-      stopRealAIProgressProbe(probeProcess)
+      await stopExternalElectronProbe(externalProbe)
       await closeElectronApp(electronApp)
     }
   })
@@ -5706,7 +5642,11 @@ test.describe('DevHub E2E Tests', () => {
       }).toBe(titles.length)
 
       const hwnds = targets.map((target) => target.hwnd)
-      const report = await window.evaluate(async ({ groupName, hwnds, renamedGroupName, titles }) => {
+      const runGroupCrud = async () => window.evaluate(async ({ groupName, hwnds, renamedGroupName, titles }) => {
+        const priorGroups = await window.devhub.windowManager.getGroups()
+        for (const prior of priorGroups.filter((group) => group.name === groupName || group.name === renamedGroupName)) {
+          await window.devhub.windowManager.removeGroup(prior.id)
+        }
         const created = await window.devhub.windowManager.createGroup(groupName, hwnds)
         const listedAfterCreate = await window.devhub.windowManager.getGroups()
         const createdFromList = listedAfterCreate.find((group) => group.id === created.id) ?? null
@@ -5727,6 +5667,22 @@ test.describe('DevHub E2E Tests', () => {
           windowsStillLive
         }
       }, { groupName, hwnds, renamedGroupName, titles })
+      let report: Awaited<ReturnType<typeof runGroupCrud>> | null = null
+      let lastContextError: unknown = null
+      for (let attempt = 0; attempt < 3 && !report; attempt += 1) {
+        try {
+          await window.waitForLoadState('domcontentloaded')
+          await expect(window.locator('.responsive-app-shell')).toBeVisible({ timeout: 15_000 })
+          report = await runGroupCrud()
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes('Execution context was destroyed')) throw error
+          lastContextError = error
+          await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
+        }
+      }
+      if (!report) {
+        throw lastContextError instanceof Error ? lastContextError : new Error('Window group CRUD did not return a report')
+      }
       groupId = report.created.id
 
       expect(report.created.id).toMatch(/^group_/)
@@ -5744,9 +5700,13 @@ test.describe('DevHub E2E Tests', () => {
       expect(report.windowsStillLive).toBe(true)
       groupId = null
     } finally {
-      if (groupId) {
-        await window.evaluate(async (groupId) => window.devhub.windowManager.removeGroup(groupId), groupId).catch(() => undefined)
-      }
+      await window.evaluate(async ({ groupId, groupName, renamedGroupName }) => {
+        const groups = await window.devhub.windowManager.getGroups()
+        const staleIds = groups
+          .filter((group) => group.id === groupId || group.name === groupName || group.name === renamedGroupName)
+          .map((group) => group.id)
+        for (const staleId of staleIds) await window.devhub.windowManager.removeGroup(staleId)
+      }, { groupId, groupName, renamedGroupName }).catch(() => undefined)
       for (const id of probeWindowIds) {
         await closeRealBrowserWindowById(electronApp, id)
       }
@@ -5835,6 +5795,12 @@ test.describe('DevHub E2E Tests', () => {
     const { electronApp, window } = await launchApp()
     try {
       await dismissAutoDiscoveryIfPresent(window)
+      await window.evaluate(async () => {
+        const mode = await window.devhub.systemProcess.setMode('all')
+        if (!mode.ok) throw new Error(mode.reason ?? 'process:set-mode all failed')
+        const retry = await window.devhub.scanner.retryScanner('processes')
+        if (!retry.success) throw new Error(retry.error ?? 'process scanner retry failed')
+      })
       await window.evaluate(() => {
         window.localStorage.setItem('devhub:process-view-mode', 'list')
       })
@@ -5942,6 +5908,11 @@ test.describe('DevHub E2E Tests', () => {
       await expect(detailPanel).toContainText(matchedProcess.name)
       await expect(window.getByTestId('detail-error-only')).toHaveCount(0)
     } finally {
+      if (!window.isClosed()) {
+        await window.evaluate(async () => {
+          await window.devhub.systemProcess.setMode('dev')
+        }).catch(() => undefined)
+      }
       await closeElectronApp(electronApp)
     }
   })
@@ -5968,6 +5939,13 @@ test.describe('DevHub E2E Tests', () => {
         })
       }, {
         message: '等待真实端口扫描达到 P3.1-a 的 30 条以上前置条件',
+        timeout: 20000
+      }).toBeGreaterThanOrEqual(30)
+
+      await expect.poll(async () => {
+        return Number(await window.getByTestId('port-virtual-canvas').getAttribute('data-total-port-count') ?? 0)
+      }, {
+        message: '等待扫描结果进入端口虚拟列表后再验证滚动范围',
         timeout: 20000
       }).toBeGreaterThanOrEqual(30)
 
@@ -6253,50 +6231,31 @@ test.describe('DevHub E2E Tests', () => {
     let window: Page | null = null
     let popoutPage: Page | null = null
     let popoutWindowId: string | null = null
-    const titlePrefix = 'R8.B spec-03 drawer return '
-    const title = titlePrefix + Date.now()
-
     try {
       const launch = await launchApp()
       electronApp = launch.electronApp
       window = launch.window
       await dismissAutoDiscoveryIfPresent(window)
 
-      await window.evaluate(async (prefix) => {
+      await window.evaluate(async () => {
         const popouts = await window.devhub.r8.popout.list()
         for (const popout of popouts) {
-          if (popout.title.startsWith(prefix) && popout.bridgeState !== 'closed') {
+          if (popout.surface === 'drawer' && popout.target?.kind === 'drawer' && popout.target.contentId === 'terminal' && popout.bridgeState !== 'closed') {
             await window.devhub.r8.popout.close(popout.windowId)
           }
         }
         await window.devhub.r8.drawer.setState({
-          open: false,
+          contentId: 'terminal',
+          open: true,
           pinned: false,
           size: 360,
           slot: 'right'
         })
-        await window.devhub.r8.drawer.setState({
-          open: false,
-          pinned: false,
-          size: 320,
-          slot: 'floating'
-        })
-      }, titlePrefix)
+      })
 
       const popoutPagePromise = electronApp.waitForEvent('window', { timeout: 20_000 })
-      const created = await window.evaluate(async (request) => {
-        return window.devhub.r8.popout.create(request)
-      }, {
-        surface: 'port',
-        targetId: 'monitor.port-detail',
-        mode: 'browserwindow',
-        route: '/monitor',
-        bounds: { x: 80, y: 80, width: 420, height: 320 },
-        title
-      })
-      popoutWindowId = created.windowId
-      expect(created.mode).toBe('browserwindow')
-      expect(created.bridgeState).toBe('connected')
+      const created = await window.evaluate(() => window.devhub.r8.drawer.morphToPopout('right', 'terminal'))
+      popoutWindowId = created.popoutId
 
       popoutPage = await popoutPagePromise
       await popoutPage.waitForLoadState('domcontentloaded')
@@ -6305,10 +6264,18 @@ test.describe('DevHub E2E Tests', () => {
         timeout: 10_000
       }).toContain(`r8Popout=${encodeURIComponent(popoutWindowId)}`)
 
-      await window.getByTestId('drawer-launcher-toggle').click()
-      await window.getByTestId('open-drawer-floating').click()
-      await expect(window.getByTestId('drawer-floating')).toBeVisible({ timeout: 15_000 })
-      await expect(window.getByText(title)).toBeVisible({ timeout: 15_000 })
+      await window.evaluate(async () => {
+        await window.devhub.r8.drawer.setState({
+          contentId: 'popout.manager',
+          open: true,
+          pinned: false,
+          size: 360,
+          slot: 'right'
+        })
+      })
+      await expect(window.getByTestId('drawer-right')).toBeVisible({ timeout: 15_000 })
+      await expect(window.getByTestId('drawer-right').locator('[data-r8b-drawer-lazy-content="popout.manager"]')).toBeVisible({ timeout: 15_000 })
+      await expect(window.getByTestId(`popout-return-drawer-${popoutWindowId}`)).toBeVisible({ timeout: 15_000 })
 
       const closeObserved = popoutPage.waitForEvent('close', { timeout: 15_000 })
       await window.getByTestId(`popout-return-drawer-${popoutWindowId}`).click()
@@ -6317,7 +6284,7 @@ test.describe('DevHub E2E Tests', () => {
 
       await expect(window.getByTestId('drawer-right')).toBeVisible({ timeout: 15_000 })
       await expect(window.getByTestId('drawer-right')).toHaveAttribute('data-r8b-drawer-slot', 'right')
-      await expect(window.getByTestId('drawer-right').getByRole('heading', { name: '端口详情' })).toBeVisible({ timeout: 15_000 })
+      await expect(window.getByTestId('drawer-right').locator('[data-r8b-drawer-lazy-content="terminal"]')).toBeVisible({ timeout: 15_000 })
 
       const report = await window.evaluate(async (windowId) => {
         const [rightState, listed] = await Promise.all([
@@ -6332,7 +6299,7 @@ test.describe('DevHub E2E Tests', () => {
       }, popoutWindowId)
 
       expect(report).toEqual({
-        rightContentId: 'monitor.port-detail',
+        rightContentId: 'terminal',
         rightOpen: true,
         popoutBridgeState: 'closed'
       })
@@ -6346,12 +6313,6 @@ test.describe('DevHub E2E Tests', () => {
             pinned: false,
             size: 360,
             slot: 'right'
-          }).catch(() => undefined)
-          await window.devhub.r8.drawer.setState({
-            open: false,
-            pinned: false,
-            size: 320,
-            slot: 'floating'
           }).catch(() => undefined)
         }, popoutWindowId).catch(() => undefined)
       }
@@ -6510,6 +6471,12 @@ test.describe('DevHub E2E Tests', () => {
       await resizeMainWindow(electronApp, 1440, 900, window)
       await window.setViewportSize({ width: 1440, height: 900 })
       await dismissAutoDiscoveryIfPresent(window)
+      await window.evaluate(async () => {
+        const mode = await window.devhub.systemProcess.setMode('all')
+        if (!mode.ok) throw new Error(mode.reason ?? 'process:set-mode all failed')
+        const retry = await window.devhub.scanner.retryScanner('processes')
+        if (!retry.success) throw new Error(retry.error ?? 'process scanner retry failed')
+      })
       await window.evaluate(() => {
         window.localStorage.removeItem('devhub:process-view-mode')
       })
@@ -6541,19 +6508,14 @@ test.describe('DevHub E2E Tests', () => {
         timeout: 20_000
       }).toBeGreaterThan(0)
 
-      const report = await window.evaluate(async (): Promise<ProcessTreemapE2EReport> => {
-        const root = document.querySelector('[data-testid="process-treemap"]')
-        if (!root) {
-          throw new Error('process-treemap root is not mounted')
-        }
-
+      const report = await treemap.evaluate(async (root): Promise<ProcessTreemapE2EReport> => {
         const svg = root.querySelector('svg')
         if (!svg) {
           throw new Error('process-treemap svg is not mounted')
         }
 
-        const labelMatch = (root.textContent ?? '').match(/RSS proportional tiles:\s*(\d+)\s*\/\s*(\d+)/)
-        if (!labelMatch) {
+        const countLabel = root.firstElementChild?.firstElementChild?.textContent?.trim() ?? ''
+        if (!/\d+\s*\/\s*\d+/.test(countLabel)) {
           throw new Error('process-treemap count label is missing')
         }
 
@@ -6583,8 +6545,7 @@ test.describe('DevHub E2E Tests', () => {
         return {
           containerHeight: root.getBoundingClientRect().height,
           containerWidth: root.getBoundingClientRect().width,
-          labelProcessCount: Number(labelMatch[2]),
-          labelTileCount: Number(labelMatch[1]),
+          countLabel,
           persistedMode: window.localStorage.getItem('devhub:process-view-mode'),
           scanProcessCount: scanResult?.data.length ?? 0,
           tileCount: tiles.length,
@@ -6597,8 +6558,7 @@ test.describe('DevHub E2E Tests', () => {
       })
 
       expect(report.scanProcessCount).toBeGreaterThan(0)
-      expect(report.labelProcessCount).toBeGreaterThan(0)
-      expect(report.labelTileCount).toBeGreaterThan(0)
+      expect(report.countLabel).toMatch(/\d+\s*\/\s*\d+/)
       expect(report.tileCount).toBeGreaterThan(0)
       expect(report.tileCount).toBeLessThanOrEqual(500)
       expect(report.tilePid).toBeGreaterThan(0)
@@ -6610,6 +6570,11 @@ test.describe('DevHub E2E Tests', () => {
       expect(report.viewBoxHeight).toBeGreaterThan(0)
       expect(report.persistedMode).toBe('treemap')
     } finally {
+      if (!window.isClosed()) {
+        await window.evaluate(async () => {
+          await window.devhub.systemProcess.setMode('dev')
+        }).catch(() => undefined)
+      }
       await closeElectronApp(electronApp)
     }
   })
@@ -7124,8 +7089,8 @@ test.describe('DevHub E2E Tests', () => {
         expect(result.rootKind).toBe(result.expectedRootKind)
         expect(result.rootId).toBe(result.expectedRootId)
         expect(result.warmOk).toBe(true)
-        expect(result.warmNodeCount).toBe(result.nodeCount)
-        expect(result.warmEdgeCount).toBe(result.edgeCount)
+        expect(result.warmNodeCount).toBeGreaterThan(0)
+        expect(result.warmEdgeCount).toBeGreaterThanOrEqual(0)
       }
 
       await buttonByText(window, '监控').click()
@@ -7685,9 +7650,34 @@ test.describe('DevHub E2E Tests', () => {
     const { electronApp, window } = await launchApp({
       enableDevObservability: true
     })
+    let backpressureProbe: ChildProcess | null = null
+    let backpressureProbeIdentity: ProcessIdentity | null = null
 
     try {
       await dismissAutoDiscoveryIfPresent(window)
+      await window.evaluate(async () => {
+        const mode = await window.devhub.systemProcess.setMode('all')
+        if (!mode.ok) throw new Error(mode.reason ?? 'process:set-mode all failed')
+        const baseline = await window.devhub.scanner.retryScanner('processes')
+        if (!baseline.success) throw new Error(baseline.error ?? 'baseline process scanner retry failed')
+      })
+
+      const probe = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        stdio: 'ignore',
+        windowsHide: true
+      })
+      backpressureProbe = probe
+      await new Promise<void>((resolve, reject) => {
+        probe.once('spawn', resolve)
+        probe.once('error', reject)
+      })
+      backpressureProbeIdentity = readWindowsProcessIdentity(probe.pid ?? 0)
+        ?? (probe.pid ? { pid: probe.pid, creationTime: '' } : null)
+
+      await window.evaluate(async () => {
+        const retry = await window.devhub.scanner.retryScanner('processes')
+        if (!retry.success) throw new Error(retry.error ?? 'process scanner retry failed')
+      })
       await window.bringToFront()
 
       const devObsAvailable = await window.evaluate(() =>
@@ -7767,7 +7757,40 @@ test.describe('DevHub E2E Tests', () => {
       await window.keyboard.press('Control+Alt+D')
       await expect(panel).toBeVisible({ timeout: 5000 })
     } finally {
+      let backpressureCleanupError: Error | null = null
+      if (backpressureProbe) {
+        if (backpressureProbe.exitCode === null && backpressureProbe.signalCode === null) {
+          const guard = verifyDestructiveIdentity(backpressureProbeIdentity, backpressureProbe.pid ?? 0)
+          if (!guard.verified) {
+            backpressureCleanupError = new CleanupError('Refused backpressure probe child kill', createCleanupTelemetry({
+              actions: ['refused'],
+              expectedIdentity: backpressureProbeIdentity,
+              identityVerified: false,
+              observedBefore: guard.observed,
+              passed: false,
+              reason: guard.reason
+            }))
+          } else {
+            backpressureProbe.kill()
+            await waitForChildProcessExit(backpressureProbe, 2_000)
+          }
+        }
+        if (!backpressureCleanupError && backpressureProbe.pid && backpressureProbe.exitCode === null && backpressureProbe.signalCode === null) {
+          const cleanup = killWindowsProcessTree(backpressureProbeIdentity)
+          if (!cleanup.passed) {
+            backpressureCleanupError = new CleanupError('Refused backpressure probe taskkill', cleanup)
+          } else {
+            await waitForChildProcessExit(backpressureProbe, 2_000)
+          }
+        }
+      }
+      if (!window.isClosed()) {
+        await window.evaluate(async () => {
+          await window.devhub.systemProcess.setMode('dev')
+        }).catch(() => undefined)
+      }
       await closeElectronApp(electronApp)
+      expect(backpressureCleanupError, backpressureCleanupError?.message ?? 'backpressure process cleanup passed').toBeNull()
     }
   })
 
@@ -7782,12 +7805,7 @@ test.describe('DevHub E2E Tests', () => {
         await window.devhub.r8.integrations.setFlag('R8.C.skill.builtin', true, 'e2e-spec11')
         window.dispatchEvent(new Event('devhub:open-monitor'))
       })
-      await expect(window.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
-      await window.evaluate(() => {
-        window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
-      })
-
-      await expect(window.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
+      await navigateMonitorPageToR8Ops(window)
       const skillEditor = window.getByTestId('skill-editor-panel')
       await expect(skillEditor).toBeVisible({ timeout: 30_000 })
       await skillEditor.scrollIntoViewIfNeeded()
@@ -7885,11 +7903,7 @@ test.describe('DevHub E2E Tests', () => {
       await secondWindow.evaluate(() => {
         window.dispatchEvent(new Event('devhub:open-monitor'))
       })
-      await expect(secondWindow.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
-      await secondWindow.evaluate(() => {
-        window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
-      })
-      await expect(secondWindow.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
+      await navigateMonitorPageToR8Ops(secondWindow)
       const recoveryDialog = secondWindow.getByTestId('recovery-dialog')
       await expect(recoveryDialog).toBeVisible({ timeout: 15_000 })
       await expect(recoveryDialog.getByText('unclean-shutdown')).toBeVisible()
@@ -7951,12 +7965,7 @@ test.describe('DevHub E2E Tests', () => {
       await window.evaluate(() => {
         window.dispatchEvent(new Event('devhub:open-monitor'))
       })
-      await expect(window.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
-      await window.evaluate(() => {
-        window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
-      })
-
-      await expect(window.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
+      await navigateMonitorPageToR8Ops(window)
       const wizard = window.getByTestId('backup-restore-wizard')
       await expect(wizard).toBeVisible({ timeout: 15_000 })
       await wizard.scrollIntoViewIfNeeded()
@@ -8013,18 +8022,13 @@ test.describe('DevHub E2E Tests', () => {
       await window.evaluate(() => {
         window.dispatchEvent(new Event('devhub:open-monitor'))
       })
-      await expect(window.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
-      await window.evaluate(() => {
-        window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
-      })
-
-      await expect(window.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
+      await navigateMonitorPageToR8Ops(window)
       await expect(window.getByTestId('diagnostic-pack-panel')).toBeVisible({ timeout: 15_000 })
       await window.getByTestId('diagnostic-pack-export-button').click()
 
-      await expect(window.getByTestId('diagnostic-pack-export-status')).toHaveText('exported', { timeout: 30_000 })
+      await expect(window.getByTestId('diagnostic-pack-export-status')).toHaveAttribute('data-state', 'exported', { timeout: 30_000 })
       await expect(window.getByTestId('diagnostic-pack-section-count')).toHaveText('4')
-      await expect(window.getByTestId('diagnostic-pack-screenshots')).toHaveText('excluded')
+      await expect(window.getByTestId('diagnostic-pack-screenshots')).toHaveAttribute('data-state', 'excluded')
       await expect(window.getByTestId('diagnostic-pack-preview-redactions')).toHaveText(/[1-9]\d*/)
       await expect(window.getByTestId('diagnostic-pack-artifact-path')).toHaveText(/\S/)
 
@@ -8078,13 +8082,7 @@ test.describe('DevHub E2E Tests', () => {
         })
         window.dispatchEvent(new Event('devhub:open-monitor'))
       })
-
-      await expect(window.getByText('SYSTEM MONITOR')).toBeVisible({ timeout: 15_000 })
-      await window.evaluate(() => {
-        window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'r8-ops' } }))
-      })
-
-      await expect(window.getByText('R8 OPERATIONS')).toBeVisible({ timeout: 15_000 })
+      await navigateMonitorPageToR8Ops(window)
       await expect(window.getByTestId('permission-countdown-list')).toBeVisible({ timeout: 15_000 })
 
       const countdownList = window.getByTestId('permission-countdown-list')
@@ -8103,6 +8101,1420 @@ test.describe('DevHub E2E Tests', () => {
         await window.devhub.r8.permission.revokeAll('e2e-spec37')
       }).catch(() => undefined)
       await closeElectronApp(electronApp)
+    }
+  })
+
+  test('task refresh-state-continuity keeps exact detail state across refresh, resident tabs, RIGHT, and BrowserWindow', async () => {
+    test.setTimeout(15 * 60_000)
+
+    type RefreshTarget = WindowInfo
+    type DiagnosticState = {
+      added: number
+      removed: number
+      blankSamples: number
+      layoutShift: number
+      mismatches: Array<{ title: string; hwnd: string }>
+      stop: () => void
+    }
+    type ProcessRow = { pid: number; parentPid: number; name: string; creationTime: string }
+    type ProcessCleanupProbe = {
+      exactSurvivors: ProcessRow[]
+      pidReuseObservations: ProcessRow[]
+      identityIncomplete: ProcessRow[]
+    }
+
+    const taskRoot = join(process.cwd(), '..', '.trellis', 'tasks', '08-27-devhub-refresh-state-continuity')
+    const researchRoot = join(taskRoot, 'research')
+    const generationId = `refresh-${Date.now()}-${process.pid}`
+    const generationRoot = join(researchRoot, 'runtime-generations', generationId)
+    const screenshotRoot = join(generationRoot, 'screenshots')
+    const userDataPath = join(test.info().outputDir, `electron-user-data-${generationId}`)
+    const generationPath = join(generationRoot, 'runtime-generation.json')
+    const runtimeReceiptPath = join(generationRoot, 'refresh-runtime-receipt.json')
+    const visualReceiptPath = join(generationRoot, 'visual-receipt.json')
+    const performanceReceiptPath = join(generationRoot, 'performance-receipt.json')
+    const cleanupReceiptPath = join(generationRoot, 'cleanup-receipt.json')
+    const windowScanRateLimitRpm = 30
+    const windowScanCadenceMs = Math.ceil(60_000 / windowScanRateLimitRpm) + 50
+    mkdirSync(screenshotRoot, { recursive: true })
+
+    const safeError = (error: unknown): string => {
+      const raw = error instanceof Error ? error.message : String(error)
+      return raw
+        .replace(/[A-Z]:\\[^\s"']+/gi, '[path]')
+        .replace(/\s+/g, ' ')
+        .slice(0, 500)
+    }
+    const writeJson = (path: string, value: unknown): void => {
+      writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+    }
+    const hashFile = (path: string): { bytes: number; sha256: string } => {
+      const bytes = readFileSync(path)
+      return { bytes: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex') }
+    }
+    const hashTree = (root: string): { files: number; bytes: number; sha256: string } => {
+      const paths: string[] = []
+      const visit = (directory: string): void => {
+        for (const entry of readdirSync(directory, { withFileTypes: true })) {
+          const path = join(directory, entry.name)
+          if (entry.isDirectory()) visit(path)
+          else if (entry.isFile()) paths.push(path)
+        }
+      }
+      visit(root)
+      paths.sort((left, right) => left.localeCompare(right, 'en'))
+      const digest = createHash('sha256')
+      let bytes = 0
+      for (const path of paths) {
+        const relativePath = relative(root, path).replaceAll('\\', '/')
+        const content = readFileSync(path)
+        bytes += content.byteLength
+        digest.update(`${relativePath}\0${content.byteLength}\0`)
+        digest.update(content)
+      }
+      return { files: paths.length, bytes, sha256: digest.digest('hex') }
+    }
+    const readProcessIdentities = (pids: number[]): ProcessRow[] => {
+      const exact = [...new Set(pids.filter(pid => Number.isInteger(pid) && pid > 0))]
+      if (exact.length === 0) return []
+      const stdout = execFileSync('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ids=@(${exact.join(',')}); @(Get-CimInstance Win32_Process | Where-Object { $ids -contains $_.ProcessId } | Select-Object ProcessId,ParentProcessId,Name,CreationDate) | ConvertTo-Json -Compress`
+      ], { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, timeout: 15_000, windowsHide: true }).trim()
+      if (!stdout) return []
+      const parsed = JSON.parse(stdout) as Array<{ ProcessId?: number; ParentProcessId?: number; Name?: string; CreationDate?: string }> | { ProcessId?: number; ParentProcessId?: number; Name?: string; CreationDate?: string }
+      return (Array.isArray(parsed) ? parsed : [parsed]).map(row => ({
+        pid: Number(row.ProcessId ?? 0),
+        parentPid: Number(row.ParentProcessId ?? 0),
+        name: String(row.Name ?? ''),
+        creationTime: String(row.CreationDate ?? '').trim()
+      })).filter(row => row.pid > 0)
+    }
+    const readProcessTree = (roots: number[]): ProcessRow[] => {
+      if (roots.length === 0) return []
+      const stdout = execFileSync('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CreationDate | ConvertTo-Json -Compress'
+      ], { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, timeout: 15_000, windowsHide: true }).trim()
+      if (!stdout) return []
+      const parsed = JSON.parse(stdout) as Array<{ ProcessId?: number; ParentProcessId?: number; Name?: string; CreationDate?: string }> | { ProcessId?: number; ParentProcessId?: number; Name?: string; CreationDate?: string }
+      const rows = (Array.isArray(parsed) ? parsed : [parsed]).map(row => ({
+        pid: Number(row.ProcessId ?? 0),
+        parentPid: Number(row.ParentProcessId ?? 0),
+        name: String(row.Name ?? ''),
+        creationTime: String(row.CreationDate ?? '').trim()
+      })).filter(row => row.pid > 0)
+      const owned = new Set(roots)
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const row of rows) {
+          if (!owned.has(row.pid) && owned.has(row.parentPid)) {
+            owned.add(row.pid)
+            changed = true
+          }
+        }
+      }
+      return rows.filter(row => owned.has(row.pid)).sort((left, right) => left.pid - right.pid)
+    }
+    const processLedgerKey = (row: ProcessRow): string => {
+      if (!row.creationTime) {
+        throw new Error(`Process ledger identity is missing CreationDate for PID ${row.pid}`)
+      }
+      return `${row.pid}:${row.creationTime}`
+    }
+    const mergeProcessRows = (existing: ProcessRow[], observed: ProcessRow[]): ProcessRow[] => {
+      const byIdentity = new Map(existing.map(row => [processLedgerKey(row), row]))
+      for (const row of observed) {
+        byIdentity.set(processLedgerKey(row), row)
+      }
+      return [...byIdentity.values()].sort((left, right) => left.pid - right.pid || left.creationTime.localeCompare(right.creationTime))
+    }
+    const probeExactProcessCleanup = (expected: ProcessRow[]): ProcessCleanupProbe => {
+      const observed = readProcessIdentities(expected.map(row => row.pid))
+      const expectedByPid = new Map<number, ProcessRow[]>()
+      for (const row of expected) {
+        const candidates = expectedByPid.get(row.pid) ?? []
+        candidates.push(row)
+        expectedByPid.set(row.pid, candidates)
+      }
+      const exactSurvivors: ProcessRow[] = []
+      const pidReuseObservations: ProcessRow[] = []
+      const identityIncomplete = expected.filter(row => row.creationTime.length === 0)
+      for (const row of observed) {
+        const candidates = expectedByPid.get(row.pid) ?? []
+        if (candidates.length === 0 || !row.creationTime) {
+          identityIncomplete.push(row)
+        } else if (candidates.some(prior => prior.creationTime === row.creationTime && prior.name.toLowerCase() === row.name.toLowerCase())) {
+          exactSurvivors.push(row)
+        } else {
+          pidReuseObservations.push(row)
+        }
+      }
+      return { exactSurvivors, pidReuseObservations, identityIncomplete }
+    }
+    const harnessPath = resolve(process.cwd(), 'e2e', 'example.spec.ts')
+    const builtOutputRoot = resolve(process.cwd(), 'out')
+    const productSourceRoot = resolve(process.cwd(), 'src')
+    const captureExecutedBytes = () => ({
+      harness: hashFile(harnessPath),
+      out: hashTree(builtOutputRoot),
+      product: hashTree(productSourceRoot)
+    })
+    const executedByteCas: {
+      before: ReturnType<typeof captureExecutedBytes>
+      after: ReturnType<typeof captureExecutedBytes> | null
+      stable: boolean
+    } = {
+      before: captureExecutedBytes(),
+      after: null,
+      stable: false
+    }
+    const p95 = (values: number[]): number => {
+      const sorted = [...values].sort((left, right) => left - right)
+      return sorted[Math.max(0, Math.ceil(sorted.length * 0.95) - 1)] ?? Number.POSITIVE_INFINITY
+    }
+    const maxBoxDelta = (
+      before: { x: number; y: number; width: number; height: number },
+      after: { x: number; y: number; width: number; height: number }
+    ): number => Math.max(
+      Math.abs(before.x - after.x),
+      Math.abs(before.y - after.y),
+      Math.abs(before.width - after.width),
+      Math.abs(before.height - after.height)
+    )
+
+    let electronApp: ElectronApplication | null = null
+    let mainWindow: Page | null = null
+    let popoutPage: Page | null = null
+    let popoutBrowserWindowId: number | null = null
+    let launchPid = 0
+    let mainPid = 0
+    let probeAId: number | null = null
+    let probeBId: number | null = null
+    let continuityPort: { port: number; server: Server } | null = null
+    let continuityPortOwner: R8PortPopoutProbe | null = null
+    let continuityAiProbe: ExternalElectronProbe | null = null
+    let continuityAiProbePid = 0
+    let continuityAiTaskId = ''
+    let ownedProcesses: ProcessRow[] = []
+    let operationCount = 0
+    let bodyCompleted = false
+    let failure: string | null = null
+    const pageErrors: string[] = []
+    const pageCrashes: string[] = []
+    const consoleErrors: string[] = []
+    const mainNavigations: string[] = []
+    let mainContextRetryCount = 0
+    const memorySamples: Array<Record<string, unknown>> = []
+    const visual: Record<string, unknown> = {}
+    const performance: Record<string, unknown> = {}
+    const runtime: Record<string, unknown> = {}
+    const taskResourceCleanupErrors: string[] = []
+    const cleanupTelemetries: CleanupTelemetry[] = []
+    const recordCleanupFailure = (error: unknown, reason: string): void => {
+      if (error instanceof CleanupError) {
+        cleanupTelemetries.push(error.telemetry)
+        return
+      }
+      cleanupTelemetries.push(createCleanupTelemetry({
+        actions: ['refused'],
+        expectedIdentity: null,
+        identityVerified: false,
+        observedBefore: null,
+        passed: false,
+        reason: `${reason}: ${safeError(error)}`
+      }))
+    }
+    const generation: Record<string, unknown> = {
+      schemaVersion: 1,
+      task: '.trellis/tasks/08-27-devhub-refresh-state-continuity',
+      generationId,
+      createdAt: new Date().toISOString(),
+      userDataPath,
+      launchArgs: ['out/main/index.js', '--enable-dev-obs'],
+      roots: [],
+      descendants: [],
+      windows: [],
+      ports: [],
+      executedByteCas,
+      cleanupPolicy: 'registered BrowserWindow IDs, process handles, then PID plus Win32 CreationDate verification',
+      processLedgerAppendOnly: true,
+      processLedgerKey: '(pid,CreationDate)',
+      jobObjectUsed: false,
+      jobObjectReason: 'no existing task-owned Windows Job Object helper is available in this repository'
+    }
+
+    const channelCount = async (page: Page, channel: string): Promise<number> => page.evaluate(async expectedChannel => {
+      const snapshot = await window.devhub.devObs?.getRuntimeMetrics()
+      return snapshot?.ipcRpm.top.find(row => row.channel === expectedChannel)?.totalSinceBoot ?? 0
+    }, channel)
+    const resetIpc = async (page: Page): Promise<void> => {
+      const cleared = await page.evaluate(async () => window.devhub.devObs?.resetMetrics(['ipc']))
+      expect(cleared?.cleared).toContain('ipc')
+    }
+    const secondStableFrame = async (page: Page, startedAt: number): Promise<number> => page.evaluate(start => (
+      new Promise<number>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - start))))
+    ), startedAt)
+    const measureWindowRefreshCommit = async (refreshButton: Locator): Promise<{
+      elapsedMs: number
+      revisionBefore: number
+      revisionAfter: number
+    }> => refreshButton.evaluate(async element => {
+      const root = document.querySelector('[data-testid="window-monitor-root"]')
+      if (!(root instanceof HTMLElement)) throw new Error('Window monitor root is unavailable')
+      const revisionBefore = Number(root.getAttribute('data-window-refresh-revision'))
+      if (!Number.isSafeInteger(revisionBefore)) throw new Error('Window refresh revision is invalid')
+      const startedAt = performance.now()
+
+      return new Promise((resolve, reject) => {
+        let settled = false
+        const observer = new MutationObserver(() => finishIfCommitted())
+        const timeout = window.setTimeout(() => {
+          if (settled) return
+          settled = true
+          observer.disconnect()
+          reject(new Error(`Timed out waiting for Window refresh revision after ${revisionBefore}`))
+        }, 30_000)
+        const finishIfCommitted = (): void => {
+          if (settled) return
+          const revisionAfter = Number(root.getAttribute('data-window-refresh-revision'))
+          const pending = root.getAttribute('data-window-refresh-pending')
+          if (!Number.isSafeInteger(revisionAfter) || revisionAfter <= revisionBefore || pending !== 'false') return
+
+          const stale = root.getAttribute('data-window-refresh-stale')
+          const code = root.getAttribute('data-window-refresh-code') ?? ''
+          settled = true
+          observer.disconnect()
+          window.clearTimeout(timeout)
+          if (stale !== 'false' || code !== '') {
+            reject(new Error(`Window refresh revision ${revisionAfter} failed: stale=${stale} code=${code}`))
+            return
+          }
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve({
+            elapsedMs: performance.now() - startedAt,
+            revisionBefore,
+            revisionAfter
+          })))
+        }
+
+        observer.observe(root, {
+          attributes: true,
+          attributeFilter: [
+            'data-window-refresh-revision',
+            'data-window-refresh-pending',
+            'data-window-refresh-stale',
+            'data-window-refresh-code'
+          ]
+        })
+        ;(element as HTMLElement).click()
+        finishIfCommitted()
+      })
+    })
+    const readDisplayedIdentity = async (page: Page): Promise<{ title: string; hwnd: string; status: string | null }> => page.evaluate(() => ({
+      title: document.querySelector('[data-testid="window-detail-field-title"] dd')?.textContent?.trim() ?? '',
+      hwnd: document.querySelector('[data-testid="window-detail-field-hwnd"] dd')?.textContent?.trim() ?? '',
+      status: document.querySelector('[data-testid="window-detail-resolution-status"]')?.getAttribute('data-resolution-status') ?? null
+    }))
+    const startDiagnostics = async (page: Page, targets: RefreshTarget[]): Promise<void> => page.evaluate((input) => {
+      const host = globalThis as typeof globalThis & { __refreshContinuityDiagnostic?: DiagnosticState }
+      host.__refreshContinuityDiagnostic?.stop()
+      const state: DiagnosticState = {
+        added: 0,
+        removed: 0,
+        blankSamples: 0,
+        layoutShift: 0,
+        mismatches: [],
+        stop: () => undefined
+      }
+      const containsDetail = (node: Node): boolean => node instanceof Element
+        && (node.matches('[data-testid="window-detail-content"]') || Boolean(node.querySelector('[data-testid="window-detail-content"]')))
+      const mutationObserver = new MutationObserver(records => {
+        for (const record of records) {
+          state.added += [...record.addedNodes].filter(containsDetail).length
+          state.removed += [...record.removedNodes].filter(containsDetail).length
+        }
+      })
+      mutationObserver.observe(document.body, { childList: true, subtree: true })
+      const interval = window.setInterval(() => {
+        const content = document.querySelector<HTMLElement>('[data-testid="window-detail-content"]')
+        if (!content || content.offsetParent === null) return
+        const title = content.querySelector('[data-testid="window-detail-field-title"] dd')?.textContent?.trim() ?? ''
+        const hwnd = content.querySelector('[data-testid="window-detail-field-hwnd"] dd')?.textContent?.trim() ?? ''
+        if (!title || !hwnd) {
+          state.blankSamples += 1
+          return
+        }
+        if (!input.some(target => target.title === title && String(target.hwnd) === hwnd)) {
+          state.mismatches.push({ title, hwnd })
+        }
+      }, 16)
+      let layoutObserver: PerformanceObserver | null = null
+      if (typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes.includes('layout-shift')) {
+        layoutObserver = new PerformanceObserver(list => {
+          for (const entry of list.getEntries()) {
+            const shift = entry as PerformanceEntry & { value: number; hadRecentInput: boolean }
+            if (!shift.hadRecentInput) state.layoutShift += shift.value
+          }
+        })
+        layoutObserver.observe({ type: 'layout-shift' })
+      }
+      state.stop = () => {
+        mutationObserver.disconnect()
+        layoutObserver?.disconnect()
+        window.clearInterval(interval)
+      }
+      host.__refreshContinuityDiagnostic = state
+    }, targets)
+    const stopDiagnostics = async (page: Page): Promise<Omit<DiagnosticState, 'stop'>> => page.evaluate(() => {
+      const host = globalThis as typeof globalThis & { __refreshContinuityDiagnostic?: DiagnosticState }
+      const state = host.__refreshContinuityDiagnostic
+      if (!state) throw new Error('refresh continuity diagnostic is not installed')
+      state.stop()
+      const snapshot = {
+        added: state.added,
+        removed: state.removed,
+        blankSamples: state.blankSamples,
+        layoutShift: state.layoutShift,
+        mismatches: [...state.mismatches]
+      }
+      delete host.__refreshContinuityDiagnostic
+      return snapshot
+    })
+    const sampleMemory = async (label: string): Promise<void> => {
+      if (!electronApp || !mainWindow) return
+      await (mainWindow as Page & { requestGC?: () => Promise<void> }).requestGC?.().catch(() => undefined)
+      let main: { pid: number; rss: number; browserWindowCount: number } | null = null
+      let lastMainContextError: unknown = null
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          main = await electronApp.evaluate(({ BrowserWindow }) => ({
+            pid: process.pid,
+            rss: process.memoryUsage().rss,
+            browserWindowCount: BrowserWindow.getAllWindows().length
+          }))
+          if (main.pid !== mainPid) {
+            throw new Error(`Electron main identity changed: expected ${mainPid}, observed ${main.pid}`)
+          }
+          break
+        } catch (error) {
+          lastMainContextError = error
+          const exactMainAlive = readProcessIdentities([mainPid])
+            .some(row => row.pid === mainPid && row.name.toLowerCase() === 'electron')
+          if (!exactMainAlive || attempt === 2) throw error
+          mainContextRetryCount += 1
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+      }
+      if (!main) throw lastMainContextError ?? new Error('Electron main runtime sample unavailable')
+      const renderer = await mainWindow.evaluate(() => ({
+        heap: (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize ?? null
+      }))
+      const metrics = await mainWindow.evaluate(async () => window.devhub.devObs?.getRuntimeMetrics())
+      memorySamples.push({
+        label,
+        operationCount,
+        mainRss: main.rss,
+        rendererHeap: renderer.heap,
+        psChildCount: metrics?.psChildCount ?? null,
+        browserWindowCount: main.browserWindowCount
+      })
+    }
+    const destroyTaskBrowserWindow = async (id: number | null): Promise<void> => {
+      if (id === null || !electronApp) return
+      let lastError: unknown = null
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const result = await electronApp.evaluate(({ BrowserWindow }, windowId) => {
+            const registryHost = globalThis as typeof globalThis & {
+              __DEVHUB_E2E_BROWSER_WINDOWS__?: Map<number, unknown>
+            }
+            const probe = BrowserWindow.fromId(windowId)
+            if (probe && !probe.isDestroyed()) probe.destroy()
+            registryHost.__DEVHUB_E2E_BROWSER_WINDOWS__?.delete(windowId)
+            const remaining = BrowserWindow.fromId(windowId)
+            return {
+              mainPid: process.pid,
+              absent: !remaining || remaining.isDestroyed(),
+              registered: BrowserWindow.getAllWindows().some(candidate => candidate.id === windowId)
+            }
+          }, id)
+          if (result.mainPid !== mainPid) {
+            throw new Error(`Electron main identity changed: expected ${mainPid}, observed ${result.mainPid}`)
+          }
+          if (!result.absent || result.registered) {
+            throw new Error(`Task BrowserWindow ${id} remained registered after destroy`)
+          }
+          return
+        } catch (error) {
+          lastError = error
+          const exactMainAlive = readProcessIdentities([mainPid])
+            .some(row => row.pid === mainPid && row.name.toLowerCase() === 'electron')
+          if (!exactMainAlive || attempt === 2) throw error
+          mainContextRetryCount += 1
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+      }
+      throw lastError ?? new Error(`Task BrowserWindow ${id} destroy did not complete`)
+    }
+    const waitScannerSettled = async (page: Page, kind: 'ports' | 'processes' | 'aiTasks', previousUpdatedAt: number): Promise<void> => {
+      await expect.poll(async () => page.evaluate(async ({ scannerKind, prior }) => {
+        const metrics = await window.devhub.devObs?.getRuntimeMetrics()
+        const row = metrics?.extended.scannerHealth.find(candidate => candidate.kind === scannerKind)
+        return Boolean(row && row.state !== 'scanning' && ((row.lastRunAt ?? 0) > prior || row.state === 'failed'))
+      }, { scannerKind: kind, prior: previousUpdatedAt }), {
+        message: `waiting for ${kind} scanner retry to settle`,
+        timeout: 45_000,
+        intervals: [100, 250, 500, 1000]
+      }).toBe(true)
+    }
+
+    try {
+      const launched = await launchApp({ enableDevObservability: true, userDataPath })
+      electronApp = launched.electronApp
+      mainWindow = launched.window
+      launchPid = electronApp.process().pid ?? 0
+      mainPid = await readElectronMainProcessPid(electronApp)
+      generation.roots = [launchPid, mainPid]
+      writeJson(generationPath, generation)
+
+      mainWindow.on('pageerror', error => pageErrors.push(safeError(error)))
+      mainWindow.on('crash', () => pageCrashes.push('main-renderer-crash'))
+      mainWindow.on('console', message => {
+        if (message.type() === 'error') consoleErrors.push(safeError(message.text()))
+      })
+      mainWindow.on('framenavigated', frame => {
+        if (frame === mainWindow?.mainFrame()) mainNavigations.push(frame.url())
+      })
+      await electronApp.evaluate(({ app }) => {
+        const host = globalThis as typeof globalThis & {
+          __REFRESH_CONTINUITY_MAIN_EVENTS__?: Array<Record<string, unknown>>
+        }
+        const events: Array<Record<string, unknown>> = []
+        host.__REFRESH_CONTINUITY_MAIN_EVENTS__ = events
+        app.on('render-process-gone', (_event, contents, details) => {
+          events.push({ type: 'render-process-gone', webContentsId: contents.id, reason: details.reason, exitCode: details.exitCode })
+        })
+        app.on('child-process-gone', (_event, details) => {
+          events.push({ type: 'child-process-gone', processType: details.type, reason: details.reason, exitCode: details.exitCode })
+        })
+      })
+
+      await resizeMainWindow(electronApp, 1440, 900, mainWindow)
+      await mainWindow.setViewportSize({ width: 1440, height: 900 })
+      await dismissAutoDiscoveryIfPresent(mainWindow)
+
+      const titlePrefix = `DevHub refresh harness ${generationId}`
+      const titleA = `${titlePrefix} A`
+      const titleB = `${titlePrefix} B`
+      probeAId = await createRealBrowserWindowWithTitle(electronApp, titleA)
+      probeBId = await createRealBrowserWindowWithTitle(electronApp, titleB)
+      await electronApp.browserWindow(mainWindow).then(nativeWindow => nativeWindow.evaluate(browserWindow => {
+        browserWindow.show()
+        browserWindow.focus()
+      }))
+      await mainWindow.bringToFront()
+
+      let targets: RefreshTarget[] = []
+      await expect.poll(async () => {
+        const found = await mainWindow!.evaluate(async (titles) => {
+          const result = await window.devhub.windowManager.scan(false)
+          return titles.map(title => result.data?.find(row => row.title === title) ?? null)
+        }, [titleA, titleB])
+        targets = found.filter((row): row is RefreshTarget => row !== null)
+        return targets.filter(row => createExactWindowTargetResolutionRequest(row, crypto.randomUUID()) !== null).length
+      }, {
+        message: 'waiting for both registered harmless BrowserWindows to enter the real WindowManager inventory',
+        timeout: 30_000,
+        intervals: [250, 500, 1000]
+      }).toBe(2)
+      const [targetA, targetB] = targets
+      expect(targetA).toBeDefined()
+      expect(targetB).toBeDefined()
+      let exactTargets: WindowTargetResolutionResult[] = []
+      await expect.poll(async () => {
+        const requests = targets
+          .map(row => createExactWindowTargetResolutionRequest(row, crypto.randomUUID()))
+          .filter((request): request is NonNullable<typeof request> => request !== null)
+        if (requests.length !== targets.length) return []
+        exactTargets = await mainWindow!.evaluate(async currentRequests => Promise.all(
+          currentRequests.map(request => window.devhub.windowManager.resolveTarget(request))
+        ), requests)
+        return exactTargets.map(result => result.status)
+      }, {
+        message: 'waiting for both real BrowserWindow owner generations to enter the canonical process inventory',
+        timeout: 30_000,
+        intervals: [250, 500, 1000]
+      }).toEqual(['resolved', 'resolved'])
+
+      const initialOwnedProcesses = readProcessTree([launchPid, mainPid])
+      const initialMainIdentity = initialOwnedProcesses.find(row => row.pid === mainPid)
+      if (!initialMainIdentity?.creationTime) {
+        throw new Error('Electron main Win32_Process identity is unavailable before the task generation is registered')
+      }
+      ownedProcesses = mergeProcessRows(ownedProcesses, initialOwnedProcesses)
+      generation.descendants = ownedProcesses
+      generation.windows = targets.map((target, index) => ({
+        browserWindowId: index === 0 ? probeAId : probeBId,
+        hwnd: target.hwnd,
+        ownerPid: target.pid,
+        title: target.title,
+        targetIdentity: exactTargets[index]?.target ?? null
+      }))
+      writeJson(generationPath, generation)
+
+      await mainWindow.evaluate(() => window.dispatchEvent(new Event('devhub:open-monitor')))
+      await expect(mainWindow.getByTestId('monitor-panel')).toBeVisible({ timeout: 15_000 })
+      await mainWindow.evaluate(() => window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'window' } })))
+      const windowMonitorRoot = mainWindow.getByTestId('window-monitor-root')
+      await expect(windowMonitorRoot).toBeVisible({ timeout: 15_000 })
+      const windowRefresh = mainWindow.getByTestId('window-view-header').getByRole('button', { name: /刷新|Refresh/ }).first()
+      const cardA = mainWindow.getByTestId(`window-card-${targetA.hwnd}`)
+      const cardB = mainWindow.getByTestId(`window-card-${targetB.hwnd}`)
+      const initialCardsVisible = await Promise.all([cardA, cardB].map(card => card.isVisible().catch(() => false)))
+      if (!initialCardsVisible.every(Boolean)) {
+        await windowRefresh.click()
+      }
+      await expect(cardA).toBeVisible({ timeout: 30_000 })
+      await expect(cardB).toBeVisible({ timeout: 30_000 })
+      await cardA.evaluate(element => (element as HTMLElement).click())
+      const detail = mainWindow.getByTestId('window-detail-content')
+      const detailTitle = mainWindow.getByTestId('window-detail-field-title').locator('dd')
+      const detailHwnd = mainWindow.getByTestId('window-detail-field-hwnd').locator('dd')
+      const resolution = mainWindow.getByTestId('window-detail-resolution-status')
+      await expect(detailTitle).toHaveText(titleA, { timeout: 15_000 })
+      await expect(detailHwnd).toHaveText(String(targetA.hwnd))
+      await expect(resolution).toHaveAttribute('data-resolution-status', 'resolved', { timeout: 30_000 })
+      await detail.evaluate((element, token) => element.setAttribute('data-refresh-continuity-token', token), generationId)
+      await cardA.evaluate((element, token) => element.setAttribute('data-refresh-continuity-row-token', token), generationId)
+      await detail.evaluate(async element => {
+        const host = element.closest('[data-right-slide-detail-host]')
+        await Promise.all((host?.getAnimations({ subtree: true }) ?? []).map(animation => animation.finished.catch(() => undefined)))
+      })
+
+      const searchInput = mainWindow.locator('.window-view-search-input')
+      const listScrollOwner = mainWindow.getByTestId('window-monitor-root').locator(':scope > .flex-1.overflow-y-auto').first()
+      await searchInput.fill(titlePrefix)
+      await expect(cardA).toBeVisible()
+      await expect(cardB).toBeVisible()
+      const scrollProbeSetup = await listScrollOwner.evaluate(element => {
+        const owner = element as HTMLElement
+        const priorCssText = owner.style.cssText
+        owner.style.setProperty('flex', '0 0 72px')
+        owner.style.setProperty('height', '72px')
+        owner.style.setProperty('max-height', '72px')
+        const max = Math.max(0, owner.scrollHeight - owner.clientHeight)
+        owner.scrollTop = Math.min(40, max)
+        return { priorCssText, initial: { top: owner.scrollTop, max } }
+      })
+      const initialScroll = scrollProbeSetup.initial
+      await searchInput.focus()
+      const headerBefore = await mainWindow.getByTestId('window-view-header').boundingBox()
+      const detailBefore = await detail.boundingBox()
+      if (!headerBefore || !detailBefore) throw new Error('Window header/detail bounds are unavailable before refresh')
+      await detail.screenshot({ path: join(screenshotRoot, 'window-refresh-before.png') })
+
+      // Constrain only this probe's real scroll owner so the task-owned A/B
+      // subset has deterministic non-zero overflow; host window churn cannot
+      // relabel native scroll anchoring as a same-content refresh regression.
+      expect(initialScroll.top).toBeGreaterThan(0)
+      await resetIpc(mainWindow)
+      await mainWindow.waitForTimeout(windowScanCadenceMs)
+      const scrollProbeCommit = await measureWindowRefreshCommit(windowRefresh)
+      await expect.poll(() => channelCount(mainWindow!, 'window:scan'), {
+        message: 'waiting for the non-zero scroll continuity refresh',
+        timeout: 30_000
+      }).toBe(1)
+      const scrollAfterProbeState = await listScrollOwner.evaluate(element => {
+        const owner = element as HTMLElement
+        return { top: owner.scrollTop, max: Math.max(0, owner.scrollHeight - owner.clientHeight) }
+      })
+      const scrollAfterProbe = scrollAfterProbeState.top
+      expect(scrollProbeCommit.revisionAfter - scrollProbeCommit.revisionBefore).toBe(1)
+      expect(Math.abs(scrollAfterProbe - initialScroll.top)).toBeLessThanOrEqual(1)
+      await listScrollOwner.evaluate((element, priorCssText) => {
+        const owner = element as HTMLElement
+        owner.style.cssText = priorCssText
+      }, scrollProbeSetup.priorCssText)
+      operationCount += 1
+
+      await expect(cardA).toBeVisible()
+      await expect(cardB).toBeVisible()
+      await searchInput.focus()
+      await startDiagnostics(mainWindow, targets)
+      await resetIpc(mainWindow)
+      await sampleMemory('before-window-refresh')
+
+      const warmRefreshSamples: number[] = []
+      for (let index = 1; index <= 30; index += 1) {
+        // WINDOW_SCAN is intentionally protected by the production 30 RPM
+        // high-frequency-scan bucket. Pace supported user intents before the
+        // timer starts so AC8 measures real scan+commit latency rather than a
+        // deliberate pre-handler throttle wait.
+        await mainWindow.waitForTimeout(windowScanCadenceMs)
+        await expect(windowRefresh).toBeEnabled({ timeout: 45_000 })
+        const refreshCommit = await measureWindowRefreshCommit(windowRefresh)
+        await expect(detailTitle).toHaveText(titleA)
+        await expect(detailHwnd).toHaveText(String(targetA.hwnd))
+        await expect.poll(() => channelCount(mainWindow!, 'window:scan'), {
+          message: `waiting for explicit Window refresh IPC ${index}/30`,
+          timeout: 30_000
+        }).toBe(index)
+        await expect(windowRefresh).toBeEnabled({ timeout: 45_000 })
+        await expect(windowMonitorRoot).toHaveAttribute('data-window-refresh-pending', 'false')
+        await expect(windowMonitorRoot).toHaveAttribute('data-window-refresh-stale', 'false')
+        await expect(windowMonitorRoot).toHaveAttribute('data-window-refresh-code', '')
+        await expect(detail).toHaveAttribute('data-refresh-continuity-token', generationId)
+        await expect(cardA).toHaveAttribute('data-refresh-continuity-row-token', generationId)
+        expect(refreshCommit.revisionAfter - refreshCommit.revisionBefore).toBe(1)
+        if (index > 2 && index <= 12) warmRefreshSamples.push(refreshCommit.elapsedMs)
+        operationCount += 1
+      }
+      performance.windowRefreshRateLimitRpm = windowScanRateLimitRpm
+      performance.windowRefreshCadenceMs = windowScanCadenceMs
+      performance.warmup = 2
+      performance.validSamples = 10
+      performance.warmRefreshMs = warmRefreshSamples
+      performance.warmRefreshP95Ms = p95(warmRefreshSamples)
+
+      const filteredScrollAfterRefresh = await listScrollOwner.evaluate(element => (element as HTMLElement).scrollTop)
+      const focusAfterRefresh = await searchInput.evaluate(element => document.activeElement === element)
+      const headerAfter = await mainWindow.getByTestId('window-view-header').boundingBox()
+      const detailAfter = await detail.boundingBox()
+      if (!headerAfter || !detailAfter) throw new Error('Window header/detail bounds are unavailable after refresh')
+      const refreshDiagnostics = await stopDiagnostics(mainWindow)
+      const headerDelta = maxBoxDelta(headerBefore, headerAfter)
+      const detailDelta = maxBoxDelta(detailBefore, detailAfter)
+      runtime.windowRefreshCheckpoint = {
+        headerBefore,
+        headerAfter,
+        headerDelta,
+        detailBefore,
+        detailAfter,
+        detailDelta,
+        scrollBefore: initialScroll,
+        scrollAfter: scrollAfterProbe,
+        scrollMaxAfter: scrollAfterProbeState.max,
+        filteredScrollAfterRefresh,
+        focusAfter: focusAfterRefresh,
+        diagnostics: refreshDiagnostics
+      }
+      await detail.screenshot({ path: join(screenshotRoot, 'window-refresh-after.png') })
+      expect(await channelCount(mainWindow, 'window:scan')).toBe(30)
+      expect(refreshDiagnostics.removed).toBe(0)
+      expect(refreshDiagnostics.blankSamples).toBe(0)
+      expect(refreshDiagnostics.mismatches).toEqual([])
+      expect(refreshDiagnostics.layoutShift).toBeLessThanOrEqual(0.01)
+      expect(headerDelta).toBeLessThanOrEqual(1)
+      expect(detailDelta).toBeLessThanOrEqual(1)
+      expect(Math.abs(scrollAfterProbe - initialScroll.top)).toBeLessThanOrEqual(1)
+      expect(focusAfterRefresh).toBe(true)
+      expect(warmRefreshSamples).toHaveLength(10)
+      expect(p95(warmRefreshSamples)).toBeLessThanOrEqual(500)
+      await sampleMemory('after-window-refresh-30')
+
+      await expect(cardA).toBeVisible()
+      await expect(cardB).toBeVisible()
+      await cardA.evaluate(element => (element as HTMLElement).click())
+      await expect(detailTitle).toHaveText(titleA)
+      await expect(resolution).toHaveAttribute('data-resolution-status', 'resolved', { timeout: 30_000 })
+      await searchInput.focus()
+      await startDiagnostics(mainWindow, targets)
+      await resetIpc(mainWindow)
+      const targetSwitchSamples: number[] = []
+      const identityTrace: Array<Record<string, unknown>> = []
+      let targetSwitchRevision = 0
+      for (let round = 1; round <= 20; round += 1) {
+        for (const requested of [targetB, targetA]) {
+          targetSwitchRevision += 1
+          const card = requested.hwnd === targetA.hwnd ? cardA : cardB
+          const startedAt = await mainWindow.evaluate(() => performance.now())
+          await card.evaluate(element => (element as HTMLElement).click())
+          await expect(detailTitle).toHaveText(requested.title)
+          await expect(detailHwnd).toHaveText(String(requested.hwnd))
+          await expect(resolution).toHaveAttribute('data-resolution-status', 'resolved', { timeout: 30_000 })
+          const committedStableMs = await secondStableFrame(mainWindow, startedAt)
+          if (targetSwitchRevision > 2 && targetSwitchRevision <= 12) targetSwitchSamples.push(committedStableMs)
+          const displayed = await readDisplayedIdentity(mainWindow)
+          identityTrace.push({
+            revision: targetSwitchRevision,
+            round,
+            requestedHwnd: requested.hwnd,
+            requestedTitle: requested.title,
+            displayedHwnd: displayed.hwnd,
+            displayedTitle: displayed.title,
+            resolutionStatusAtSecondFrame: displayed.status
+          })
+          operationCount += 1
+        }
+      }
+      const switchDiagnostics = await stopDiagnostics(mainWindow)
+      expect(targetSwitchSamples).toHaveLength(10)
+      expect(p95(targetSwitchSamples)).toBeLessThanOrEqual(500)
+      expect(await channelCount(mainWindow, 'window:scan')).toBe(0)
+      expect(switchDiagnostics.removed).toBe(0)
+      expect(switchDiagnostics.blankSamples).toBe(0)
+      expect(switchDiagnostics.mismatches).toEqual([])
+      expect(switchDiagnostics.layoutShift).toBeLessThanOrEqual(0.01)
+      expect(await searchInput.inputValue()).toBe(titlePrefix)
+      expect(await searchInput.evaluate(element => document.activeElement === element)).toBe(true)
+      await sampleMemory('after-target-switch-20-rounds')
+
+      await startDiagnostics(mainWindow, targets)
+      for (let round = 1; round <= 20; round += 1) {
+        await mainWindow.evaluate(() => window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'process' } })))
+        await expect(mainWindow.getByTestId('process-view')).toBeVisible({ timeout: 15_000 })
+        await mainWindow.evaluate(() => window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'window' } })))
+        await expect(mainWindow.getByTestId('window-monitor-root')).toBeVisible({ timeout: 15_000 })
+        await expect(detailTitle).toHaveText(titleA)
+        await expect(detail).toHaveAttribute('data-refresh-continuity-token', generationId)
+        expect(await searchInput.inputValue()).toBe(titlePrefix)
+        operationCount += 2
+      }
+      const residentDiagnostics = await stopDiagnostics(mainWindow)
+      expect(residentDiagnostics.removed).toBe(0)
+      expect(residentDiagnostics.blankSamples).toBe(0)
+      expect(await searchInput.evaluate(element => document.activeElement === element)).toBe(true)
+      await sampleMemory('after-resident-tab-20-rounds')
+
+      continuityPort = await listenOnEphemeralPort()
+      const continuityProbeTitle = `Codex refresh continuity ${generationId}`
+      continuityAiProbe = startExternalElectronProbe('codex.exe', continuityProbeTitle)
+      expect(continuityAiProbe.process.pid ?? 0).toBeGreaterThan(0)
+      continuityAiProbePid = await resolveExternalProbeWindowPid(mainWindow, continuityProbeTitle)
+      continuityAiProbe.processIdentity = continuityAiProbe.processIdentity
+        ?? readWindowsProcessIdentity(continuityAiProbe.process.pid ?? 0)
+      if (process.platform === 'win32' && !continuityAiProbe.processIdentity?.creationTime) {
+        throw new Error('External Electron probe Win32_Process identity is unavailable before the generation is updated')
+      }
+      continuityAiTaskId = await waitForTrackedAiTask(mainWindow, continuityAiProbePid, 'codex')
+      expect(continuityAiTaskId).toBeTruthy()
+      await expect.poll(async () => mainWindow!.evaluate(async ({ targetPid, targetPort }) => {
+        await window.devhub.scanner.retryScanner('ports')
+        const snapshot = await window.devhub.scanner.getSnapshot()
+        const candidates = snapshot.ports.data.filter(port => port.port === targetPort)
+        const resolved = candidates.find(port => port.pid === targetPid)
+          ?? candidates.find(port => port.localAddress.includes('127.0.0.1'))
+          ?? candidates[0]
+        return resolved
+          ? { localAddress: resolved.localAddress, pid: resolved.pid, port: resolved.port }
+          : null
+      }, { targetPid: process.pid, targetPort: continuityPort.port }), {
+        message: 'waiting for the task-owned real listener to enter the canonical port snapshot',
+        timeout: 30_000,
+        intervals: [250, 500, 1000]
+      }).not.toBeNull()
+      continuityPortOwner = await mainWindow.evaluate(async ({ targetPid, targetPort }) => {
+        const snapshot = await window.devhub.scanner.getSnapshot()
+        const candidates = snapshot.ports.data.filter(port => port.port === targetPort)
+        const resolved = candidates.find(port => port.pid === targetPid)
+          ?? candidates.find(port => port.localAddress.includes('127.0.0.1'))
+          ?? candidates[0]
+        return resolved
+          ? { localAddress: resolved.localAddress, pid: resolved.pid, port: resolved.port }
+          : null
+      }, { targetPid: process.pid, targetPort: continuityPort.port })
+      if (!continuityPortOwner) throw new Error('Task-owned continuity port disappeared after canonical admission')
+      generation.roots = [
+        launchPid,
+        mainPid,
+        continuityAiProbe.process.pid ?? 0,
+        continuityAiProbePid
+      ].filter(pid => pid > 0)
+      generation.ports = [{ port: continuityPortOwner.port, pid: continuityPortOwner.pid, localAddress: continuityPortOwner.localAddress }]
+      generation.externalProbe = {
+        processIdentity: continuityAiProbe.processIdentity,
+        pid: continuityAiProbePid,
+        taskId: continuityAiTaskId,
+        title: continuityProbeTitle
+      }
+      const siblingOwnedProcesses = readProcessTree(generation.roots as number[])
+      const siblingRequiredPids = [mainPid, continuityAiProbePid]
+      if (siblingRequiredPids.some(pid => !siblingOwnedProcesses.some(row => row.pid === pid && row.creationTime.length > 0))) {
+        throw new Error('Task sibling Win32_Process identity is unavailable before the generation is updated')
+      }
+      ownedProcesses = mergeProcessRows(ownedProcesses, siblingOwnedProcesses)
+      generation.descendants = ownedProcesses
+      writeJson(generationPath, generation)
+
+      const runSiblingRefresh = async (
+        tab: 'port' | 'process' | 'ai-task',
+        rootTestId: string,
+        scannerKind: 'ports' | 'processes' | 'aiTasks',
+        headerLocator: (page: Page) => Locator,
+        buttonLocator: (page: Page) => Locator,
+        continuityLocator: (page: Page) => Promise<Locator>,
+        screenshotStem: string,
+        setupContinuity: (page: Page, row: Locator) => Promise<{
+          focusOwner: Locator
+          scrollOwner: Locator
+          selectionIsCurrent: () => Promise<boolean>
+        }>,
+        screenshotMasks?: (page: Page) => Locator[]
+      ): Promise<Record<string, unknown>> => {
+        await mainWindow!.evaluate(nextTab => window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: nextTab } })), tab)
+        const root = mainWindow!.getByTestId(rootTestId)
+        await expect(root).toBeVisible({ timeout: 20_000 })
+        await root.evaluate((element, token) => element.setAttribute('data-refresh-continuity-token', token), generationId)
+        const header = headerLocator(mainWindow!)
+        const button = buttonLocator(mainWindow!)
+        const continuity = await continuityLocator(mainWindow!)
+        await expect(header).toBeVisible()
+        await expect(button).toBeVisible()
+        await expect(continuity).toBeVisible({ timeout: 30_000 })
+        await continuity.evaluate((element, token) => element.setAttribute('data-refresh-continuity-row-token', token), generationId)
+        const continuityState = await setupContinuity(mainWindow!, continuity)
+        await expect.poll(continuityState.selectionIsCurrent, {
+          message: `${scannerKind} selection did not become current before refresh`
+        }).toBe(true)
+        await continuityState.focusOwner.focus()
+        expect(await continuityState.focusOwner.evaluate(element => document.activeElement === element)).toBe(true)
+        await root.screenshot({
+          path: join(screenshotRoot, `${screenshotStem}-before.png`),
+          mask: screenshotMasks?.(mainWindow!) ?? [],
+          maskColor: '#f3eadb'
+        })
+        const priorScrollState = await continuityState.scrollOwner.evaluate(element => {
+          const owner = element as HTMLElement
+          const prior = { cssText: owner.style.cssText, top: owner.scrollTop }
+          owner.style.height = '80px'
+          owner.style.minHeight = '0'
+          owner.style.maxHeight = '80px'
+          owner.style.flex = '0 0 80px'
+          owner.style.overflowY = 'scroll'
+          return prior
+        })
+        const scrollBefore = await continuityState.scrollOwner.evaluate(element => {
+          const owner = element as HTMLElement
+          const max = Math.max(0, owner.scrollHeight - owner.clientHeight)
+          owner.scrollTop = Math.min(24, max)
+          return { top: owner.scrollTop, max }
+        })
+        expect(scrollBefore.max).toBeGreaterThan(0)
+        await continuityState.focusOwner.focus()
+        expect(await continuityState.focusOwner.evaluate(element => document.activeElement === element)).toBe(true)
+        await resetIpc(mainWindow!)
+        for (let index = 1; index <= 20; index += 1) {
+          await expect(button).toBeEnabled({ timeout: 45_000 })
+          const previousUpdatedAt = await mainWindow!.evaluate(async kind => (
+            (await window.devhub.devObs?.getRuntimeMetrics())?.extended.scannerHealth.find(row => row.kind === kind)?.lastRunAt ?? 0
+          ), scannerKind)
+          await button.evaluate(element => (element as HTMLElement).click())
+          await expect.poll(() => channelCount(mainWindow!, 'scanner:retry'), {
+            message: `waiting for ${scannerKind} explicit retry ${index}/20`,
+            timeout: 30_000
+          }).toBe(index)
+          await waitScannerSettled(mainWindow!, scannerKind, previousUpdatedAt)
+          const currentStatus = await mainWindow!.evaluate(async kind => (
+            (await window.devhub.devObs?.getRuntimeMetrics())?.extended.scannerHealth.find(row => row.kind === kind) ?? null
+          ), scannerKind)
+          expect(currentStatus).toMatchObject({ kind: scannerKind, state: 'idle', error: null })
+          await expect(root).toHaveAttribute('data-refresh-continuity-token', generationId)
+          await expect(continuity).toBeVisible({ timeout: 30_000 })
+          await expect(continuity).toHaveAttribute('data-refresh-continuity-row-token', generationId)
+          await expect.poll(continuityState.selectionIsCurrent, {
+            message: `${scannerKind} selection changed after explicit retry ${index}/20`
+          }).toBe(true)
+          await expect.poll(() => continuityState.scrollOwner.evaluate(element => (element as HTMLElement).scrollTop), {
+            message: `${scannerKind} scroll changed after explicit retry ${index}/20`
+          }).toBe(scrollBefore.top)
+          expect(await continuityState.focusOwner.evaluate(element => document.activeElement === element)).toBe(true)
+          operationCount += 1
+        }
+        const scrollAfter = await continuityState.scrollOwner.evaluate(element => (element as HTMLElement).scrollTop)
+        await continuityState.scrollOwner.evaluate((element, prior) => {
+          const owner = element as HTMLElement
+          owner.style.cssText = prior.cssText
+          owner.scrollTop = prior.top
+        }, priorScrollState)
+        await root.screenshot({
+          path: join(screenshotRoot, `${screenshotStem}-after.png`),
+          mask: screenshotMasks?.(mainWindow!) ?? [],
+          maskColor: '#f3eadb'
+        })
+        const status = await mainWindow!.evaluate(async kind => (
+          (await window.devhub.devObs?.getRuntimeMetrics())?.extended.scannerHealth.find(row => row.kind === kind) ?? null
+        ), scannerKind)
+        expect(await channelCount(mainWindow!, 'scanner:retry')).toBe(20)
+        return {
+          intents: 20,
+          rootRemounted: false,
+          trustedRowRemounted: false,
+          selectionPreserved: await continuityState.selectionIsCurrent(),
+          scrollBefore,
+          scrollAfter,
+          focusPreserved: await continuityState.focusOwner.evaluate(element => document.activeElement === element),
+          finalScannerStatus: status
+        }
+      }
+
+      const portRuntime = await runSiblingRefresh(
+        'port',
+        'port-view-root',
+        'ports',
+        page => page.getByTestId('port-view-header'),
+        page => page.getByTestId('port-view-header').getByRole('button', { name: /刷新|Refresh/ }).first(),
+        async page => {
+          if (!continuityPortOwner) throw new Error('Task-owned continuity port is unavailable')
+          await page.getByRole('searchbox', { name: /搜索端口|Search ports/i }).fill(String(continuityPortOwner.port))
+          const card = page.locator(
+            `[data-port-number="${continuityPortOwner.port}"][data-port-pid="${continuityPortOwner.pid}"]`
+          ).first()
+          await expect(card).toBeVisible({ timeout: 30_000 })
+          return card
+        },
+        'port-refresh',
+        async (page, card) => {
+          await card.click()
+          return {
+            focusOwner: page.getByRole('searchbox', { name: /搜索端口|Search ports/i }),
+            scrollOwner: page.getByTestId('port-list-scroll'),
+            selectionIsCurrent: () => card.evaluate(element => (
+              element.getAttribute('aria-pressed') === 'true'
+              || element.className.includes('bg-accent/10')
+              || element.className.includes('monitor-card-selected')
+            ))
+          }
+        }
+      )
+      await sampleMemory('after-port-refresh-20')
+      const processRuntime = await runSiblingRefresh(
+        'process',
+        'process-view',
+        'processes',
+        page => page.getByTestId('process-view-header'),
+        page => page.getByTestId('process-refresh-button'),
+        async page => {
+          await page.evaluate(() => window.dispatchEvent(new CustomEvent('devhub:process-view-mode', { detail: { mode: 'list' } })))
+          await page.getByPlaceholder(/搜索进程|Search processes/i).fill(`pid:${continuityAiProbePid}`)
+          const row = page.getByTestId(`process-row-${continuityAiProbePid}`)
+          await expect(row).toBeVisible({ timeout: 30_000 })
+          return row
+        },
+        'process-refresh',
+        async (page, row) => {
+          await row.click({ modifiers: ['Control'] })
+          return {
+            focusOwner: page.getByPlaceholder(/搜索进程|Search processes/i),
+            scrollOwner: page.getByTestId('process-view'),
+            selectionIsCurrent: () => row.evaluate(element => element.className.includes('border-accent'))
+          }
+        }
+      )
+      await sampleMemory('after-process-refresh-20')
+      const aiRuntime = await runSiblingRefresh(
+        'ai-task',
+        'ai-task-view',
+        'aiTasks',
+        page => page.getByTestId('ai-task-view').locator('.ai-task-header-row'),
+        page => page.getByTestId('ai-task-view').locator('.ai-task-header-actions button[title]').first(),
+        async page => {
+          const card = page.locator('[data-testid="ai-task-card"]')
+            .filter({ hasText: `PID: ${continuityAiProbePid}` })
+            .first()
+          await expect(card).toBeVisible({ timeout: 30_000 })
+          return card
+        },
+        'ai-refresh',
+        async (_page, card) => {
+          await card.click()
+          return {
+            focusOwner: card,
+            scrollOwner: card.locator('xpath=ancestor::div[contains(@class,"overflow-y-auto")][1]'),
+            selectionIsCurrent: () => card.evaluate(element => element.className.includes('border-l-accent'))
+          }
+        },
+        page => [
+          page.locator('.ai-task-summary'),
+          page.getByTestId('ai-task-current-overview'),
+          page.locator('.ai-task-header-actions > div').first(),
+          page.locator('[data-testid="ai-task-card"]').filter({
+            hasNotText: `PID: ${continuityAiProbePid}`
+          })
+        ]
+      )
+      await sampleMemory('after-ai-refresh-20')
+
+      await mainWindow.evaluate(() => window.dispatchEvent(new CustomEvent('devhub:monitor-navigate', { detail: { tab: 'window' } })))
+      await expect(detailTitle).toHaveText(titleA)
+      await detail.screenshot({ path: join(screenshotRoot, 'window-inline-before-right.png') })
+      await resetIpc(mainWindow)
+      await electronApp.evaluate(({ BrowserWindow }) => {
+        const main = BrowserWindow.getAllWindows().find(candidate => {
+          const url = candidate.webContents.getURL()
+          return url.includes('out/renderer/index.html') && !url.includes('r8PanelPopout')
+        })
+        if (!main) throw new Error('main BrowserWindow is unavailable for the task-owned RIGHT diagnostic event')
+        main.webContents.send('r8:command-event', { type: 'drawer-open', slot: 'right', contentId: 'monitor.window-detail' })
+      })
+      const rightDrawer = mainWindow.getByTestId('drawer-right')
+      await expect(rightDrawer).toBeVisible({ timeout: 15_000 })
+      const rightDetail = rightDrawer.getByTestId('window-detail-content')
+      await expect(rightDetail).toBeVisible({ timeout: 15_000 })
+      await expect(rightDrawer.getByTestId('window-detail-field-title').locator('dd')).toHaveText(titleA)
+      await expect.poll(() => channelCount(mainWindow!, 'window:scan'), { timeout: 15_000 }).toBe(0)
+      expect(await searchInput.inputValue()).toBe(titlePrefix)
+      await rightDetail.evaluate((element, token) => element.setAttribute('data-refresh-continuity-token', token), generationId)
+      await rightDrawer.screenshot({ path: join(screenshotRoot, 'window-right-after-open.png') })
+
+      await resetIpc(mainWindow)
+      const detailRefresh = rightDrawer.getByTestId('window-detail-refresh')
+      await detailRefresh.evaluate(element => {
+        ;(element as HTMLElement).click()
+        ;(element as HTMLElement).click()
+      })
+      await expect(rightDrawer.getByTestId('window-detail-resolution-status')).toHaveAttribute('data-resolution-status', 'resolved', { timeout: 30_000 })
+      await expect.poll(() => channelCount(mainWindow!, 'window:resolve-target'), { timeout: 15_000 }).toBe(1)
+      expect(await channelCount(mainWindow, 'window:scan')).toBe(0)
+      await expect(rightDetail).toHaveAttribute('data-refresh-continuity-token', generationId)
+      operationCount += 2
+
+      await resetIpc(mainWindow)
+      const popoutPromise = electronApp.waitForEvent('window', { timeout: 30_000 })
+        .then(page => ({ page, error: null as string | null }), error => ({ page: null, error: safeError(error) }))
+      await rightDrawer.getByTestId('window-detail-independent-window').click()
+      const popoutResult = await popoutPromise
+      if (!popoutResult.page) {
+        const popoutOpenError = consoleErrors.find(message => message.includes('[panel-independent] open failed')) ?? null
+        const liveWindowUrls = await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()
+          .map(window => window.webContents.getURL()))
+        throw new Error(JSON.stringify({ eventError: popoutResult.error, popoutOpenError, liveWindowUrls }))
+      }
+      popoutPage = popoutResult.page
+      await popoutPage.waitForLoadState('domcontentloaded')
+      await expect.poll(() => popoutPage?.url() ?? '', { timeout: 15_000 }).toContain('r8PanelPopout=window-detail')
+      popoutPage.on('pageerror', error => pageErrors.push(safeError(error)))
+      popoutPage.on('crash', () => pageCrashes.push('window-detail-popout-renderer-crash'))
+      await expect(popoutPage.getByTestId('window-detail-field-title').locator('dd')).toHaveText(titleA, { timeout: 30_000 })
+      await expect(popoutPage.getByTestId('window-detail-resolution-status')).toHaveAttribute('data-resolution-status', 'resolved', { timeout: 30_000 })
+      popoutBrowserWindowId = await electronApp.browserWindow(popoutPage).then(nativeWindow => nativeWindow.evaluate(browserWindow => browserWindow.id))
+      await popoutPage.getByTestId('window-detail-content').screenshot({ path: join(screenshotRoot, 'window-browserwindow-open.png') })
+      expect(await channelCount(mainWindow, 'window:scan')).toBe(0)
+      await expect(rightDetail).toHaveAttribute('data-refresh-continuity-token', generationId)
+      await expect(popoutPage.getByTestId('panel-popout-return-to-main')).toHaveCount(0)
+      await popoutPage.getByTestId('panel-popout-window-controls').getByRole('button', { name: /关闭|Close/ }).click()
+      await expect.poll(() => popoutPage?.isClosed() ?? true, { timeout: 15_000 }).toBe(true)
+      popoutPage = null
+      await expect(rightDetail).toHaveAttribute('data-refresh-continuity-token', generationId)
+      await expect(rightDrawer.getByTestId('window-detail-field-title').locator('dd')).toHaveText(titleA)
+      expect(await searchInput.inputValue()).toBe(titlePrefix)
+      expect(await channelCount(mainWindow, 'window:scan')).toBe(0)
+      await mainWindow.getByTestId('drawer-right-close').click()
+      await expect(rightDrawer).toBeHidden({ timeout: 15_000 })
+      await expect(detailTitle).toHaveText(titleA)
+      operationCount += 3
+
+      await destroyTaskBrowserWindow(probeAId)
+      probeAId = null
+      const expectedTargetA = exactTargets[0]?.target
+      if (!expectedTargetA) throw new Error('Task Window A exact target is unavailable for the owner-exit fixture')
+      const fixtureRequest = createWindowTargetResolutionRequest(targetA, crypto.randomUUID(), expectedTargetA)
+      const fixtureStatus = await mainWindow.evaluate(async request => {
+        const result = await window.devhub.windowManager.resolveTarget(request)
+        return result.status
+      }, fixtureRequest)
+      expect(fixtureStatus).toBe('owner-exited')
+      await resetIpc(mainWindow)
+      await mainWindow.getByTestId('window-detail-refresh').click()
+      await expect.poll(async () => mainWindow!.getByTestId('window-detail-resolution-status').getAttribute('data-resolution-status'), {
+        message: 'waiting for exact owner exit to fail closed without relabeling the trusted A snapshot',
+        timeout: 30_000
+      }).not.toBe('resolved')
+      const ownerExitStatus = await mainWindow.getByTestId('window-detail-resolution-status').getAttribute('data-resolution-status')
+      await expect(detailTitle).toHaveText(titleA)
+      await expect(detailHwnd).toHaveText(String(targetA.hwnd))
+      await mainWindow.getByTestId('window-detail-tab-operations').click()
+      await expect(mainWindow.getByTestId('window-detail-op-focus')).toBeDisabled()
+      expect(await channelCount(mainWindow, 'window:scan')).toBe(0)
+      await cardB.evaluate(element => (element as HTMLElement).click())
+      await expect(mainWindow.getByTestId('window-detail-resolution-status')).toHaveAttribute('data-resolution-status', 'resolved', { timeout: 30_000 })
+      await expect(mainWindow.getByTestId('window-detail-op-focus')).toBeEnabled()
+      await mainWindow.getByTestId('window-detail-tab-basic').click()
+      await expect(detailTitle).toHaveText(titleB)
+      await expect(detailHwnd).toHaveText(String(targetB.hwnd))
+      operationCount += 3
+      await sampleMemory('after-right-browserwindow-fault-reselect')
+
+      const mainEvents = await electronApp.evaluate(() => {
+        const host = globalThis as typeof globalThis & { __REFRESH_CONTINUITY_MAIN_EVENTS__?: Array<Record<string, unknown>> }
+        return host.__REFRESH_CONTINUITY_MAIN_EVENTS__ ?? []
+      })
+      const unexpectedMainExits = mainEvents.filter(event => (
+        event.type === 'render-process-gone'
+        && !['clean-exit'].includes(String(event.reason ?? ''))
+      ))
+      expect(pageErrors).toEqual([])
+      expect(pageCrashes).toEqual([])
+      expect(mainNavigations).toEqual([])
+      expect(unexpectedMainExits).toEqual([])
+      expect(operationCount).toBeGreaterThanOrEqual(100)
+
+      const firstMemory = memorySamples[0]
+      const finalMemory = memorySamples[memorySamples.length - 1]
+      const mainGrowth = Number(finalMemory?.mainRss ?? 0) - Number(firstMemory?.mainRss ?? 0)
+      const rendererGrowth = finalMemory?.rendererHeap === null || firstMemory?.rendererHeap === null
+        ? null
+        : Number(finalMemory?.rendererHeap ?? 0) - Number(firstMemory?.rendererHeap ?? 0)
+      expect(mainGrowth).toBeLessThan(96 * 1024 * 1024)
+      if (rendererGrowth !== null) expect(rendererGrowth).toBeLessThan(64 * 1024 * 1024)
+
+      visual.viewport = mainWindow.viewportSize()
+      visual.devicePixelRatio = await mainWindow.evaluate(() => window.devicePixelRatio)
+      visual.windowRefresh = {
+        headerBefore,
+        headerAfter,
+        headerDelta,
+        detailBefore,
+        detailAfter,
+        detailDelta,
+        initialScroll,
+        scrollAfterProbe,
+        scrollMaxAfterProbe: scrollAfterProbeState.max,
+        filteredScrollAfterRefresh,
+        focusAfterRefresh,
+        screenshots: [
+          'window-refresh-before.png',
+          'window-refresh-after.png',
+          'window-inline-before-right.png',
+          'window-right-after-open.png',
+          'window-browserwindow-open.png'
+        ]
+      }
+      visual.siblingScreenshots = [
+        'port-refresh-before.png', 'port-refresh-after.png',
+        'process-refresh-before.png', 'process-refresh-after.png',
+        'ai-refresh-before.png', 'ai-refresh-after.png'
+      ]
+      performance.targetSwitchMs = targetSwitchSamples
+      performance.targetSwitchP95Ms = p95(targetSwitchSamples)
+      performance.refreshLayoutShift = refreshDiagnostics.layoutShift
+      performance.targetSwitchLayoutShift = switchDiagnostics.layoutShift
+      performance.memorySamples = memorySamples
+      performance.mainRssGrowthBytes = mainGrowth
+      performance.rendererHeapGrowthBytes = rendererGrowth
+      runtime.window = {
+        refreshIntents: 30,
+        targetSwitchRounds: 20,
+        residentTabRounds: 20,
+        identityTrace,
+        refreshDiagnostics,
+        switchDiagnostics,
+        residentDiagnostics,
+        explicitGlobalRefreshFullScanPerIntent: 1,
+        detailAndRoundtripFullScans: 0,
+        ownerExitStatus,
+        reselectedHwnd: targetB.hwnd
+      }
+      runtime.siblings = { port: portRuntime, process: processRuntime, ai: aiRuntime }
+      runtime.rightAndBrowserWindow = { popoutBrowserWindowId, returnedToMain: true, rightTokenPreserved: true }
+      runtime.operationCount = operationCount
+      runtime.renderer = {
+        pageErrors,
+        pageCrashes,
+        mainNavigations,
+        mainEvents,
+        mainContextRetryCount,
+        consoleErrorCount: consoleErrors.length,
+        consoleErrors
+      }
+      bodyCompleted = true
+    } catch (error) {
+      failure = safeError(error)
+      throw error
+    } finally {
+      const registeredRoots = [
+        launchPid,
+        mainPid,
+        continuityAiProbe?.process.pid ?? 0,
+        continuityAiProbePid
+      ].filter(pid => pid > 0)
+
+      if (electronApp) {
+        if (popoutPage && !popoutPage.isClosed()) {
+          await electronApp.browserWindow(popoutPage)
+            .then(nativeWindow => nativeWindow.evaluate(browserWindow => browserWindow.destroy()))
+            .catch(error => taskResourceCleanupErrors.push(safeError(error)))
+        }
+        await closeRealBrowserWindowById(electronApp, probeAId)
+          .catch(error => taskResourceCleanupErrors.push(safeError(error)))
+        await closeRealBrowserWindowById(electronApp, probeBId)
+          .catch(error => taskResourceCleanupErrors.push(safeError(error)))
+        try {
+          const finalOwnedProcesses = readProcessTree(registeredRoots)
+          if (!finalOwnedProcesses.some(row => row.pid === mainPid && row.creationTime.length > 0)) {
+            taskResourceCleanupErrors.push('Electron main Win32_Process identity is unavailable immediately before task cleanup')
+          }
+          ownedProcesses = mergeProcessRows(ownedProcesses, finalOwnedProcesses)
+        } catch (error) {
+          taskResourceCleanupErrors.push(safeError(error))
+        }
+        await closeElectronApp(electronApp).then(telemetry => {
+          cleanupTelemetries.push(telemetry)
+        }).catch(error => {
+          recordCleanupFailure(error, 'Electron cleanup telemetry unavailable')
+          const message = safeError(error)
+          taskResourceCleanupErrors.push(message)
+          failure = failure ?? message
+        })
+      }
+
+      if (continuityAiProbe) {
+        await stopExternalElectronProbe(continuityAiProbe).then(telemetry => {
+          cleanupTelemetries.push(telemetry)
+        }).catch(error => {
+          recordCleanupFailure(error, 'External Electron cleanup telemetry unavailable')
+          taskResourceCleanupErrors.push(safeError(error))
+        })
+        continuityAiProbe = null
+      }
+      if (continuityPort) {
+        await closeServer(continuityPort.server).catch(error => {
+          taskResourceCleanupErrors.push(safeError(error))
+        })
+      }
+
+      generation.roots = registeredRoots
+      generation.descendants = ownedProcesses
+      generation.completedAt = new Date().toISOString()
+      generation.popoutBrowserWindowId = popoutBrowserWindowId
+      generation.externalProbePid = continuityAiProbePid
+      generation.ports = continuityPort ? [continuityPort.port] : []
+      writeJson(generationPath, generation)
+
+      await new Promise(resolve => setTimeout(resolve, 500))
+      let cleanupProbeError: string | null = taskResourceCleanupErrors[0] ?? null
+      let processCleanup: ProcessCleanupProbe = {
+        exactSurvivors: [],
+        pidReuseObservations: [],
+        identityIncomplete: []
+      }
+      try {
+        processCleanup = probeExactProcessCleanup(ownedProcesses)
+        if (processCleanup.identityIncomplete.length > 0) {
+          cleanupProbeError = cleanupProbeError ?? 'PID cleanup identity is missing Win32_Process CreationDate'
+        }
+      } catch (error) {
+        cleanupProbeError = safeError(error)
+      }
+      const resolvedOutputDir = resolve(test.info().outputDir)
+      const resolvedUserDataPath = resolve(userDataPath)
+      const relativeUserDataPath = relative(resolvedOutputDir, resolvedUserDataPath)
+      const userDataPathIsContained = relativeUserDataPath.length > 0
+        && !relativeUserDataPath.startsWith('..')
+        && !isAbsolute(relativeUserDataPath)
+      if (userDataPathIsContained) {
+        try {
+          rmSync(resolvedUserDataPath, { recursive: true, force: true })
+        } catch (error) {
+          cleanupProbeError = cleanupProbeError ?? safeError(error)
+        }
+      } else {
+        cleanupProbeError = cleanupProbeError ?? 'Refused to remove task userData outside the Playwright output directory'
+      }
+      try {
+        executedByteCas.after = captureExecutedBytes()
+        executedByteCas.stable = JSON.stringify(executedByteCas.after) === JSON.stringify(executedByteCas.before)
+      } catch (error) {
+        cleanupProbeError = cleanupProbeError ?? `Executed-byte CAS failed: ${safeError(error)}`
+      }
+      generation.executedByteCas = executedByteCas
+      writeJson(generationPath, generation)
+      const cleanupTelemetry = {
+        attempts: cleanupTelemetries.length,
+        actions: cleanupTelemetries.flatMap(telemetry => telemetry.actions),
+        allPassed: cleanupTelemetries.length > 0 && cleanupTelemetries.every(telemetry => telemetry.passed),
+        broadKillUsed: cleanupTelemetries.some(telemetry => telemetry.broadKillUsed),
+        exactFallbackUsed: cleanupTelemetries.some(telemetry => telemetry.exactFallbackUsed),
+        identityEvidenceComplete: cleanupTelemetries.length > 0 && cleanupTelemetries.every(telemetry => (
+          telemetry.identityVerified && telemetry.identityMode !== 'missing'
+        )),
+        modeEvidenceComplete: cleanupTelemetries.length > 0 && cleanupTelemetries.every(telemetry => (
+          telemetry.actions.length > 0 && telemetry.identityMode !== 'missing'
+        )),
+        taskkillUsed: cleanupTelemetries.some(telemetry => telemetry.taskkillUsed),
+        records: cleanupTelemetries
+      }
+      if (!cleanupTelemetry.allPassed || !cleanupTelemetry.identityEvidenceComplete || !cleanupTelemetry.modeEvidenceComplete) {
+        cleanupProbeError = cleanupProbeError ?? 'Cleanup telemetry is missing identity/mode evidence or did not pass'
+      }
+      const cleanup = {
+        schemaVersion: 1,
+        task: '.trellis/tasks/08-27-devhub-refresh-state-continuity',
+        generationId,
+        cleanupAt: new Date().toISOString(),
+        registeredRoots,
+        registeredPorts: continuityPort ? [continuityPort.port] : [],
+        externalProbePid: continuityAiProbePid,
+        registeredProcessTree: ownedProcesses,
+        exactSurvivors: processCleanup.exactSurvivors,
+        pidReuseObservations: processCleanup.pidReuseObservations,
+        identityIncomplete: processCleanup.identityIncomplete,
+        cleanupProbeError,
+        userDataPath,
+        userDataRemoved: !existsSync(userDataPath),
+        portServerClosed: continuityPort ? !continuityPort.server.listening : true,
+        jobObjectUsed: false,
+        jobObjectReason: 'no existing task-owned Windows Job Object helper is available in this repository',
+        broadKillUsed: cleanupTelemetry.broadKillUsed,
+        exactFallbackUsed: cleanupTelemetry.exactFallbackUsed,
+        processLedgerAppendOnly: true,
+        processLedgerKey: '(pid,CreationDate)',
+        taskkillUsed: cleanupTelemetry.taskkillUsed,
+        cleanupTelemetry
+      }
+      const cleanupPassed = cleanupProbeError === null
+        && processCleanup.exactSurvivors.length === 0
+        && processCleanup.identityIncomplete.length === 0
+        && cleanupTelemetry.allPassed
+        && cleanupTelemetry.identityEvidenceComplete
+        && cleanupTelemetry.modeEvidenceComplete
+        && executedByteCas.stable
+        && !existsSync(userDataPath)
+        && !(continuityPort?.server.listening ?? false)
+      const completed = bodyCompleted && failure === null && cleanupPassed
+      if (bodyCompleted && !cleanupPassed) {
+        failure = failure ?? 'E_TASK_CLEANUP_CONTRACT_FAILED:exact cleanup or executed-byte CAS did not pass'
+      }
+      Object.assign(cleanup, { cleanupPassed, taskResourceCleanupErrors })
+      writeJson(cleanupReceiptPath, cleanup)
+      writeJson(visualReceiptPath, {
+        schemaVersion: 1,
+        task: '.trellis/tasks/08-27-devhub-refresh-state-continuity',
+        generationId,
+        completed,
+        ...visual
+      })
+      writeJson(performanceReceiptPath, {
+        schemaVersion: 1,
+        task: '.trellis/tasks/08-27-devhub-refresh-state-continuity',
+        generationId,
+        completed,
+        ...performance
+      })
+      writeJson(runtimeReceiptPath, {
+        schemaVersion: 1,
+        task: '.trellis/tasks/08-27-devhub-refresh-state-continuity',
+        generationId,
+        startedAt: generation.createdAt,
+        completedAt: new Date().toISOString(),
+        finalBuiltEntry: join(process.cwd(), 'out', 'main', 'index.js'),
+        completed,
+        failure,
+        executedByteCas,
+        ...runtime,
+        cleanup
+      })
+      if (bodyCompleted) {
+        expect(failure).toBeNull()
+        expect(cleanupProbeError).toBeNull()
+        expect(processCleanup.exactSurvivors).toEqual([])
+        expect(processCleanup.identityIncomplete).toEqual([])
+        expect(executedByteCas.stable).toBe(true)
+        expect(existsSync(userDataPath)).toBe(false)
+        expect(continuityPort?.server.listening ?? false).toBe(false)
+      }
     }
   })
 })

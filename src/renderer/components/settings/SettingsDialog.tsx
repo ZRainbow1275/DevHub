@@ -1,15 +1,24 @@
-import { useState, useEffect, useCallback, useRef, type CSSProperties } from 'react'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useId, type CSSProperties } from 'react'
+import { CLOSE_PREFERENCE_WRITE_ERROR, closePreferenceSchema, type ClosePreference } from '@shared/schemas/window-close'
+import type { OsNotificationTestResult } from '@shared/schemas/notification'
 import type {
   AppSettings,
+  AppSettingsUpdate,
   AppearanceSettings,
   ScanSettings,
   ProcessSettings,
+  ProcessColumn,
+  ProcessDefaultSort,
+  ProcessDensity,
+  ProcessGroupBy,
+  ProcessSortDirection,
+  ProcessViewPreference,
+  ProcessZombiePolicy,
   NotificationSettings,
   PortPopoutSettings,
   PortPopoutSyncDirection,
   WindowSettings,
   AdvancedSettings,
-  ThemeOption,
   FontSize,
   SidebarPosition,
   LayoutMode,
@@ -41,6 +50,13 @@ import {
   DEFAULT_SETTINGS,
   LAYOUT_MODE_CHANGE_EVENT,
   LAYOUT_MODE_STORAGE_KEY,
+  PROCESS_COLUMN_VALUES,
+  PROCESS_DEFAULT_SORT_VALUES,
+  PROCESS_DENSITY_VALUES,
+  PROCESS_GROUP_BY_VALUES,
+  PROCESS_SORT_DIRECTION_VALUES,
+  PROCESS_VIEW_VALUES,
+  PROCESS_ZOMBIE_POLICY_VALUES,
   THEME_DECORATION_KIND_VALUES,
   THEME_DECORATION_POSITION_VALUES,
   deepMergeSettings
@@ -60,9 +76,11 @@ import {
   UploadIcon,
   PlusIcon,
   TrashIcon,
+  CopyIcon,
+  ExternalLinkIcon,
 } from '../icons'
 import { useTheme, type MotionLevel, type RadiusFamily, type ThemeName, type ThemeState } from '../../hooks/useTheme'
-import { HOLIDAY_THEME_DEFINITIONS, THEME_DECORATION_CHANGE_EVENT, THEME_DECORATION_BUILTIN_COUNT, THEME_PRESETS, getPaletteDesignState, normalizeThemeDecorationConfig } from '../../theme/theme-language'
+import { HOLIDAY_THEME_DEFINITIONS, THEME_DECORATION_CHANGE_EVENT, normalizeThemeDecorationConfig } from '../../theme/theme-language'
 import { svgSanitizer } from '../../services/SvgSanitizer'
 import { defaultThemeSoundConfig } from '../../services/ThemeSounds'
 import { buildThemePack, serializeThemePack, type ThemePackTokens } from '../../theme/theme-pack'
@@ -73,7 +91,13 @@ import { LocaleSwitcher } from '../i18n/LocaleSwitcher'
 import { useA11yRuntime } from '../../hooks/useA11yRuntime'
 import { useAnnounce } from '../../hooks/useAnnounce'
 import { useT } from '../../hooks/useT'
+import { retainWorkbench } from '../../utils/workbenchRetention'
+import type { TranslationKey } from '../../i18n/keys'
 import { STATUSBAR_CONFIG_CHANGE_EVENT } from '../statusbar/statusbar-model'
+import { localizeStatusTileLabel } from '../statusbar/statusTileI18n'
+import { DevHubBrandMark } from '../brand/DevHubBrandMark'
+import { useScanModeStore } from '../../stores/scanModeStore'
+import { PALETTE_CARDS, PaletteGrid } from './PaletteGrid'
 
 // ============ Types ============
 
@@ -83,8 +107,8 @@ const DASHBOARD_GRID_FLAG: FeatureFlagName = 'R8.B.dashboard.grid'
 
 interface CategoryDef {
   key: SettingsCategory
-  label: string
-  sublabel: string
+  labelKey: TranslationKey
+  sublabelKey: TranslationKey
   icon: React.ComponentType<{ size?: number; className?: string }>
 }
 
@@ -93,9 +117,9 @@ function isPlainSettingsObject(value: unknown): value is Record<string, unknown>
 }
 
 function mergePendingSettingsUpdates(
-  base: Partial<AppSettings>,
-  updates: Partial<AppSettings>
-): Partial<AppSettings> {
+  base: AppSettingsUpdate,
+  updates: AppSettingsUpdate
+): AppSettingsUpdate {
   const merge = (target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> => {
     const result = { ...target }
     for (const key of Object.keys(source)) {
@@ -111,102 +135,31 @@ function mergePendingSettingsUpdates(
   return merge(
     base as Record<string, unknown>,
     updates as Record<string, unknown>
-  ) as Partial<AppSettings>
+  ) as AppSettingsUpdate
+}
+
+function withoutProcessModeIntent(updates: AppSettingsUpdate): AppSettingsUpdate {
+  const process = updates.process as Partial<ProcessSettings> | undefined
+  if (!process || !Object.prototype.hasOwnProperty.call(process, 'showSystemProcesses')) return updates
+  const { showSystemProcesses: _modeIntent, ...otherProcessFields } = process
+  const next = { ...updates }
+  if (Object.keys(otherProcessFields).length > 0) {
+    next.process = otherProcessFields as ProcessSettings
+  } else {
+    delete next.process
+  }
+  return next
 }
 
 const CATEGORIES: CategoryDef[] = [
-  { key: 'appearance', label: '外观', sublabel: 'APPEARANCE', icon: PaletteIcon },
-  { key: 'scan', label: '扫描', sublabel: 'SCAN', icon: ScanIcon },
-  { key: 'process', label: '进程', sublabel: 'PROCESS', icon: ProcessIcon },
-  { key: 'notification', label: '通知', sublabel: 'NOTIFICATION', icon: BellIcon },
-  { key: 'window', label: '窗口', sublabel: 'WINDOW', icon: LayoutIcon },
-  { key: 'signal', label: '信号', sublabel: 'SIGNAL', icon: ProcessIcon },
-  { key: 'data', label: '数据', sublabel: 'OWNERSHIP', icon: FolderIcon },
-  { key: 'advanced', label: '高级', sublabel: 'ADVANCED', icon: WrenchIcon },
-]
-
-interface ThemeDef {
-  key: ThemeName
-  name: string
-  desc: string
-  colors: [string, string, string]
-  previewBg: string
-  previewBorder: string
-  previewRadius: string
-  previewFont: string
-}
-
-const THEMES: ThemeDef[] = [
-  {
-    key: 'constructivism',
-    name: '构成主义',
-    desc: '暗色·红金·工业·紧凑',
-    colors: ['#1a1814', '#d64545', '#c9a227'],
-    previewBg: '#1a1814',
-    previewBorder: '2px solid #d64545',
-    previewRadius: '2px',
-    previewFont: 'uppercase',
-  },
-  {
-    key: 'cyberpunk',
-    name: '赛博朋克',
-    desc: '暗色·霓虹·发光·未来',
-    colors: ['#0a0a12', '#00ffff', '#ff00aa'],
-    previewBg: '#0a0a12',
-    previewBorder: '1px solid rgba(0, 255, 255, 0.4)',
-    previewRadius: '8px',
-    previewFont: 'uppercase',
-  },
-  {
-    key: 'swiss',
-    name: '瑞士极简',
-    desc: '亮色·黑白·方角·克制',
-    colors: ['#ffffff', '#1a1a1a', '#ff0000'],
-    previewBg: '#ffffff',
-    previewBorder: '1px solid #e8e8e8',
-    previewRadius: '0px',
-    previewFont: 'none',
-  },
-  {
-    key: 'modern-light',
-    name: '现代明亮',
-    desc: '亮色·蓝白·圆角·专业',
-    colors: ['#f8f9fa', '#3b82f6', '#f59e0b'],
-    previewBg: '#f8f9fa',
-    previewBorder: 'none',
-    previewRadius: '16px',
-    previewFont: 'none',
-  },
-  {
-    key: 'warm-light',
-    name: '暖光',
-    desc: '亮色·铜金·柔和·温暖',
-    colors: ['#faf8f5', '#b85c38', '#c9a227'],
-    previewBg: '#faf8f5',
-    previewBorder: '1px dashed #b85c38',
-    previewRadius: '6px',
-    previewFont: 'none',
-  },
-  {
-    key: 'dark',
-    name: '暗色控制台',
-    desc: '暗色·钴蓝·柔边·稳态',
-    colors: ['#0b1120', '#3b82f6', '#8b5cf6'],
-    previewBg: '#0b1120',
-    previewBorder: '1px solid rgba(255,255,255,0.08)',
-    previewRadius: '10px',
-    previewFont: 'none',
-  },
-  {
-    key: 'light',
-    name: '浅色控制台',
-    desc: '亮色·靛蓝·柔边·清爽',
-    colors: ['#f8fafc', '#6366f1', '#10b981'],
-    previewBg: '#f8fafc',
-    previewBorder: '1px solid rgba(79,70,229,0.14)',
-    previewRadius: '14px',
-    previewFont: 'none',
-  },
+  { key: 'appearance', labelKey: 'settings.categories.appearance.label', sublabelKey: 'settings.categories.appearance.sublabel', icon: PaletteIcon },
+  { key: 'scan', labelKey: 'settings.categories.scan.label', sublabelKey: 'settings.categories.scan.sublabel', icon: ScanIcon },
+  { key: 'process', labelKey: 'settings.categories.process.label', sublabelKey: 'settings.categories.process.sublabel', icon: ProcessIcon },
+  { key: 'notification', labelKey: 'settings.categories.notification.label', sublabelKey: 'settings.categories.notification.sublabel', icon: BellIcon },
+  { key: 'window', labelKey: 'settings.categories.window.label', sublabelKey: 'settings.categories.window.sublabel', icon: LayoutIcon },
+  { key: 'signal', labelKey: 'settings.categories.signal.label', sublabelKey: 'settings.categories.signal.sublabel', icon: ProcessIcon },
+  { key: 'data', labelKey: 'settings.categories.data.label', sublabelKey: 'settings.categories.data.sublabel', icon: FolderIcon },
+  { key: 'advanced', labelKey: 'settings.categories.advanced.label', sublabelKey: 'settings.categories.advanced.sublabel', icon: WrenchIcon },
 ]
 
 const DECORATION_LABELS: Record<ThemeDecorationKind, string> = {
@@ -231,24 +184,24 @@ const DECORATION_POSITION_LABELS: Record<ThemeDecorationPosition, string> = {
   header: '头部',
 }
 
-const STATUSBAR_TILE_LABELS: Record<StatusTile['id'], string> = {
-  cpu: 'CPU',
-  mem: '内存',
-  net: '网络',
-  battery: '电池',
-  projects: '项目',
-  'ai-tasks': 'AI 任务',
-  'public-ports': '公网端口',
-  'listening-ports': '监听端口',
-  notifications: '通知',
-  popouts: '浮卡',
-  theme: '主题',
-  cmdk: '命令面板',
-  time: '时间'
-}
+const STATUSBAR_TILE_IDS = new Set<StatusTile['id']>([
+  'cpu',
+  'mem',
+  'net',
+  'battery',
+  'projects',
+  'ai-tasks',
+  'public-ports',
+  'listening-ports',
+  'notifications',
+  'popouts',
+  'theme',
+  'cmdk',
+  'time'
+])
 
 function isStatusbarTileId(value: string): value is StatusTile['id'] {
-  return Object.prototype.hasOwnProperty.call(STATUSBAR_TILE_LABELS, value)
+  return STATUSBAR_TILE_IDS.has(value as StatusTile['id'])
 }
 
 // ============ Props ============
@@ -268,26 +221,34 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
   const { t } = useT()
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [activeCategory, setActiveCategory] = useState<SettingsCategory>('appearance')
-  const [availableDrives, setAvailableDrives] = useState<string[]>([])
   const [statusbarConfig, setStatusbarConfig] = useState<StatusbarConfig | null>(null)
   const [statusbarConfigError, setStatusbarConfigError] = useState<string | null>(null)
-  const { theme, themeState, setTheme, setDensity, setRadiusFamily, setMotionLevel, applyPreset } = useTheme()
+  const { theme, themeState, setTheme, previewThemeState } = useTheme()
   const navRef = useRef<HTMLDivElement>(null)
+  const panelScrollRef = useRef<HTMLDivElement>(null)
   const emitSettingsChange = useCallback((nextSettings: AppSettings) => {
     window.dispatchEvent(new CustomEvent<AppSettings>(APP_SETTINGS_CHANGE_EVENT, { detail: nextSettings }))
   }, [])
 
   useEffect(() => {
+    if (!isOpen || embedded) return
+    const previous = document.activeElement
+    return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus() }
+  }, [isOpen, embedded])
+
+  useLayoutEffect(() => {
+    if (panelScrollRef.current) panelScrollRef.current.scrollTop = 0
+  }, [activeCategory])
+
+  useEffect(() => {
     if (isOpen) {
       const devhub = window.devhub
       const loadSettings = devhub?.settings?.get?.() || Promise.resolve(null)
-      const loadDrives = devhub?.system?.getDrives?.() || Promise.resolve([])
       const loadStatusbarConfig = devhub?.r8?.statusbar?.getConfig?.() || Promise.resolve(null)
 
-      Promise.all([loadSettings, loadDrives, loadStatusbarConfig])
-        .then(([s, drives, config]) => {
+      Promise.all([loadSettings, loadStatusbarConfig])
+        .then(([s, config]) => {
           if (s) setSettings(s)
-          if (drives) setAvailableDrives(drives)
           if (config) setStatusbarConfig(statusbarConfigSchema.parse(config))
           setStatusbarConfigError(null)
         })
@@ -299,30 +260,49 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
   }, [isOpen])
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pendingUpdatesRef = useRef<Partial<AppSettings>>({})
-  const handleSave = useCallback(async (updates: Partial<AppSettings>): Promise<void> => {
+  const pendingUpdatesRef = useRef<AppSettingsUpdate>({})
+  const writesInFlight = useRef(0)
+  useLayoutEffect(() => retainWorkbench(() => (
+    Object.keys(pendingUpdatesRef.current).length > 0 || writesInFlight.current > 0
+  )), [])
+  const appearanceRevisionRef = useRef(0)
+  const handleSave = useCallback(async (updates: AppSettingsUpdate): Promise<void> => {
     const devhub = window.devhub
     if (!devhub?.settings?.update) return
-    pendingUpdatesRef.current = mergePendingSettingsUpdates(pendingUpdatesRef.current, updates)
-    setSettings((current) => (current ? deepMergeSettings(current, updates) : current))
+    const sparseUpdates = withoutProcessModeIntent(updates)
+    if (Object.keys(sparseUpdates).length === 0) return
+    if (sparseUpdates.appearance) appearanceRevisionRef.current += 1
+    pendingUpdatesRef.current = mergePendingSettingsUpdates(pendingUpdatesRef.current, sparseUpdates)
+    setSettings((current) => (current ? deepMergeSettings(current, sparseUpdates) : current))
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     return new Promise<void>((resolve) => {
       saveTimerRef.current = setTimeout(async () => {
         const merged = pendingUpdatesRef.current
         pendingUpdatesRef.current = {}
+        const appearanceRevision = appearanceRevisionRef.current
+        const superseded = () => merged.appearance && appearanceRevision !== appearanceRevisionRef.current
+        writesInFlight.current += 1
         try {
           const updated = await devhub.settings.update(merged)
+          if (superseded()) return
           setSettings(updated)
           emitSettingsChange(updated)
         } catch (error) {
           console.error('Failed to save settings:', error)
           try {
             const restored = await devhub.settings.get?.()
-            if (restored) setSettings(restored)
+            if (restored && !superseded()) {
+              setSettings(restored)
+              if (merged.appearance) {
+                emitSettingsChange(restored)
+                localStorage.setItem('devhub:density', restored.appearance.informationDensity)
+              }
+            }
           } catch (restoreError) {
             console.error('Failed to restore settings after save error:', restoreError)
           }
         } finally {
+          writesInFlight.current -= 1
           resolve()
         }
       }, 300)
@@ -347,6 +327,24 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
       throw error
     }
   }, [])
+
+  const saveClosePreference = useCallback(async (preference: ClosePreference): Promise<void> => {
+    const bridge = window.devhub?.window?.setClosePreference
+    if (!bridge) throw new Error('E_UNAVAILABLE:close preference bridge')
+    const updated = await bridge(closePreferenceSchema.parse(preference))
+    if (updated.advanced.closePreference !== preference) throw new Error(CLOSE_PREFERENCE_WRITE_ERROR)
+    setSettings(updated)
+    emitSettingsChange(updated)
+  }, [emitSettingsChange])
+
+  const saveLowMemoryRendering = useCallback(async (enabled: boolean): Promise<void> => {
+    const bridge = window.devhub?.settings
+    if (!bridge?.lowMemoryRenderingSupported) throw new Error('E_UNAVAILABLE:low-memory rendering')
+    const updated = await bridge.update({ advanced: { lowMemoryRendering: enabled } })
+    if (updated.advanced.lowMemoryRendering !== enabled) throw new Error('E_SETTINGS_WRITE:low-memory rendering')
+    setSettings(updated)
+    emitSettingsChange(updated)
+  }, [emitSettingsChange])
 
   const resetStatusbarConfig = useCallback(async (): Promise<void> => {
     const api = window.devhub?.r8?.statusbar
@@ -472,7 +470,7 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
       className={
         embedded
           ? 'bg-surface-900 w-full h-full shadow-none flex flex-col relative radius-sm'
-          : 'bg-surface-900 border-2 border-surface-600 w-full max-w-4xl mx-4 shadow-elevated flex flex-col relative radius-md h-[min(85vh,56rem)] max-h-[92vh] min-h-[480px]'
+          : 'bg-surface-900 border-2 border-surface-600 w-full max-w-4xl mx-4 shadow-elevated flex flex-col relative radius-md h-[min(85vh,56rem)] max-h-[92vh] min-h-[min(480px,92vh)]'
       }
     >
       {/* Diagonal decoration */}
@@ -501,13 +499,16 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
             <p className="text-xs text-text-muted">{t('settings.eyebrow', 'APPLICATION SETTINGS')}</p>
           </div>
         </div>
-        <button
-          aria-label={t('settings.close', 'Close settings')}
-          onClick={onClose}
-          className="btn-icon-sm text-text-muted hover:text-text-primary"
-        >
-          <CloseIcon size={20} />
-        </button>
+        {!embedded && (
+          <button
+            aria-label={t('settings.close', 'Close settings')}
+            onClick={onClose}
+            className="btn-icon-sm text-text-muted hover:text-text-primary"
+            data-testid="settings-close-button"
+          >
+            <CloseIcon size={20} />
+          </button>
+        )}
       </div>
 
       {/* Body: Left Nav + Right Panel. Embedded variant stacks the nav above the
@@ -526,21 +527,22 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
           {CATEGORIES.map((cat) => {
             const Icon = cat.icon
             const isActive = activeCategory === cat.key
+            const label = t(cat.labelKey)
             return (
               <button
                 key={cat.key}
                 onClick={() => setActiveCategory(cat.key)}
-                className={`nav-item ${isActive ? 'nav-item-active' : ''} ${embedded ? 'flex-shrink-0' : ''}`}
+                className={`nav-item content-tab-transition ${isActive ? 'nav-item-active' : ''} ${embedded ? 'flex-shrink-0' : ''}`}
                 aria-current={isActive ? 'page' : undefined}
-                title={embedded ? cat.label : undefined}
+                title={embedded ? label : undefined}
               >
                 <Icon size={16} className="flex-shrink-0" />
                 {embedded ? (
-                  <span className="text-xs font-medium truncate">{cat.label}</span>
+                  <span className="text-xs font-medium truncate">{label}</span>
                 ) : (
                   <div className="flex flex-col min-w-0 flex-1">
-                    <span className="text-sm font-medium truncate">{cat.label}</span>
-                    <span className="text-[10px] text-text-muted tracking-wider truncate">{cat.sublabel}</span>
+                    <span className="text-sm font-medium truncate">{label}</span>
+                    <span className="text-[10px] text-text-muted tracking-wider truncate">{t(cat.sublabelKey)}</span>
                   </div>
                 )}
               </button>
@@ -549,22 +551,18 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
         </nav>
 
         {/* Active Panel */}
-        <div className={`flex-1 overflow-y-auto ${embedded ? 'p-4' : 'p-6'}`}>
+        <div ref={panelScrollRef} className={`flex-1 overflow-y-auto ${embedded ? 'p-4' : 'p-6'}`}>
           {!settings ? (
             <div className="text-text-muted text-center py-8">{t('settings.loading', 'Loading...')}</div>
           ) : (
-            <>
+            <div key={activeCategory} className="content-switch-enter">
               {activeCategory === 'appearance' && (
                 <AppearancePanel
                   settings={settings}
                   onSave={handleSave}
                   theme={theme}
                   themeState={themeState}
-                  setTheme={setTheme}
-                  setDensity={setDensity}
-                  setRadiusFamily={setRadiusFamily}
-                  setMotionLevel={setMotionLevel}
-                  applyPreset={applyPreset}
+                  previewThemeState={previewThemeState}
                   statusbarConfig={statusbarConfig}
                   statusbarConfigError={statusbarConfigError}
                   onStatusbarConfigChange={saveStatusbarConfig}
@@ -572,7 +570,7 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
                 />
               )}
               {activeCategory === 'scan' && (
-                <ScanPanel settings={settings} onSave={handleSave} availableDrives={availableDrives} />
+                <ScanPanel settings={settings} onSave={handleSave} />
               )}
               {activeCategory === 'process' && (
                 <ProcessPanel settings={settings} onSave={handleSave} />
@@ -593,25 +591,18 @@ export function SettingsDialog({ isOpen, onClose, embedded = false }: SettingsDi
                 <AdvancedPanel
                   settings={settings}
                   onSave={handleSave}
+                  onSaveClosePreference={saveClosePreference}
+                  onSaveLowMemoryRendering={saveLowMemoryRendering}
                   onExport={handleExportSettings}
                   onImport={handleImportSettings}
                   onReset={handleResetDefaults}
                 />
               )}
-            </>
+            </div>
           )}
         </div>
       </div>
 
-      {/* Footer */}
-      <div className="flex justify-end gap-3 px-6 py-3 border-t-2 border-surface-700 relative z-10 flex-shrink-0">
-        <button
-          onClick={onClose}
-          className="px-4 py-2 text-text-secondary hover:bg-surface-800 transition-colors radius-sm"
-        >
-          关闭
-        </button>
-      </div>
     </div>
   )
 
@@ -647,41 +638,59 @@ function SettingToggle({
   checked,
   onChange,
   testId,
+  disabled = false,
+  ariaBusy = false,
+  ariaDescribedBy,
 }: {
   label: string
   description?: string
   checked: boolean
   onChange: (checked: boolean) => void
   testId?: string
+  disabled?: boolean
+  ariaBusy?: boolean
+  ariaDescribedBy?: string
 }) {
   return (
     <div
-      className="flex items-center justify-between p-3 bg-surface-800 hover:bg-surface-700 transition-colors cursor-pointer border-l-3 border-surface-600 radius-sm"
+      className={`flex items-center justify-between p-3 bg-surface-800 hover:bg-surface-700 transition-colors border-l-3 border-surface-600 radius-sm ${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
       data-testid={testId}
-      onClick={() => onChange(!checked)}
+      aria-busy={ariaBusy || undefined}
+      aria-disabled={disabled || undefined}
+      onClick={() => { if (!disabled) onChange(!checked) }}
     >
       <div className="flex flex-col min-w-0 flex-1 mr-3">
         <span className="text-text-secondary text-sm truncate">{label}</span>
         {description && <span className="text-text-muted text-xs mt-0.5 line-clamp-2">{description}</span>}
       </div>
-      <div
+      <button
+        type="button"
         role="switch"
         aria-checked={checked}
         aria-label={label}
-        tabIndex={0}
+        aria-disabled={disabled || undefined}
+        aria-busy={ariaBusy || undefined}
+        aria-describedby={ariaDescribedBy}
+        disabled={disabled}
+        tabIndex={disabled ? -1 : 0}
         onKeyDown={(e) => {
+          if (disabled) return
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             onChange(!checked)
           }
         }}
-        onClick={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation()
+          if (disabled) return
+          onChange(!checked)
+        }}
         className={`relative w-10 h-5 transition-colors cursor-pointer flex-shrink-0 ${checked ? 'bg-accent' : 'bg-surface-600'} radius-sm`}
       >
         <div
           className={`absolute top-0.5 w-4 h-4 bg-white transition-transform ${checked ? 'translate-x-5' : 'translate-x-0.5'} radius-sm`}
         />
-      </div>
+      </button>
     </div>
   )
 }
@@ -696,6 +705,8 @@ function SettingSlider({
   step,
   unit,
   displayValue,
+  minDisplayValue,
+  maxDisplayValue,
   onChange,
 }: {
   label: string
@@ -705,6 +716,8 @@ function SettingSlider({
   step: number
   unit?: string
   displayValue?: string
+  minDisplayValue?: string | number
+  maxDisplayValue?: string | number
   onChange: (value: number) => void
 }) {
   return (
@@ -718,6 +731,7 @@ function SettingSlider({
         </span>
       </div>
       <input
+        aria-label={label}
         type="range"
         min={min}
         max={max}
@@ -727,8 +741,8 @@ function SettingSlider({
         className="w-full h-1.5 bg-surface-600 appearance-none cursor-pointer accent-accent radius-none"
       />
       <div className="flex justify-between text-[10px] text-text-muted mt-1">
-        <span>{min}{unit && ` ${unit}`}</span>
-        <span>{max}{unit && ` ${unit}`}</span>
+        <span>{minDisplayValue ?? min}{unit && ` ${unit}`}</span>
+        <span>{maxDisplayValue ?? max}{unit && ` ${unit}`}</span>
       </div>
     </div>
   )
@@ -741,11 +755,13 @@ function SettingSelect<T extends string>({
   value,
   options,
   onChange,
+  disabled = false,
 }: {
   label: string
   value: T
   options: { value: T; label: string }[]
   onChange: (value: T) => void
+  disabled?: boolean
 }) {
   return (
     <div
@@ -756,6 +772,7 @@ function SettingSelect<T extends string>({
         aria-label={label}
         data-testid={`setting-select-${label}`}
         value={value}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.value as T)}
         className="px-3 py-1.5 bg-surface-700 border border-surface-600 text-text-primary text-sm focus:outline-none focus:border-accent radius-sm max-w-[60%] flex-shrink-0"
       >
@@ -784,6 +801,7 @@ function StringListEditor({
   placeholder?: string
   allowBrowse?: boolean
 }) {
+  const { t } = useT()
   const [newItem, setNewItem] = useState('')
 
   const handleAdd = () => {
@@ -805,7 +823,7 @@ function StringListEditor({
     <div className="space-y-2">
       <div className="space-y-1.5">
         {items.length === 0 ? (
-          <p className="text-text-muted text-sm italic px-1">暂无条目</p>
+          <p className="text-text-muted text-sm italic px-1">{t('settings.listEditor.empty')}</p>
         ) : (
           items.map((item) => (
             <div
@@ -816,10 +834,11 @@ function StringListEditor({
                 {item}
               </span>
               <button
-                aria-label={`移除 ${item}`}
+                type="button"
+                aria-label={t('settings.listEditor.removeItem').replace('{{item}}', item)}
                 onClick={() => onRemove(item)}
                 className="btn-icon-sm text-text-muted hover:text-error ml-2 opacity-0 group-hover:opacity-100 transition-opacity"
-                title="移除"
+                title={t('settings.listEditor.remove')}
               >
                 <CloseIcon size={14} />
               </button>
@@ -835,19 +854,23 @@ function StringListEditor({
           onKeyDown={(e) => {
             if (e.key === 'Enter') handleAdd()
           }}
-          placeholder={placeholder ?? '输入新条目...'}
+          placeholder={placeholder ?? t('settings.listEditor.placeholder')}
           className="flex-1 px-4 py-2 bg-surface-800 border-2 border-surface-600 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent radius-sm"
         />
         {allowBrowse && (
           <button
+            type="button"
+            aria-label={t('settings.listEditor.browseFolder')}
             onClick={handleBrowse}
             className="px-3 py-2 bg-surface-800 text-text-secondary hover:bg-surface-700 text-sm transition-colors border-l-2 border-surface-600 radius-sm"
-            title="浏览文件夹"
+            title={t('settings.listEditor.browseFolder')}
           >
             <FolderIcon size={16} />
           </button>
         )}
         <button
+          type="button"
+          aria-label={t('settings.listEditor.add')}
           onClick={handleAdd}
           disabled={!newItem.trim()}
           className="px-3 py-2 bg-accent text-white text-sm hover:bg-accent-600 disabled:opacity-50 transition-colors radius-sm"
@@ -870,6 +893,7 @@ function StatusbarTilesSettings({
   onChange: (config: StatusbarConfig) => Promise<void>
   onReset: () => Promise<void>
 }) {
+  const { t } = useT()
   const [savingTileId, setSavingTileId] = useState<StatusTile['id'] | null>(null)
   const [draggingTileId, setDraggingTileId] = useState<StatusTile['id'] | null>(null)
   const sortedTiles = config ? [...config.tiles].sort((left, right) => left.order - right.order) : []
@@ -909,18 +933,18 @@ function StatusbarTilesSettings({
   return (
     <section>
       <div className="flex items-center justify-between mb-4">
-        <SectionHeader title="状态栏磁贴" borderColor="border-success" />
+        <SectionHeader title={t('settings.statusbar.section')} borderColor="border-success" />
         <button
           type="button"
           data-testid="statusbar-config-reset"
           onClick={() => { void onReset() }}
           className="px-3 py-1.5 text-xs bg-surface-800 border border-surface-600 text-text-muted hover:text-text-primary hover:border-accent transition-colors radius-sm"
         >
-          重置
+          {t('settings.statusbar.reset')}
         </button>
       </div>
       <p className="text-xs text-text-muted mb-3">
-        这些开关直接写入本地状态栏配置，状态栏会在保存后立即应用可见性。
+        {t('settings.statusbar.description')}
       </p>
       {error && (
         <div className="mb-3 text-xs text-error bg-error/10 border border-error/30 p-2 radius-sm" data-testid="statusbar-config-error">
@@ -929,7 +953,7 @@ function StatusbarTilesSettings({
       )}
       {!config ? (
         <div className="text-xs text-text-muted bg-surface-800/50 border border-surface-700 p-3 radius-sm">
-          正在读取状态栏配置。
+          {t('settings.statusbar.loading')}
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-2" data-testid="statusbar-tile-settings">
@@ -960,8 +984,11 @@ function StatusbarTilesSettings({
               onDragEnd={() => setDraggingTileId(null)}
             >
               <SettingToggle
-                label={STATUSBAR_TILE_LABELS[tile.id]}
-                description={`order ${tile.order} / drag to reorder / ${savingTileId === tile.id ? 'saving' : tile.source}`}
+                label={localizeStatusTileLabel(tile, t)}
+                description={`${t('settings.statusbar.tileOrder', 'Order {{order}} · drag to reorder')
+                  .replace('{{order}}', String(tile.order + 1))}${savingTileId === tile.id
+                    ? ` · ${t('settings.statusbar.saving', 'Saving')}`
+                    : ''}`}
                 checked={tile.visible}
                 onChange={(visible) => updateTileVisibility(tile.id, visible)}
               />
@@ -980,11 +1007,7 @@ function AppearancePanel({
   onSave,
   theme,
   themeState,
-  setTheme,
-  setDensity,
-  setRadiusFamily,
-  setMotionLevel,
-  applyPreset,
+  previewThemeState,
   statusbarConfig,
   statusbarConfigError,
   onStatusbarConfigChange,
@@ -994,11 +1017,7 @@ function AppearancePanel({
   onSave: (updates: Partial<AppSettings>) => Promise<void>
   theme: ThemeName
   themeState: ThemeState
-  setTheme: (name: ThemeName) => Promise<void>
-  setDensity: (density: InformationDensity | 'normal') => Promise<void>
-  setRadiusFamily: (radiusFamily: RadiusFamily) => Promise<void>
-  setMotionLevel: (motionLevel: MotionLevel) => Promise<void>
-  applyPreset: (presetId: string) => Promise<void>
+  previewThemeState: (state: ThemeState) => Promise<void>
   statusbarConfig: StatusbarConfig | null
   statusbarConfigError: string | null
   onStatusbarConfigChange: (config: StatusbarConfig) => Promise<void>
@@ -1017,13 +1036,15 @@ function AppearancePanel({
   const [customSvgError, setCustomSvgError] = useState<string | null>(null)
   const [themeSoundConfig, setThemeSoundConfig] = useState<ThemeSoundConfig>(() => defaultThemeSoundConfig(theme))
   const [themeSoundError, setThemeSoundError] = useState<string | null>(null)
-  const activeThemeDefinition = THEMES.find(item => item.key === theme) ?? THEMES[0]
+  const activeThemeDefinition = PALETTE_CARDS.find(item => item.key === theme) ?? PALETTE_CARDS[0]
   const [editorAccentColor, setEditorAccentColor] = useState(activeThemeDefinition.colors[1])
   const [editorCardRadiusPx, setEditorCardRadiusPx] = useState(Number.parseInt(activeThemeDefinition.previewRadius, 10) || 8)
   const [editorSpacingBasePx, setEditorSpacingBasePx] = useState(activeDensity === 'compact' ? 4 : activeDensity === 'comfortable' ? 10 : 6)
   const [editorMotionNormalMs, setEditorMotionNormalMs] = useState(activeMotionLevel === 'reduced' ? 0 : activeMotionLevel === 'expressive' ? 240 : 200)
+  const editorTokensTouchedRef = useRef(false)
 
   useEffect(() => {
+    if (editorTokensTouchedRef.current) return
     setEditorAccentColor(activeThemeDefinition.colors[1])
     setEditorCardRadiusPx(Number.parseInt(activeThemeDefinition.previewRadius, 10) || 8)
     setEditorSpacingBasePx(activeDensity === 'compact' ? 4 : activeDensity === 'comfortable' ? 10 : 6)
@@ -1097,7 +1118,7 @@ function AppearancePanel({
   const handleSvgUpload = async (file: File | undefined) => {
     if (!file) return
     setCustomSvgError(null)
-    setCustomSvgStatus('正在校验 SVG')
+    setCustomSvgStatus(t('settings.appearance.decoration.validatingSvg'))
 
     try {
       const raw = await file.text()
@@ -1107,7 +1128,7 @@ function AppearancePanel({
       await loadCustomSvgs()
       const positions = activeDecoration.positions.length > 0 ? activeDecoration.positions : ['global-background' as const]
       updateDecoration({ kind: 'custom-svg', customSvgId: result.id, positions })
-      setCustomSvgStatus(`已保存 ${result.entry.name}`)
+      setCustomSvgStatus(t('settings.appearance.decoration.savedSvg').replace('{{name}}', result.entry.name))
     } catch (error) {
       setCustomSvgStatus(null)
       setCustomSvgError(error instanceof Error ? error.message : String(error))
@@ -1124,7 +1145,7 @@ function AppearancePanel({
       if (activeDecoration.customSvgId === entry.id) {
         updateDecoration({ kind: 'none', customSvgId: undefined })
       }
-      setCustomSvgStatus(`已删除 ${entry.name}`)
+      setCustomSvgStatus(t('settings.appearance.decoration.deletedSvg').replace('{{name}}', entry.name))
     } catch (error) {
       setCustomSvgError(error instanceof Error ? error.message : String(error))
     }
@@ -1181,147 +1202,42 @@ function AppearancePanel({
   return (
     <div className="space-y-6">
       <section>
-        <SectionHeader title="设计语言" />
+        <SectionHeader title={t('settings.appearance.designLanguage', 'Design language')} />
+        <p className="mb-3 text-xs leading-5 text-text-muted">
+          {t('settings.appearance.designLanguageDescription', 'Choose one visual language card. Its recommended density, geometry, and motion are applied together and remain adjustable below.')}
+        </p>
         <SettingToggle
-          label="跟随系统主题"
-          description="启用后按系统 light / dark 外观自动选择 DevHub light 或 dark palette"
+          label={t('settings.appearance.followSystemTheme')}
+          description={t('settings.appearance.followSystemThemeDescription')}
           checked={appearance.followSystemTheme}
           onChange={(v) => updateAppearance({ followSystemTheme: v })}
         />
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 settings-theme-grid">
-          {THEMES.map((t) => {
-            const isActive = theme === t.key
-            const designState = getPaletteDesignState(t.key, activeDensity)
-            return (
-              <button
-                key={t.key}
-                data-testid={`palette-option-${t.key}`}
-                onClick={() => {
-                  const nextDecoration = normalizeThemeDecorationConfig(undefined, t.key)
-                  void setTheme(t.key)
-                  updateAppearance({
-                    theme: t.key as ThemeOption,
-                    followSystemTheme: false,
-                    radiusFamily: designState.radiusFamily,
-                    motionLevel: designState.motionLevel,
-                    decoration: nextDecoration
-                  })
-                  window.dispatchEvent(new CustomEvent<ThemeDecorationConfig>(THEME_DECORATION_CHANGE_EVENT, { detail: nextDecoration }))
-                }}
-                className={`relative p-3 border-2 transition-all text-left ${
-                  isActive ? 'border-accent bg-surface-800' : 'border-surface-600 bg-surface-800/50 hover:border-surface-500'
-                } radius-md`}
-              >
-                {isActive && (
-                  <div className="absolute top-1.5 right-1.5">
-                    <CheckIcon size={14} className="text-accent" />
-                  </div>
-                )}
-                <div
-                  style={{
-                    width: '100%',
-                    height: '3.25rem',
-                    marginBottom: '0.5rem',
-                    background: t.previewBg,
-                    border: t.previewBorder,
-                    borderRadius: t.previewRadius,
-                    boxShadow: isActive ? '0 0 0 2px var(--accent)' : 'none',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.25rem',
-                    padding: '0.375rem 0.5rem',
-                    overflow: 'hidden',
-                    position: 'relative',
-                  }}
-                >
-                  <div style={{
-                    height: '0.4375rem',
-                    width: '60%',
-                    background: t.colors[1],
-                    borderRadius: t.previewRadius,
-                    opacity: 0.9,
-                  }} />
-                  <div style={{ display: 'flex', gap: '0.25rem', alignItems: 'center' }}>
-                    <div style={{
-                      height: '0.3125rem',
-                      width: '30%',
-                      background: t.colors[2],
-                      borderRadius: t.previewRadius,
-                      opacity: 0.7,
-                    }} />
-                    <div style={{
-                      height: '0.3125rem',
-                      width: '20%',
-                      background: t.colors[1],
-                      borderRadius: t.previewRadius,
-                      opacity: 0.4,
-                    }} />
-                  </div>
-                  <div style={{ display: 'flex', gap: '0.1875rem', marginTop: 'auto' }}>
-                    {t.colors.map((c, i) => (
-                      <div
-                        key={i}
-                        style={{
-                          width: '0.75rem',
-                          height: '0.75rem',
-                          background: c,
-                          borderRadius: t.previewRadius,
-                          border: '1px solid rgba(128,128,128,0.2)',
-                        }}
-                      />
-                    ))}
-                  </div>
-                </div>
-                <div className="text-sm font-medium text-text-primary truncate">{t.name}</div>
-                <div className="text-xs text-text-muted truncate">{t.desc}</div>
-              </button>
-            )
-          })}
-        </div>
-      </section>
-
-      <section>
-        <SectionHeader title="预设组合" borderColor="border-gold" />
-        <div className="grid grid-cols-2 gap-3 settings-preset-grid">
-          {THEME_PRESETS.map((preset) => {
-            const isActive = themeState.palette === preset.state.palette &&
-              activeDensity === preset.state.density &&
-              activeRadiusFamily === preset.state.radiusFamily &&
-              activeMotionLevel === preset.state.motionLevel
-            return (
-              <button
-                key={preset.id}
-                data-testid={`theme-preset-${preset.id}`}
-                onClick={() => {
-                  const nextDecoration = normalizeThemeDecorationConfig(undefined, preset.state.palette)
-                  void applyPreset(preset.id)
-                  updateAppearance({
-                    theme: preset.state.palette,
-                    informationDensity: preset.state.density,
-                    radiusFamily: preset.state.radiusFamily,
-                    motionLevel: preset.state.motionLevel,
-                    decoration: nextDecoration
-                  })
-                  window.dispatchEvent(new CustomEvent<ThemeDecorationConfig>(THEME_DECORATION_CHANGE_EVENT, { detail: nextDecoration }))
-                  localStorage.setItem('devhub:density', preset.state.density)
-                }}
-                className={`p-3 border text-left transition-all ${
-                  isActive ? 'border-accent bg-accent/10' : 'border-surface-700 bg-surface-850 hover:border-surface-500'
-                } radius-md`}
-              >
-                <div className="text-sm font-bold text-text-primary uppercase tracking-wide">{preset.name}</div>
-                <div className="text-xs text-text-muted mt-1">{preset.description}</div>
-                <div className="text-[10px] text-text-muted mt-2 font-mono uppercase">
-                  {preset.state.density} / {preset.state.radiusFamily} / {preset.state.motionLevel}
-                </div>
-              </button>
-            )
-          })}
-        </div>
+        <PaletteGrid
+          theme={theme}
+          themeState={themeState}
+          activeDensity={activeDensity}
+          activeRadiusFamily={activeRadiusFamily}
+          activeMotionLevel={activeMotionLevel}
+          onSelect={(designState) => {
+            editorTokensTouchedRef.current = false
+            const nextDecoration = normalizeThemeDecorationConfig(undefined, designState.palette)
+            void previewThemeState(designState)
+            updateAppearance({
+              theme: designState.palette,
+              followSystemTheme: false,
+              informationDensity: designState.density,
+              radiusFamily: designState.radiusFamily,
+              motionLevel: designState.motionLevel,
+              decoration: nextDecoration
+            })
+            localStorage.setItem('devhub:density', designState.density)
+            window.dispatchEvent(new CustomEvent<ThemeDecorationConfig>(THEME_DECORATION_CHANGE_EVENT, { detail: nextDecoration }))
+          }}
+        />
       </section>
 
       <section data-testid="theme-preview-editor">
-        <SectionHeader title="主题预览与编辑器" borderColor="border-info" />
+        <SectionHeader title={t('settings.themeEditor.section')} borderColor="border-info" />
         <div className="grid grid-cols-1 lg:grid-cols-[1.25fr_0.75fr] gap-4">
           <div
             className="p-4 bg-surface-850 border border-surface-700 radius-md min-w-0"
@@ -1396,13 +1312,16 @@ function AppearancePanel({
                 data-testid="theme-editor-accent"
                 type="color"
                 value={editorAccentColor}
-                onChange={(event) => setEditorAccentColor(event.currentTarget.value)}
+                onChange={(event) => {
+                  editorTokensTouchedRef.current = true
+                  setEditorAccentColor(event.currentTarget.value)
+                }}
                 className="w-full h-9 bg-transparent"
               />
             </label>
-            <SettingSlider label={t('settings.themeEditor.cardRadiusToken', 'Card radius token')} value={editorCardRadiusPx} min={0} max={32} step={1} unit="px" onChange={setEditorCardRadiusPx} />
-            <SettingSlider label={t('settings.themeEditor.spacingBaseToken', 'Spacing base token')} value={editorSpacingBasePx} min={2} max={16} step={1} unit="px" onChange={setEditorSpacingBasePx} />
-            <SettingSlider label={t('settings.themeEditor.motionNormalToken', 'Motion normal token')} value={editorMotionNormalMs} min={0} max={500} step={10} unit="ms" onChange={setEditorMotionNormalMs} />
+            <SettingSlider label={t('settings.themeEditor.cardRadiusToken', 'Card radius token')} value={editorCardRadiusPx} min={0} max={32} step={1} unit="px" onChange={(value) => { editorTokensTouchedRef.current = true; setEditorCardRadiusPx(value) }} />
+            <SettingSlider label={t('settings.themeEditor.spacingBaseToken', 'Spacing base token')} value={editorSpacingBasePx} min={2} max={16} step={1} unit="px" onChange={(value) => { editorTokensTouchedRef.current = true; setEditorSpacingBasePx(value) }} />
+            <SettingSlider label={t('settings.themeEditor.motionNormalToken', 'Motion normal token')} value={editorMotionNormalMs} min={0} max={500} step={10} unit="ms" onChange={(value) => { editorTokensTouchedRef.current = true; setEditorMotionNormalMs(value) }} />
             <button
               type="button"
               data-testid="theme-pack-export"
@@ -1410,18 +1329,18 @@ function AppearancePanel({
               className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-accent text-white text-sm hover:bg-accent-600 transition-colors radius-sm whitespace-nowrap"
             >
               <DownloadIcon size={14} />
-              导出 .devhub-theme.json
+              {t('settings.themeEditor.exportPack')}
             </button>
           </div>
         </div>
       </section>
 
       <section>
-        <SectionHeader title="主题装饰" borderColor="border-accent" />
+        <SectionHeader title={t('settings.appearance.decoration.section')} borderColor="border-accent" />
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <SettingSelect<ThemeDecorationKind>
-              label="装饰几何"
+              label={t('settings.appearance.decoration.geometry')}
               value={activeDecoration.kind}
               options={THEME_DECORATION_KIND_VALUES.map((kind) => ({
                 value: kind,
@@ -1430,19 +1349,19 @@ function AppearancePanel({
               onChange={(kind) => updateDecoration({ kind })}
             />
             <SettingSelect<ThemeDecorationConfig['blendMode']>
-              label="混合模式"
+              label={t('settings.appearance.decoration.blendMode')}
               value={activeDecoration.blendMode}
               options={[
-                { value: 'normal', label: '正常' },
-                { value: 'multiply', label: '正片叠底' },
-                { value: 'overlay', label: '叠加' },
-                { value: 'screen', label: '滤色' },
+                { value: 'normal', label: t('settings.appearance.decoration.blend.normal') },
+                { value: 'multiply', label: t('settings.appearance.decoration.blend.multiply') },
+                { value: 'overlay', label: t('settings.appearance.decoration.blend.overlay') },
+                { value: 'screen', label: t('settings.appearance.decoration.blend.screen') },
               ]}
               onChange={(blendMode) => updateDecoration({ blendMode })}
             />
           </div>
           <SettingSlider
-            label="装饰透明度"
+            label={t('settings.appearance.decoration.opacity')}
             value={Math.round(activeDecoration.opacity * 100)}
             min={0}
             max={50}
@@ -1451,7 +1370,7 @@ function AppearancePanel({
             onChange={(value) => updateDecoration({ opacity: value / 100 })}
           />
           <SettingSlider
-            label="装饰缩放"
+            label={t('settings.appearance.decoration.scale')}
             value={activeDecoration.scale}
             min={0.5}
             max={4}
@@ -1480,9 +1399,9 @@ function AppearancePanel({
           <div className="p-3 bg-surface-800 border-l-3 border-accent radius-sm" data-testid="custom-svg-uploader">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
-                <div className="text-sm text-text-secondary">自定义 SVG 装饰</div>
+                <div className="text-sm text-text-secondary">{t('settings.appearance.decoration.customSvgTitle')}</div>
                 <div className="mt-1 text-xs text-text-muted">
-                  上传前使用 DOMPurify SVG profile 清洗，主进程再次校验禁止标签、事件属性、外链和 200KB 限制。
+                  {t('settings.appearance.decoration.customSvgSecurity')}
                 </div>
               </div>
               <button
@@ -1491,7 +1410,7 @@ function AppearancePanel({
                 onClick={() => svgInputRef.current?.click()}
               >
                 <UploadIcon size={14} />
-                上传 SVG
+                {t('settings.appearance.decoration.uploadSvg')}
               </button>
               <input
                 ref={svgInputRef}
@@ -1519,7 +1438,7 @@ function AppearancePanel({
                     </button>
                     <button
                       type="button"
-                      aria-label={`删除 SVG ${entry.name}`}
+                      aria-label={t('settings.appearance.decoration.deleteSvg').replace('{{name}}', entry.name)}
                       className="btn-icon-sm text-text-muted hover:text-error"
                       onClick={() => { void removeCustomSvg(entry) }}
                     >
@@ -1535,13 +1454,13 @@ function AppearancePanel({
           <div className="p-3 bg-surface-800 border-l-3 border-gold radius-sm" data-testid="theme-sound-settings">
             <div className="space-y-2">
               <SettingToggle
-                label="启用主题独立音色"
-                description={`当前主题：${themeSoundConfig.themeId}`}
+                label={t('settings.appearance.sound.enable')}
+                description={t('settings.appearance.sound.currentTheme').replace('{{theme}}', t(activeThemeDefinition.nameKey))}
                 checked={themeSoundConfig.enabled}
                 onChange={(enabled) => { void updateThemeSound({ enabled }) }}
               />
               <SettingSlider
-                label="主题音量"
+                label={t('settings.appearance.sound.volume')}
                 value={Math.round(themeSoundConfig.volume * 100)}
                 min={0}
                 max={100}
@@ -1549,14 +1468,8 @@ function AppearancePanel({
                 unit="%"
                 onChange={(volume) => { void updateThemeSound({ volume: volume / 100 }) }}
               />
-              <div className="text-[10px] text-text-muted font-mono uppercase">
-                HOWLER ENABLED / HOVER CLICK NOTIFY ERROR SUCCESS EVENTS / LOCAL DATA-URI TONES
-              </div>
               {themeSoundError && <div className="text-xs text-error">{themeSoundError}</div>}
             </div>
-          </div>
-          <div className="text-[10px] text-text-muted font-mono uppercase">
-            BUILTINS {THEME_DECORATION_BUILTIN_COUNT} / CUSTOM SVG {customSvgs.length} / ASSERT_THEME_DECORATION_8_PLUS_CUSTOM READY
           </div>
         </div>
       </section>
@@ -1585,13 +1498,11 @@ function AppearancePanel({
           <div className="grid grid-cols-2 md:grid-cols-3 gap-2" data-testid="holiday-theme-list">
             {HOLIDAY_THEME_DEFINITIONS.map(holiday => (
               <div key={holiday.id} className="border border-surface-700 bg-surface-850 px-3 py-2 radius-sm min-w-0">
-                <div className="text-xs font-bold uppercase tracking-wide text-text-primary truncate">{holiday.name}</div>
-                <div className="mt-1 text-[10px] font-mono uppercase text-text-muted truncate">{holiday.id}</div>
+                <div className="truncate text-xs font-bold tracking-wide text-text-primary">
+                  {t(`settings.holiday.names.${holiday.id}`, holiday.name)}
+                </div>
               </div>
             ))}
-          </div>
-          <div className="text-[10px] text-text-muted font-mono uppercase" data-testid="holiday-theme-contract">
-            HOLIDAY THEMES {HOLIDAY_THEME_DEFINITIONS.length} / AUTO PROMPT / FOCUS SUPPRESS / NO EMOJI ASSETS
           </div>
         </div>
       </section>
@@ -1604,94 +1515,92 @@ function AppearancePanel({
       />
 
       <section>
-        <SectionHeader title="显示设置" borderColor="border-info" />
+        <SectionHeader title={t('settings.display.section')} borderColor="border-info" />
         <div className="space-y-2">
           <SettingSelect<FontSize>
-            label="字体大小"
+            label={t('settings.display.fontSize.label')}
             value={appearance.fontSize}
             options={[
-              { value: 'small', label: '小' },
-              { value: 'medium', label: '中' },
-              { value: 'large', label: '大' },
+              { value: 'small', label: t('settings.display.fontSize.small') },
+              { value: 'medium', label: t('settings.display.fontSize.medium') },
+              { value: 'large', label: t('settings.display.fontSize.large') },
             ]}
             onChange={(v) => updateAppearance({ fontSize: v })}
           />
           <SettingSelect<SidebarPosition>
-            label="侧边栏位置"
+            label={t('settings.display.sidebarPosition.label')}
             value={appearance.sidebarPosition}
             options={[
-              { value: 'left', label: '左侧' },
-              { value: 'right', label: '右侧' },
+              { value: 'left', label: t('settings.display.sidebarPosition.left') },
+              { value: 'right', label: t('settings.display.sidebarPosition.right') },
             ]}
             onChange={(v) => updateAppearance({ sidebarPosition: v })}
           />
           <SettingSelect<LayoutMode>
-            label="布局模式"
+            label={t('settings.display.layoutMode.label')}
             value={activeLayoutMode}
             options={[
-              { value: 'auto', label: '自动 - 跟随窗口宽度' },
-              { value: 'split', label: '固定分栏' },
-              { value: 'stacked', label: '固定堆叠' },
+              { value: 'auto', label: t('settings.display.layoutMode.auto') },
+              { value: 'split', label: t('settings.display.layoutMode.split') },
+              { value: 'stacked', label: t('settings.display.layoutMode.stacked') },
             ]}
             onChange={updateLayoutMode}
           />
           <SettingSelect<InformationDensity>
-            label="信息密度"
+            label={t('settings.display.density.label')}
             value={activeDensity}
             options={[
-              { value: 'compact', label: '紧凑 - 更多内容' },
-              { value: 'standard', label: '标准' },
-              { value: 'comfortable', label: '舒适 - 更大间距' },
+              { value: 'compact', label: t('settings.display.density.compact') },
+              { value: 'standard', label: t('settings.display.density.standard') },
+              { value: 'comfortable', label: t('settings.display.density.comfortable') },
             ]}
             onChange={(v) => {
-              void setDensity(v)
+              void previewThemeState({ ...themeState, density: v })
               updateAppearance({ informationDensity: v })
               localStorage.setItem('devhub:density', v)
             }}
           />
           <SettingSelect<RadiusFamily>
-            label="圆角风格"
+            label={t('settings.display.radius.label')}
             value={activeRadiusFamily}
             options={[
-              { value: 'sharp', label: '锐利 - 工具感' },
-              { value: 'soft', label: '柔和 - 专业感' },
-              { value: 'round', label: '圆润 - 低压力' },
+              { value: 'sharp', label: t('settings.display.radius.sharp') },
+              { value: 'soft', label: t('settings.display.radius.soft') },
+              { value: 'round', label: t('settings.display.radius.round') },
             ]}
             onChange={(v) => {
-              void setRadiusFamily(v)
+              void previewThemeState({ ...themeState, radiusFamily: v })
               updateAppearance({ radiusFamily: v })
             }}
           />
           <SettingSelect<MotionLevel>
-            label="动效水平"
+            label={t('settings.display.motion.label')}
             value={activeMotionLevel}
             options={[
-              { value: 'reduced', label: '减少 - 无非必要动画' },
-              { value: 'balanced', label: '均衡 - 标准反馈' },
-              { value: 'expressive', label: '强调 - 更强反馈' },
+              { value: 'reduced', label: t('settings.display.motion.reduced') },
+              { value: 'balanced', label: t('settings.display.motion.balanced') },
+              { value: 'expressive', label: t('settings.display.motion.expressive') },
             ]}
             onChange={(v) => {
-              void setMotionLevel(v)
+              void previewThemeState({ ...themeState, motionLevel: v })
               updateAppearance({ motionLevel: v })
             }}
           />
           <SettingToggle
-            label="紧凑模式"
-            description="减少间距，显示更多内容"
+            label={t('settings.display.compactMode.label')}
+            description={t('settings.display.compactMode.description')}
             checked={appearance.compactMode}
             onChange={(v) => updateAppearance({ compactMode: v })}
           />
           <SettingToggle
-            label="动画效果"
-            description="关闭时会强制使用 reduced motion 轴"
+            label={t('settings.display.animations.label')}
+            description={t('settings.display.animations.description')}
             checked={appearance.enableAnimations}
-            onChange={(v) => {
-              if (!v) {
-                void setMotionLevel('reduced')
-                updateAppearance({ enableAnimations: false, motionLevel: 'reduced' })
-              } else {
-                updateAppearance({ enableAnimations: true })
-              }
+            onChange={(enabled) => {
+              const enabledMotion = activeMotionLevel === 'reduced' ? 'balanced' : activeMotionLevel
+              const motionLevel = enabled ? enabledMotion : 'reduced'
+              void previewThemeState({ ...themeState, motionLevel })
+              updateAppearance({ enableAnimations: enabled, motionLevel })
             }}
           />
         </div>
@@ -1705,13 +1614,24 @@ function AppearancePanel({
 function ScanPanel({
   settings,
   onSave,
-  availableDrives,
 }: {
   settings: AppSettings
   onSave: (updates: Partial<AppSettings>) => Promise<void>
-  availableDrives: string[]
 }) {
+  const { t } = useT()
   const scan = settings.scan
+  const [availableDrives, setAvailableDrives] = useState<string[] | 'unavailable' | null>(null)
+
+  useEffect(() => {
+    let active = true
+    const request = window.devhub?.system?.getDrives?.() ?? Promise.resolve('unavailable' as const)
+    void request.then(drives => {
+      if (active) setAvailableDrives(drives)
+    }, () => {
+      if (active) setAvailableDrives('unavailable')
+    })
+    return () => { active = false }
+  }, [])
 
   const updateScan = (updates: Partial<ScanSettings>) => {
     onSave({ scan: { ...scan, ...updates } })
@@ -1732,13 +1652,16 @@ function ScanPanel({
     <div className="space-y-6">
       {/* Drive Scanning */}
       <section>
-        <SectionHeader title="扫描盘符" borderColor="border-info" />
+        <SectionHeader title={t('settings.scan.drivesTitle')} borderColor="border-info" />
         <p className="text-xs text-text-muted mb-4">
-          选择要扫描项目的磁盘驱动器。扫描时会在这些盘符下查找常见的项目目录。
+          {t('settings.scan.drivesDescription')}
         </p>
         <div className="flex flex-wrap gap-2">
-          {availableDrives.length === 0 ? (
-            <p className="text-text-muted text-sm italic">正在检测可用盘符...</p>
+          {!Array.isArray(availableDrives) || availableDrives.length === 0 ? (
+            <p role="status" className="text-text-muted text-sm italic">
+              {t(availableDrives === null ? 'settings.scan.detectingDrives'
+                : availableDrives === 'unavailable' ? 'settings.scan.driveDetectionFailed' : 'settings.scan.noDrives')}
+            </p>
           ) : (
             availableDrives.map((drive) => {
               const isSelected = (scan.scanDrives || []).includes(drive)
@@ -1753,7 +1676,11 @@ function ScanPanel({
                       ? 'bg-accent/20 border-accent text-accent'
                       : 'bg-surface-800 border-surface-600 text-text-muted hover:border-surface-500 hover:text-text-secondary'
                   } ${isOnlyOne ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'} radius-sm`}
-                  title={isOnlyOne ? '至少需要保留一个盘符' : isSelected ? '点击取消选择' : '点击选择此盘符'}
+                  title={isOnlyOne
+                    ? t('settings.scan.keepOneDrive')
+                    : isSelected
+                      ? t('settings.scan.deselectDrive')
+                      : t('settings.scan.selectDrive')}
                 >
                   {drive}:
                   {isSelected && <CheckIcon size={14} className="ml-1.5 inline-block" />}
@@ -1766,74 +1693,91 @@ function ScanPanel({
 
       {/* Check interval */}
       <section>
-        <SectionHeader title="检测设置" borderColor="border-gold" />
+        <SectionHeader title={t('settings.scan.detectionTitle')} borderColor="border-gold" />
         <div className="space-y-2">
           <SettingSlider
-            label="工具检测间隔"
+            label={t('settings.scan.checkInterval')}
             value={scan.checkInterval}
             min={1000}
             max={30000}
             step={500}
             displayValue={`${(scan.checkInterval / 1000).toFixed(1)}`}
-            unit="秒"
+            minDisplayValue={1}
+            maxDisplayValue={30}
+            unit={t('settings.scan.seconds')}
             onChange={(v) => updateScan({ checkInterval: v })}
           />
           <SettingSlider
-            label="最大扫描深度"
+            label={t('settings.scan.maxDepth')}
             value={scan.maxScanDepth}
             min={1}
             max={15}
             step={1}
-            unit="层"
+            unit={t('settings.scan.levels')}
             onChange={(v) => updateScan({ maxScanDepth: v })}
           />
         </div>
       </section>
 
+      {/* Configured scan roots */}
+      <section>
+        <SectionHeader title={t('settings.scan.rootsTitle')} borderColor="border-success" />
+        <p className="text-xs text-text-muted mb-3">
+          {t('settings.scan.rootsDescription')}
+        </p>
+        <StringListEditor
+          items={scan.scanRoots}
+          onAdd={(rootPath) => updateScan({ scanRoots: [...scan.scanRoots, rootPath] })}
+          onRemove={(rootPath) => updateScan({ scanRoots: scan.scanRoots.filter((entry) => entry !== rootPath) })}
+          placeholder={t('settings.scan.rootPlaceholder')}
+          allowBrowse
+        />
+      </section>
+
       {/* Allowed Paths */}
       <section>
-        <SectionHeader title="允许的项目路径" borderColor="border-success" />
+        <SectionHeader title={t('settings.scan.allowedTitle')} borderColor="border-success" />
         <p className="text-xs text-text-muted mb-3">
-          只有位于以下目录中的项目才能被添加。
+          {t('settings.scan.allowedDescription')}
         </p>
         <StringListEditor
           items={scan.allowedPaths}
           onAdd={(path) => updateScan({ allowedPaths: [...scan.allowedPaths, path] })}
           onRemove={(path) => updateScan({ allowedPaths: scan.allowedPaths.filter((p) => p !== path) })}
-          placeholder="输入或选择路径..."
+          placeholder={t('settings.scan.allowedPlaceholder')}
           allowBrowse
         />
       </section>
 
       {/* Exclude Paths */}
       <section>
-        <SectionHeader title="排除路径" borderColor="border-error" />
+        <SectionHeader title={t('settings.scan.excludeTitle')} borderColor="border-error" />
         <p className="text-xs text-text-muted mb-3">
-          扫描时将跳过以下目录（如 node_modules、.git 等已内置排除）。
+          {t('settings.scan.excludeDescription')}
         </p>
         <StringListEditor
           items={scan.excludePaths}
           onAdd={(path) => updateScan({ excludePaths: [...scan.excludePaths, path] })}
           onRemove={(path) => updateScan({ excludePaths: scan.excludePaths.filter((p) => p !== path) })}
-          placeholder="输入排除路径..."
+          placeholder={t('settings.scan.excludePlaceholder')}
           allowBrowse
         />
       </section>
 
       {/* Default paths info */}
       <section>
-        <SectionHeader title="默认扫描路径" borderColor="border-gold" />
+        <SectionHeader title={t('settings.scan.defaultsTitle')} borderColor="border-gold" />
         <div
           className="text-xs text-text-muted space-y-1.5 font-mono bg-surface-800/50 p-4 border-2 border-surface-700 radius-sm"
         >
-          <p className="text-text-tertiary mb-2">用户目录：</p>
-          <p>- 用户/Desktop</p>
-          <p>- 用户/Documents</p>
-          <p>- 用户/Projects</p>
-          <p>- 用户/workspace</p>
-          <p>- 用户/dev</p>
-          <p>- 用户/code</p>
-          <p className="text-text-tertiary mt-3 mb-2">已选盘符下的目录：</p>
+          <p className="text-text-tertiary mb-2">{t('settings.scan.userDirectory')}</p>
+          <p>- {t('settings.scan.userHome')}/Desktop</p>
+          <p>- {t('settings.scan.userHome')}/Documents</p>
+          <p>- {t('settings.scan.userHome')}/Projects</p>
+          <p>- {t('settings.scan.userHome')}/workspace</p>
+          <p>- {t('settings.scan.userHome')}/dev</p>
+          <p>- {t('settings.scan.userHome')}/code</p>
+          <p className="text-text-tertiary mt-3 mb-2">{t('settings.scan.selectedDriveDirectories')}</p>
           {(scan.scanDrives || ['C', 'D']).map((drive) => (
             <p key={drive} className="break-all">
               - {drive}:\Projects, {drive}:\Desktop, {drive}:\workspace, {drive}:\dev, {drive}:\code, {drive}:\work
@@ -1847,111 +1791,334 @@ function ScanPanel({
 
 // ============ Process Panel ============
 
-function ProcessPanel({
+export function ProcessPanel({
   settings,
   onSave,
 }: {
   settings: AppSettings
   onSave: (updates: Partial<AppSettings>) => Promise<void>
 }) {
+  const { t } = useT()
   const proc = settings.process
+  const requestedScanMode = useScanModeStore(state => state.requestedMode)
+  const effectiveScanMode = useScanModeStore(state => state.effectiveMode)
+  const inventoryScanMode = useScanModeStore(state => state.inventoryMode)
+  const scanModeRevision = useScanModeStore(state => state.revision)
+  const scanModeScanRevision = useScanModeStore(state => state.scanRevision)
+  const scanModePending = useScanModeStore(state => state.pending)
+  const scanModeStale = useScanModeStore(state => state.stale)
+  const scanModeFailureCode = useScanModeStore(state => state.failureCode)
+  const scanModeFailureReason = useScanModeStore(state => state.failureReason)
+  const setScanMode = useScanModeStore(state => state.setMode)
+  const hydrateScanModeIntent = useScanModeStore(state => state.hydrateIntent)
+  const processModeStatusId = `settings-process-mode-status-${useId()}`
+  const processModeStatusText = [
+    `requested=${requestedScanMode}`,
+    `effective=${effectiveScanMode}`,
+    `inventory=${inventoryScanMode}`,
+    `pending=${String(scanModePending)}`,
+    `stale=${String(scanModeStale)}`,
+    `revision=${scanModeRevision}`,
+    `scanRevision=${scanModeScanRevision}`,
+    scanModeFailureCode
+      ? `${scanModeFailureCode}${scanModeFailureReason ? `: ${scanModeFailureReason}` : ''}`
+      : null
+  ].filter(Boolean).join(' ')
+
+  useEffect(() => {
+    hydrateScanModeIntent(proc.showSystemProcesses ? 'all' : 'dev')
+  }, [hydrateScanModeIntent, proc.showSystemProcesses])
 
   const updateProcess = (updates: Partial<ProcessSettings>) => {
-    onSave({ process: { ...proc, ...updates } })
+    void onSave({ process: updates as ProcessSettings })
+  }
+
+  const restoreProcessDefaults = () => {
+    const { showSystemProcesses, ...otherDefaults } = DEFAULT_SETTINGS.process
+    updateProcess({ ...otherDefaults, visibleColumns: [...otherDefaults.visibleColumns] })
+    void setScanMode(showSystemProcesses ? 'all' : 'dev')
+  }
+
+  const setZombiePolicy = (zombiePolicy: ProcessZombiePolicy) => {
+    updateProcess({ zombiePolicy, autoCleanZombies: zombiePolicy === 'auto-safe' })
+  }
+
+  const toggleColumn = (column: ProcessColumn) => {
+    updateProcess({
+      visibleColumns: proc.visibleColumns.includes(column)
+        ? proc.visibleColumns.filter(item => item !== column)
+        : [...proc.visibleColumns, column],
+    })
   }
 
   return (
     <div className="space-y-6">
+      <section className="relative overflow-hidden border-2 border-accent/35 bg-surface-900 p-4 radius-sm">
+        <div className="pointer-events-none absolute inset-0 deco-diagonal opacity-15" />
+        <div className="relative flex flex-wrap items-start justify-between gap-4">
+          <div className="max-w-2xl">
+            <div className="text-[10px] font-bold uppercase tracking-[0.24em] text-accent">{t('settings.process.eyebrow')}</div>
+            <h3 className="mt-1 text-lg font-bold text-text-primary">{t('settings.process.title')}</h3>
+            <p className="mt-1 text-xs leading-5 text-text-muted">{t('settings.process.description')}</p>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary px-3 py-2 text-xs"
+            onClick={restoreProcessDefaults}
+          >
+            {t('settings.process.restoreDefaults')}
+          </button>
+        </div>
+      </section>
+
       <section>
-        <SectionHeader title="进程监控" />
-        <div className="space-y-2">
+        <SectionHeader title={t('settings.process.monitoring.section')} />
+        <div className="grid gap-2 xl:grid-cols-2">
           <SettingToggle
-            label="启用进程监控"
-            description="监控系统中与开发相关的进程"
+            label={t('settings.process.monitoring.enabled')}
+            description={t('settings.process.monitoring.enabledDescription')}
             checked={proc.enabled}
             onChange={(v) => updateProcess({ enabled: v })}
           />
           <SettingSlider
-            label="进程扫描间隔"
+            label={t('settings.process.monitoring.scanInterval')}
             value={proc.scanInterval}
-            min={2000}
-            max={60000}
+            min={1_000}
+            max={120_000}
             step={1000}
             displayValue={`${(proc.scanInterval / 1000).toFixed(0)}`}
-            unit="秒"
+            minDisplayValue={1}
+            maxDisplayValue={120}
+            unit={t('settings.process.units.seconds')}
             onChange={(v) => updateProcess({ scanInterval: v })}
+          />
+          <SettingSelect<ProcessViewPreference>
+            label={t('settings.process.monitoring.defaultView')}
+            value={proc.defaultView}
+            options={PROCESS_VIEW_VALUES.map(value => ({
+              value,
+              label: t(`settings.process.views.${value}`),
+            }))}
+            onChange={(defaultView) => updateProcess({ defaultView })}
+          />
+          <SettingSelect<ProcessDensity>
+            label={t('settings.process.monitoring.density')}
+            value={proc.density}
+            options={PROCESS_DENSITY_VALUES.map(value => ({
+              value,
+              label: t(`settings.process.densities.${value}`),
+            }))}
+            onChange={(density) => updateProcess({ density })}
+          />
+          <SettingToggle
+            label={t('settings.process.monitoring.deepFields')}
+            description={t('settings.process.monitoring.deepFieldsDescription')}
+            checked={proc.loadDeepFields}
+            onChange={(loadDeepFields) => updateProcess({ loadDeepFields })}
+          />
+          <div
+            data-testid="settings-process-mode-entry"
+            data-requested-mode={requestedScanMode}
+            data-effective-mode={effectiveScanMode}
+            data-inventory-mode={inventoryScanMode}
+            data-pending={String(scanModePending)}
+            data-stale={String(scanModeStale)}
+            data-revision={scanModeRevision}
+            data-scan-revision={scanModeScanRevision}
+            data-failure-code={scanModeFailureCode ?? undefined}
+            aria-busy={scanModePending}
+            aria-disabled={scanModePending || undefined}
+            aria-describedby={processModeStatusId}
+            className="space-y-1"
+          >
+            <SettingToggle
+              label={t('settings.process.monitoring.systemProcesses')}
+              description={t('settings.process.monitoring.systemProcessesDescription')}
+              checked={requestedScanMode === 'all'}
+              onChange={(showSystemProcesses) => { void setScanMode(showSystemProcesses ? 'all' : 'dev') }}
+              testId="settings-process-mode-toggle"
+              disabled={scanModePending}
+              ariaBusy={scanModePending}
+              ariaDescribedBy={processModeStatusId}
+            />
+            <span
+              id={processModeStatusId}
+              role="status"
+              aria-live="polite"
+              data-testid="settings-process-mode-status"
+              className="block px-3 text-[11px] font-mono text-text-muted"
+            >
+              {processModeStatusText}
+            </span>
+          </div>
+          <SettingToggle
+            label={t('settings.process.monitoring.protectedProcesses')}
+            description={t('settings.process.monitoring.protectedProcessesDescription')}
+            checked={proc.showProtectedProcesses}
+            onChange={(showProtectedProcesses) => updateProcess({ showProtectedProcesses })}
           />
         </div>
       </section>
 
       <section>
-        <SectionHeader title="僵尸进程" borderColor="border-error" />
-        <div className="space-y-2">
-          <SettingToggle
-            label="自动清理僵尸进程"
-            description="超过阈值时间的空闲进程将被自动终止"
-            checked={proc.autoCleanZombies}
-            onChange={(v) => updateProcess({ autoCleanZombies: v })}
+        <SectionHeader title={t('settings.process.layout.section')} borderColor="border-info" />
+        <div className="grid gap-2 xl:grid-cols-3">
+          <SettingSelect<ProcessDefaultSort>
+            label={t('settings.process.layout.defaultSort')}
+            value={proc.defaultSort}
+            options={PROCESS_DEFAULT_SORT_VALUES.map(value => ({
+              value,
+              label: t(`settings.process.sort.${value}`),
+            }))}
+            onChange={(defaultSort) => updateProcess({ defaultSort })}
+          />
+          <SettingSelect<ProcessSortDirection>
+            label={t('settings.process.layout.sortDirection')}
+            value={proc.defaultSortDirection}
+            options={PROCESS_SORT_DIRECTION_VALUES.map(value => ({
+              value,
+              label: t(`settings.process.sortDirection.${value}`),
+            }))}
+            onChange={(defaultSortDirection) => updateProcess({ defaultSortDirection })}
+          />
+          <SettingSelect<ProcessGroupBy>
+            label={t('settings.process.layout.groupBy')}
+            value={proc.groupBy}
+            options={PROCESS_GROUP_BY_VALUES.map(value => ({
+              value,
+              label: t(`settings.process.groups.${value}`),
+            }))}
+            onChange={(groupBy) => updateProcess({ groupBy })}
+          />
+        </div>
+        <div className="mt-3 border-l-3 border-info/50 bg-surface-800 p-3 radius-sm">
+          <div className="mb-2 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-text-secondary">{t('settings.process.layout.columns')}</div>
+              <div className="text-[11px] text-text-muted">{t('settings.process.layout.columnsDescription')}</div>
+            </div>
+            <span className="font-mono text-[11px] text-info">{proc.visibleColumns.length}/{PROCESS_COLUMN_VALUES.length}</span>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-4">
+            {PROCESS_COLUMN_VALUES.map(column => (
+              <label key={column} className="flex min-h-9 cursor-pointer items-center gap-2 border border-surface-700 bg-surface-900 px-3 py-2 text-xs text-text-secondary radius-sm hover:border-info/50">
+                <input
+                  type="checkbox"
+                  checked={proc.visibleColumns.includes(column)}
+                  onChange={() => toggleColumn(column)}
+                  className="accent-accent"
+                />
+                <span>{t(`settings.process.columns.${column}`)}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <SectionHeader title={t('settings.process.history.section')} borderColor="border-accent" />
+        <div className="grid gap-2 xl:grid-cols-2">
+          <SettingSlider
+            label={t('settings.process.history.retention')}
+            value={proc.historyRetentionDays}
+            min={1}
+            max={30}
+            step={1}
+            unit={t('settings.process.units.days')}
+            onChange={(historyRetentionDays) => updateProcess({ historyRetentionDays })}
+          />
+        </div>
+      </section>
+
+      <section>
+        <SectionHeader title={t('settings.process.zombie.section')} borderColor="border-error" />
+        <div className="grid gap-2 xl:grid-cols-2">
+          <SettingSelect<ProcessZombiePolicy>
+            label={t('settings.process.zombie.policy')}
+            value={proc.zombiePolicy}
+            options={PROCESS_ZOMBIE_POLICY_VALUES.map(value => ({
+              value,
+              label: t(`settings.process.zombie.policies.${value}`),
+            }))}
+            onChange={setZombiePolicy}
           />
           <SettingSlider
-            label="僵尸进程判定阈值"
+            label={t('settings.process.zombie.threshold')}
             value={proc.zombieThresholdMinutes}
             min={5}
-            max={120}
+            max={1_440}
             step={5}
-            unit="分钟"
+            unit={t('settings.process.units.minutes')}
             onChange={(v) => updateProcess({ zombieThresholdMinutes: v })}
           />
         </div>
       </section>
 
       <section>
-        <SectionHeader title="资源警告" borderColor="border-gold" />
-        <div className="space-y-2">
+        <SectionHeader title={t('settings.process.alerts.section')} borderColor="border-gold" />
+        <div className="grid gap-2 xl:grid-cols-2">
           <SettingSlider
-            label="CPU 使用率警告阈值"
+            label={t('settings.process.alerts.cpuThreshold')}
             value={proc.cpuWarningThreshold}
-            min={20}
+            min={10}
             max={100}
             step={5}
             unit="%"
             onChange={(v) => updateProcess({ cpuWarningThreshold: v })}
           />
           <SettingSlider
-            label="内存使用警告阈值"
+            label={t('settings.process.alerts.memoryThreshold')}
             value={proc.memoryWarningThresholdMB}
-            min={256}
-            max={8192}
-            step={256}
+            min={64}
+            max={32_768}
+            step={64}
             unit="MB"
             onChange={(v) => updateProcess({ memoryWarningThresholdMB: v })}
+          />
+          <SettingSlider
+            label={t('settings.process.alerts.duration')}
+            value={proc.alertDurationSeconds}
+            min={0}
+            max={300}
+            step={5}
+            unit={t('settings.process.units.seconds')}
+            onChange={(alertDurationSeconds) => updateProcess({ alertDurationSeconds })}
+          />
+          <SettingSlider
+            label={t('settings.process.alerts.cooldown')}
+            value={proc.alertCooldownMinutes}
+            min={1}
+            max={1_440}
+            step={1}
+            unit={t('settings.process.units.minutes')}
+            onChange={(alertCooldownMinutes) => updateProcess({ alertCooldownMinutes })}
           />
         </div>
       </section>
 
       <section>
-        <SectionHeader title="进程白名单" borderColor="border-success" />
+        <SectionHeader title={t('settings.process.whitelist.section')} borderColor="border-success" />
         <p className="text-xs text-text-muted mb-3">
-          白名单中的进程名将不会被标记为僵尸进程或触发警告。
+          {t('settings.process.whitelist.description')}
         </p>
         <StringListEditor
           items={proc.whitelist}
           onAdd={(item) => updateProcess({ whitelist: [...proc.whitelist, item] })}
           onRemove={(item) => updateProcess({ whitelist: proc.whitelist.filter((i) => i !== item) })}
-          placeholder="输入进程名，如 node.exe..."
+          placeholder={t('settings.process.whitelist.placeholder')}
         />
       </section>
 
       <section>
-        <SectionHeader title="进程黑名单" borderColor="border-error" />
+        <SectionHeader title={t('settings.process.blacklist.section')} borderColor="border-error" />
         <p className="text-xs text-text-muted mb-3">
-          黑名单中的进程将被优先标记和处理。
+          {t('settings.process.blacklist.description')}
         </p>
         <StringListEditor
           items={proc.blacklist}
           onAdd={(item) => updateProcess({ blacklist: [...proc.blacklist, item] })}
           onRemove={(item) => updateProcess({ blacklist: proc.blacklist.filter((i) => i !== item) })}
-          placeholder="输入进程名..."
+          placeholder={t('settings.process.blacklist.placeholder')}
         />
       </section>
     </div>
@@ -1967,50 +2134,80 @@ function NotificationPanel({
   settings: AppSettings
   onSave: (updates: Partial<AppSettings>) => Promise<void>
 }) {
+  const { t } = useT()
   const notif = settings.notification
+  const [osBusy, setOsBusy] = useState(false)
+  const [osResult, setOsResult] = useState<OsNotificationTestResult | null>(null)
+  const [osError, setOsError] = useState<string | null>(null)
+  const testOs = async () => {
+    if (osBusy) return
+    setOsBusy(true)
+    setOsResult(null)
+    setOsError(null)
+    try {
+      const bridge = window.devhub?.r8?.notify?.testOs
+      if (!bridge) throw new Error('E_UNAVAILABLE:Windows notification diagnostic')
+      setOsResult(await bridge({ confirm: true }))
+    } catch (error) { setOsError(error instanceof Error ? error.message : String(error)) }
+    finally { setOsBusy(false) }
+  }
 
   const updateNotification = (updates: Partial<NotificationSettings>) => {
     onSave({ notification: { ...notif, ...updates } })
   }
 
   const NOTIFICATION_TYPES: { key: string; label: string }[] = [
-    { key: 'task-complete', label: '任务完成' },
-    { key: 'port-conflict', label: '端口冲突' },
-    { key: 'zombie-process', label: '僵尸进程' },
-    { key: 'high-resource', label: '资源占用过高' },
-    { key: 'project-error', label: '项目错误' },
+    { key: 'task-complete', label: t('settings.notificationPanel.types.taskComplete') },
+    { key: 'port-conflict', label: t('settings.notificationPanel.types.portConflict') },
+    { key: 'zombie-process', label: t('settings.notificationPanel.types.zombieProcess') },
+    { key: 'high-resource', label: t('settings.notificationPanel.types.highResource') },
+    { key: 'project-error', label: t('settings.notificationPanel.types.projectError') },
   ]
 
   return (
     <div className="space-y-6">
       <section>
-        <SectionHeader title="通知设置" />
+        <SectionHeader title={t('settings.notificationPanel.section')} />
         <div className="space-y-2">
           <SettingToggle
-            label="启用通知"
-            description="关闭后将不会收到任何通知"
+            label={t('settings.notificationPanel.enabled')}
+            description={t('settings.notificationPanel.enabledDescription')}
             checked={notif.enabled}
             onChange={(v) => updateNotification({ enabled: v })}
           />
           <SettingToggle
-            label="声音通知"
-            description="收到通知时播放系统提示音"
+            label={t('settings.notificationPanel.sound')}
+            description={t('settings.notificationPanel.soundDescription')}
             checked={notif.sound}
             onChange={(v) => updateNotification({ sound: v })}
           />
           <SettingToggle
-            label="持久通知"
-            description="通知不会自动消失，需要手动关闭"
+            label={t('settings.notificationPanel.persistent')}
+            description={t('settings.notificationPanel.persistentDescription')}
             checked={notif.persistent}
             onChange={(v) => updateNotification({ persistent: v })}
           />
+          <div className="p-3 bg-surface-800 border-l-3 border-surface-600 radius-sm space-y-2">
+            <p className="text-xs text-text-muted">{t('settings.notificationPanel.osTestDescription')}</p>
+            <button type="button" disabled={osBusy} onClick={() => { void testOs() }} className="px-3 py-2 border border-surface-600 text-text-primary disabled:opacity-50 radius-sm">
+              {osBusy ? t('common.loading') : t('settings.notificationPanel.testOs')}
+            </button>
+            {osResult && <div role="status" className="space-y-1 text-xs break-words" data-testid="os-notification-diagnostic">
+              <div className="font-mono">{osResult.apiOutcome} · {osResult.reason ?? '—'}</div>
+              <div className="text-text-muted">{t('settings.notificationPanel.apiShowOnly')}</div>
+              <div className="text-text-muted">{t('settings.notificationPanel.visibilityUnverified')}</div>
+              <div className="text-text-muted">{t('settings.notificationPanel.identityUnverified')}</div>
+              <div className="font-mono text-text-muted">{osResult.build} · {osResult.appId} · {osResult.executable}</div>
+            </div>}
+            {osError && <p role="alert" className="text-warning text-xs break-words">{osError}</p>}
+          </div>
         </div>
       </section>
 
       <section>
-        <SectionHeader title="通知类型控制" borderColor="border-info" />
+        <SectionHeader title={t('settings.notificationPanel.typesSection')} borderColor="border-info" />
         <p className="text-xs text-text-muted mb-3">
-          可以分别控制每种通知类型的开关。
+          {t('settings.notificationPanel.typesDescription')}
         </p>
         <div className="space-y-2">
           {NOTIFICATION_TYPES.map((type) => (
@@ -2029,11 +2226,11 @@ function NotificationPanel({
       </section>
 
       <section>
-        <SectionHeader title="免打扰" borderColor="border-gold" />
+        <SectionHeader title={t('settings.notificationPanel.quietSection')} borderColor="border-gold" />
         <div className="space-y-2">
           <SettingToggle
-            label="启用免打扰时间段"
-            description="在指定时间段内不会显示通知"
+            label={t('settings.notificationPanel.quietEnabled')}
+            description={t('settings.notificationPanel.quietDescription')}
             checked={notif.quietHoursEnabled}
             onChange={(v) => updateNotification({ quietHoursEnabled: v })}
           />
@@ -2041,14 +2238,14 @@ function NotificationPanel({
             <div
               className="flex flex-wrap items-center gap-3 p-3 bg-surface-800 border-l-3 border-surface-600 radius-sm"
             >
-              <span className="text-text-secondary text-sm">时间段</span>
+              <span className="text-text-secondary text-sm">{t('settings.notificationPanel.timeRange')}</span>
               <input
                 type="time"
                 value={notif.quietHoursStart}
                 onChange={(e) => updateNotification({ quietHoursStart: e.target.value })}
                 className="px-2 py-1 bg-surface-700 border border-surface-600 text-text-primary text-sm focus:outline-none focus:border-accent radius-sm min-w-[110px] flex-shrink"
               />
-              <span className="text-text-muted text-sm">至</span>
+              <span className="text-text-muted text-sm">{t('settings.notificationPanel.to')}</span>
               <input
                 type="time"
                 value={notif.quietHoursEnd}
@@ -2072,6 +2269,7 @@ function WindowPanel({
   settings: AppSettings
   onSave: (updates: Partial<AppSettings>) => Promise<void>
 }) {
+  const { t } = useT()
   const win = settings.window
   const portPopout = win.portPopout ?? DEFAULT_SETTINGS.window.portPopout
 
@@ -2099,21 +2297,21 @@ function WindowPanel({
   return (
     <div className="space-y-6">
       <section>
-        <SectionHeader title="窗口管理" />
+        <SectionHeader title={t('settings.windowPanel.managementSection')} />
         <div className="space-y-2">
           <SettingToggle
-            label="启用窗口管理"
-            description="允许 DevHub 管理开发相关窗口"
+            label={t('settings.windowPanel.enabled')}
+            description={t('settings.windowPanel.enabledDescription')}
             checked={win.enabled}
             onChange={(v) => updateWindow({ enabled: v })}
           />
           <SettingSelect<'none' | 'by-project' | 'by-type'>
-            label="自动分组策略"
+            label={t('settings.windowPanel.groupStrategy')}
             value={win.autoGroupStrategy}
             options={[
-              { value: 'none', label: '不自动分组' },
-              { value: 'by-project', label: '按项目分组' },
-              { value: 'by-type', label: '按类型分组' },
+              { value: 'none', label: t('settings.windowPanel.groups.none') },
+              { value: 'by-project', label: t('settings.windowPanel.groups.byProject') },
+              { value: 'by-type', label: t('settings.windowPanel.groups.byType') },
             ]}
             onChange={(v) => updateWindow({ autoGroupStrategy: v })}
           />
@@ -2121,17 +2319,17 @@ function WindowPanel({
       </section>
 
       <section>
-        <SectionHeader title="布局与行为" borderColor="border-info" />
+        <SectionHeader title={t('settings.windowPanel.layoutSection')} borderColor="border-info" />
         <div className="space-y-2">
           <SettingToggle
-            label="退出时保存布局"
-            description="关闭应用时自动保存窗口布局，下次启动时恢复"
+            label={t('settings.windowPanel.saveLayout')}
+            description={t('settings.windowPanel.saveLayoutDescription')}
             checked={win.saveLayoutOnExit}
             onChange={(v) => updateWindow({ saveLayoutOnExit: v })}
           />
           <SettingToggle
-            label="窗口边缘吸附"
-            description="拖动窗口到屏幕边缘时自动对齐"
+            label={t('settings.windowPanel.snapToEdges')}
+            description={t('settings.windowPanel.snapToEdgesDescription')}
             checked={win.snapToEdges}
             onChange={(v) => updateWindow({ snapToEdges: v })}
           />
@@ -2139,66 +2337,16 @@ function WindowPanel({
       </section>
 
       <section>
-        <SectionHeader title="端口 Popout" borderColor="border-warning" />
+        <SectionHeader title={t('settings.windowPanel.portPopout')} borderColor="border-warning" />
         <div className="space-y-2">
-          <SettingToggle
-            label="悬停 1 秒触发"
-            description="鼠标停留到达阈值后自动打开浮卡"
-            checked={portPopout.triggerEnabled.hover}
-            onChange={(value) => updatePortPopout({
-              triggerEnabled: { ...portPopout.triggerEnabled, hover: value },
-            })}
-          />
-          <SettingToggle
-            label="按钮点击触发"
-            description="保留端口卡片上的 Popout 显式按钮"
-            checked={portPopout.triggerEnabled.click}
-            onChange={(value) => updatePortPopout({
-              triggerEnabled: { ...portPopout.triggerEnabled, click: value },
-            })}
-          />
-          <SettingToggle
-            label="拖拽阈值触发"
-            description="拖动端口卡片超过阈值时创建浮卡"
-            checked={portPopout.triggerEnabled.drag}
-            onChange={(value) => updatePortPopout({
-              triggerEnabled: { ...portPopout.triggerEnabled, drag: value },
-            })}
-          />
-          <SettingToggle
-            label="右键菜单触发"
-            description="允许通过上下文菜单打开浮卡"
-            checked={portPopout.triggerEnabled.contextMenu}
-            onChange={(value) => updatePortPopout({
-              triggerEnabled: { ...portPopout.triggerEnabled, contextMenu: value },
-            })}
-          />
-          <SettingSlider
-            label="悬停延迟"
-            value={portPopout.hoverDelayMs}
-            min={200}
-            max={3000}
-            step={100}
-            unit="ms"
-            onChange={(value) => updatePortPopout({ hoverDelayMs: value })}
-          />
-          <SettingSlider
-            label="拖拽阈值"
-            value={portPopout.dragThresholdPx}
-            min={4}
-            max={32}
-            step={1}
-            unit="px"
-            onChange={(value) => updatePortPopout({ dragThresholdPx: value })}
-          />
           <SettingSelect<PortPopoutSyncDirection>
-            label="默认同步方向"
+            label={t('settings.windowPanel.syncDirection')}
             value={portPopout.syncPolicyDefault.direction}
             options={[
-              { value: 'both', label: '双向同步' },
-              { value: 'main-to-popout', label: '仅主窗到浮卡' },
-              { value: 'popout-to-main', label: '仅浮卡到主窗' },
-              { value: 'isolated', label: '独立模式' },
+              { value: 'both', label: t('settings.windowPanel.sync.both') },
+              { value: 'main-to-popout', label: t('settings.windowPanel.sync.mainToPopout') },
+              { value: 'popout-to-main', label: t('settings.windowPanel.sync.popoutToMain') },
+              { value: 'isolated', label: t('settings.windowPanel.sync.isolated') },
             ]}
             onChange={(value) => updatePortPopout({
               syncPolicyDefault: { ...portPopout.syncPolicyDefault, direction: value },
@@ -2213,6 +2361,7 @@ function WindowPanel({
 // ============ A11y Settings Panel ============
 
 function A11ySettingsPanel() {
+  const { t } = useT()
   const { prefs, osPrefs, savePrefs } = useA11yRuntime()
   const announce = useAnnounce()
   const [selfCheck, setSelfCheck] = useState<A11ySelfCheckResult | null>(null)
@@ -2221,9 +2370,9 @@ function A11ySettingsPanel() {
   const updateA11yPrefs = (updates: Partial<A11yPrefs>) => {
     const nextPrefs: A11yPrefs = { ...prefs, ...updates }
     void savePrefs(nextPrefs)
-      .then(() => announce('无障碍设置已保存'))
+      .then(() => announce(t('settings.a11yPanel.saved')))
       .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : '无障碍设置保存失败'
+        const message = error instanceof Error ? error.message : t('settings.a11yPanel.saveFailed')
         announce(message, 'assertive')
       })
   }
@@ -2231,7 +2380,7 @@ function A11ySettingsPanel() {
   const runSelfCheck = async () => {
     const api = window.devhub?.r8?.a11y
     if (!api) {
-      announce('当前环境未暴露无障碍自检通道', 'assertive')
+      announce(t('settings.a11yPanel.channelUnavailable'), 'assertive')
       return
     }
 
@@ -2239,9 +2388,11 @@ function A11ySettingsPanel() {
     try {
       const result = await api.runSelfCheck()
       setSelfCheck(result)
-      announce(result.passed ? '无障碍自检通过' : '无障碍自检需要补充审计')
+      announce(result.passed
+        ? t('settings.a11yPanel.checkPassedAnnouncement')
+        : t('settings.a11yPanel.checkNeedsReviewAnnouncement'))
     } catch (error) {
-      const message = error instanceof Error ? error.message : '无障碍自检失败'
+      const message = error instanceof Error ? error.message : t('settings.a11yPanel.checkFailed')
       announce(message, 'assertive')
     } finally {
       setChecking(false)
@@ -2252,56 +2403,59 @@ function A11ySettingsPanel() {
     <div className="space-y-3">
       <div className="grid grid-cols-2 gap-2">
         <SettingToggle
-          label="跟随系统无障碍设置"
-          description="同步 reduced-motion、forced-colors 与高对比度偏好"
+          label={t('settings.a11yPanel.followSystem')}
+          description={t('settings.a11yPanel.followSystemDescription')}
           checked={prefs.followOsSettings}
           onChange={(value) => updateA11yPrefs({ followOsSettings: value })}
         />
         <SettingToggle
-          label="减弱动效"
-          description="关闭长动画、滚动动画和视图转场"
+          label={t('settings.a11yPanel.reducedMotion')}
+          description={t('settings.a11yPanel.reducedMotionDescription')}
           checked={prefs.reducedMotion}
           onChange={(value) => updateA11yPrefs({ reducedMotion: value })}
         />
         <SettingToggle
-          label="高对比度"
-          description="提高焦点环和关键控件可见性"
+          label={t('settings.a11yPanel.highContrast')}
+          description={t('settings.a11yPanel.highContrastDescription')}
           checked={prefs.highContrast}
           onChange={(value) => updateA11yPrefs({ highContrast: value })}
         />
         <SettingToggle
-          label="大文本"
-          description="全局字号放大 20%"
+          label={t('settings.a11yPanel.largeText')}
+          description={t('settings.a11yPanel.largeTextDescription')}
           checked={prefs.largeText}
           onChange={(value) => updateA11yPrefs({ largeText: value })}
         />
         <SettingToggle
-          label="屏幕阅读器优化"
-          description="保留更多 aria-live 与语义标签提示"
+          label={t('settings.a11yPanel.screenReader')}
+          description={t('settings.a11yPanel.screenReaderDescription')}
           checked={prefs.screenReaderOptimized}
           onChange={(value) => updateA11yPrefs({ screenReaderOptimized: value })}
         />
         <SettingToggle
-          label="强制色适配"
-          description="与 Windows forced-colors 模式保持一致"
+          label={t('settings.a11yPanel.forcedColors')}
+          description={t('settings.a11yPanel.forcedColorsDescription')}
           checked={prefs.forcedColors}
           onChange={(value) => updateA11yPrefs({ forcedColors: value })}
         />
       </div>
 
       <SettingSelect<A11yPrefs['focusRingThickness']>
-        label="焦点环粗细"
+        label={t('settings.a11yPanel.focusRing')}
         value={prefs.focusRingThickness}
         options={[
-          { value: 'thin', label: '细' },
-          { value: 'normal', label: '标准' },
-          { value: 'thick', label: '粗' },
+          { value: 'thin', label: t('settings.a11yPanel.focusRingOptions.thin') },
+          { value: 'normal', label: t('settings.a11yPanel.focusRingOptions.normal') },
+          { value: 'thick', label: t('settings.a11yPanel.focusRingOptions.thick') },
         ]}
         onChange={(value) => updateA11yPrefs({ focusRingThickness: value })}
       />
 
       <div className="p-3 bg-surface-800 border-l-3 border-surface-600 text-xs text-text-muted radius-sm">
-        OS: reduced-motion={String(osPrefs.reducedMotion)} / high-contrast={String(osPrefs.highContrast)} / forced-colors={String(osPrefs.forcedColors)}
+        {t('settings.a11yPanel.osPreferences')}: {t('settings.a11yPanel.reducedMotion')}=
+        {osPrefs.reducedMotion ? t('settings.a11yPanel.yes') : t('settings.a11yPanel.no')} / {t('settings.a11yPanel.highContrast')}=
+        {osPrefs.highContrast ? t('settings.a11yPanel.yes') : t('settings.a11yPanel.no')} / {t('settings.a11yPanel.forcedColors')}=
+        {osPrefs.forcedColors ? t('settings.a11yPanel.yes') : t('settings.a11yPanel.no')}
       </div>
 
       <div className="space-y-2">
@@ -2311,16 +2465,31 @@ function A11ySettingsPanel() {
           disabled={checking}
           className="px-4 py-2.5 bg-surface-800 border-2 border-surface-600 text-text-secondary hover:border-surface-500 hover:text-text-primary disabled:opacity-50 transition-all text-sm radius-sm"
         >
-          {checking ? '自检中...' : '运行无障碍自检'}
+          {checking ? t('settings.a11yPanel.checking') : t('settings.a11yPanel.runCheck')}
         </button>
 
         {selfCheck && (
           <div className="p-3 bg-surface-800 border-l-3 border-warning radius-sm" role="status" aria-live="polite">
             <div className="text-sm text-text-primary">
-              状态：{selfCheck.passed ? '通过' : '需要补充审计'} / axe={selfCheck.axeExecuted ? '已执行' : '未执行'}
+              {t('settings.a11yPanel.statusSummary')
+                .replace(
+                  '{{status}}',
+                  selfCheck.passed
+                    ? t('settings.a11yPanel.passed')
+                    : t('settings.a11yPanel.needsReview'),
+                )
+                .replace(
+                  '{{axe}}',
+                  selfCheck.axeExecuted
+                    ? t('settings.a11yPanel.executed')
+                    : t('settings.a11yPanel.notExecuted'),
+                )}
             </div>
             <div className="text-xs text-text-muted mt-1">
-              critical/serious: {selfCheck.axeViolations.length} / contrast: {selfCheck.contrastFailures.length} / keyboard: {selfCheck.keyboardUnreachable.length}
+              {t('settings.a11yPanel.issueSummary')
+                .replace('{{critical}}', String(selfCheck.axeViolations.length))
+                .replace('{{contrast}}', String(selfCheck.contrastFailures.length))
+                .replace('{{keyboard}}', String(selfCheck.keyboardUnreachable.length))}
             </div>
             {selfCheck.warnings.length > 0 && (
               <ul className="mt-2 list-disc list-inside text-xs text-text-muted space-y-1">
@@ -2344,10 +2513,11 @@ function parseShortcutInput(input: string): string[] {
 }
 
 function CustomCommandManager() {
+  const { t } = useT()
   const [commands, setCommands] = useState<CustomCommand[]>([])
   const [form, setForm] = useState({
     id: 'custom.open-settings',
-    label: 'Open Settings',
+    label: t('settings.customCommand.defaultOpenSettings'),
     handlerScript: 'command:settings.open',
     shortcut: '',
     enabled: true
@@ -2359,7 +2529,7 @@ function CustomCommandManager() {
   const loadCommands = useCallback(async () => {
     const bridge = window.devhub?.r8?.command
     if (!bridge?.listCustom) {
-      setError('当前运行环境未暴露自定义命令列表桥接。')
+      setError(t('settings.customCommand.listBridgeUnavailable'))
       return
     }
     setBusy(true)
@@ -2372,7 +2542,7 @@ function CustomCommandManager() {
     } finally {
       setBusy(false)
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     void loadCommands()
@@ -2381,7 +2551,7 @@ function CustomCommandManager() {
   const saveCommand = async (nextEnabled = form.enabled, source = form) => {
     const bridge = window.devhub?.r8?.command
     if (!bridge?.saveCustom) {
-      setError('当前运行环境未暴露自定义命令保存桥接。')
+      setError(t('settings.customCommand.saveBridgeUnavailable'))
       return
     }
     setBusy(true)
@@ -2396,7 +2566,10 @@ function CustomCommandManager() {
         enabled: nextEnabled,
         confirmedBy: 'settings-dialog'
       })
-      setStatus(result.command.enabled ? `已保存 ${result.command.id}` : `已禁用 ${result.command.id}`)
+      setStatus((result.command.enabled
+        ? t('settings.customCommand.saved')
+        : t('settings.customCommand.disabled'))
+        .replace('{{id}}', result.command.id))
       await loadCommands()
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : String(saveError))
@@ -2413,7 +2586,7 @@ function CustomCommandManager() {
       shortcut: command.shortcut.join('+'),
       enabled: command.enabled
     })
-    setStatus(`正在编辑 ${command.id}`)
+    setStatus(t('settings.customCommand.editing').replace('{{id}}', command.id))
   }
 
   const disableCommand = async (command: CustomCommand) => {
@@ -2436,15 +2609,15 @@ function CustomCommandManager() {
   return (
     <div className="space-y-4 p-4 bg-surface-800 border-l-3 border-surface-600 radius-sm" data-testid="custom-command-manager">
       <div>
-        <div className="text-sm text-text-secondary">自定义命令注册表</div>
+        <div className="text-sm text-text-secondary">{t('settings.customCommand.title')}</div>
         <div className="mt-1 text-xs text-text-muted">
-          仅支持安全声明式 handler：`command:&lt;id&gt;` 或 `devhub://...`。不会执行 shell、JavaScript、eval 或 SKILL 字符串。
+          {t('settings.customCommand.securityDescription')}
         </div>
       </div>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <label className="space-y-1 text-xs text-text-muted">
-          命令 ID
+          {t('settings.customCommand.commandId')}
           <input
             data-testid="custom-command-id"
             className="w-full bg-surface-900 border border-surface-600 px-3 py-2 text-sm text-text-primary radius-sm"
@@ -2453,7 +2626,7 @@ function CustomCommandManager() {
           />
         </label>
         <label className="space-y-1 text-xs text-text-muted">
-          显示名称
+          {t('settings.customCommand.displayName')}
           <input
             data-testid="custom-command-label"
             className="w-full bg-surface-900 border border-surface-600 px-3 py-2 text-sm text-text-primary radius-sm"
@@ -2462,7 +2635,7 @@ function CustomCommandManager() {
           />
         </label>
         <label className="space-y-1 text-xs text-text-muted md:col-span-2">
-          Handler
+          {t('settings.customCommand.handler')}
           <input
             data-testid="custom-command-handler"
             className="w-full bg-surface-900 border border-surface-600 px-3 py-2 text-sm text-text-primary radius-sm"
@@ -2471,7 +2644,7 @@ function CustomCommandManager() {
           />
         </label>
         <label className="space-y-1 text-xs text-text-muted">
-          快捷键
+          {t('settings.customCommand.shortcut')}
           <input
             data-testid="custom-command-shortcut"
             className="w-full bg-surface-900 border border-surface-600 px-3 py-2 text-sm text-text-primary radius-sm"
@@ -2487,7 +2660,7 @@ function CustomCommandManager() {
             checked={form.enabled}
             onChange={(event) => setForm(prev => ({ ...prev, enabled: event.target.checked }))}
           />
-          启用
+          {t('settings.customCommand.enabled')}
         </label>
       </div>
 
@@ -2500,7 +2673,7 @@ function CustomCommandManager() {
           className="flex items-center gap-2 px-4 py-2 bg-accent text-surface-950 text-sm hover:bg-accent/80 disabled:opacity-60 transition-colors radius-sm"
         >
           <CheckIcon size={16} />
-          保存命令
+          {t('settings.customCommand.save')}
         </button>
         <button
           type="button"
@@ -2508,7 +2681,7 @@ function CustomCommandManager() {
           onClick={() => { void loadCommands() }}
           className="px-4 py-2 bg-surface-700 text-text-secondary text-sm hover:bg-surface-600 disabled:opacity-60 transition-colors radius-sm"
         >
-          重新加载
+          {t('settings.customCommand.reload')}
         </button>
       </div>
 
@@ -2517,7 +2690,7 @@ function CustomCommandManager() {
 
       <div className="space-y-2" data-testid="custom-command-list">
         {commands.length === 0 ? (
-          <div className="text-xs text-text-muted">暂无自定义命令。</div>
+          <div className="text-xs text-text-muted">{t('settings.customCommand.empty')}</div>
         ) : commands.map(command => (
           <div
             key={command.id}
@@ -2527,7 +2700,16 @@ function CustomCommandManager() {
             <div className="min-w-0 flex-1">
               <div className="text-sm text-text-primary truncate">{command.label}</div>
               <div className="mt-1 text-[11px] text-text-muted break-all">{command.id} · {command.handlerScript}</div>
-              <div className="mt-1 text-[11px] text-text-muted truncate">状态：{command.enabled ? '启用' : '禁用'}；快捷键：{command.shortcut.join('+') || '未设置'}</div>
+              <div className="mt-1 text-[11px] text-text-muted truncate">
+                {t('settings.customCommand.statusSummary')
+                  .replace(
+                    '{{status}}',
+                    command.enabled
+                      ? t('settings.customCommand.enabled')
+                      : t('settings.customCommand.disabledStatus'),
+                  )
+                  .replace('{{shortcut}}', command.shortcut.join('+') || t('settings.customCommand.unset'))}
+              </div>
             </div>
             <div className="flex gap-2">
               <button
@@ -2535,14 +2717,14 @@ function CustomCommandManager() {
                 onClick={() => editCommand(command)}
                 className="px-3 py-1.5 bg-surface-700 text-text-secondary text-xs hover:bg-surface-600 radius-sm"
               >
-                编辑
+                {t('settings.customCommand.edit')}
               </button>
               <button
                 type="button"
                 onClick={() => { void disableCommand(command) }}
                 className="px-3 py-1.5 border border-warning/50 text-warning text-xs hover:bg-warning/10 radius-sm"
               >
-                禁用
+                {t('settings.customCommand.disable')}
               </button>
             </div>
           </div>
@@ -2555,6 +2737,7 @@ function CustomCommandManager() {
 // ============ Advanced Panel ============
 
 function DashboardFeatureFlagControl() {
+  const { t } = useT()
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -2604,13 +2787,23 @@ function DashboardFeatureFlagControl() {
     <div className="space-y-2">
       <SettingToggle
         checked={enabled ?? false}
-        description="关闭后 Dashboard 路由只显示禁用说明，不挂载 grid 或 widget。"
-        label="启用 Dashboard Grid"
+        description={t('settings.dashboardGrid.description')}
+        label={t('settings.dashboardGrid.label')}
         onChange={(value) => { void updateFlag(value) }}
         testId="settings-dashboard-grid-flag"
       />
       <div className="text-xs text-text-muted">
-        当前 flag：{DASHBOARD_GRID_FLAG}；状态：{enabled === null ? '读取中' : enabled ? 'enabled' : 'disabled'}{busy ? '；保存中' : ''}
+        {t('settings.dashboardGrid.status')
+          .replace('{{flag}}', DASHBOARD_GRID_FLAG)
+          .replace(
+            '{{status}}',
+            enabled === null
+              ? t('settings.dashboardGrid.reading')
+              : enabled
+                ? t('settings.dashboardGrid.enabled')
+                : t('settings.dashboardGrid.disabled')
+          )}
+        {busy ? t('settings.dashboardGrid.saving') : ''}
       </div>
       {error ? <div className="text-xs text-warning" data-testid="settings-dashboard-grid-flag-error">{error}</div> : null}
     </div>
@@ -2888,30 +3081,62 @@ function DataOwnershipPanel() {
 function AdvancedPanel({
   settings,
   onSave,
+  onSaveClosePreference,
+  onSaveLowMemoryRendering,
   onExport,
   onImport,
   onReset,
 }: {
   settings: AppSettings
-  onSave: (updates: Partial<AppSettings>) => Promise<void>
+  onSave: (updates: AppSettingsUpdate) => Promise<void>
+  onSaveClosePreference: (preference: ClosePreference) => Promise<void>
+  onSaveLowMemoryRendering: (enabled: boolean) => Promise<void>
   onExport: () => void
   onImport: () => void
   onReset: () => void
 }) {
+  const { t } = useT()
   const adv = settings.advanced
   const [showResetConfirm, setShowResetConfirm] = useState(false)
   const [protocolBusy, setProtocolBusy] = useState(false)
   const [protocolResult, setProtocolResult] = useState<CommandRegisterOsProtocolResult | null>(null)
   const [protocolError, setProtocolError] = useState<string | null>(null)
+  const [copiedContact, setCopiedContact] = useState<string | null>(null)
+  const [closeBusy, setCloseBusy] = useState(false)
+  const [closeError, setCloseError] = useState(false)
+  const [lowMemorySave, setLowMemorySave] = useState<'idle' | 'saving' | 'error'>('idle')
+  const lowMemoryHintId = useId()
+  const changeClosePreference = async (preference: ClosePreference) => {
+    if (closeBusy) return
+    setCloseBusy(true)
+    setCloseError(false)
+    try { await onSaveClosePreference(closePreferenceSchema.parse(preference)) }
+    catch (error) {
+      console.error('Failed to save the close preference:', error)
+      setCloseError(true)
+    }
+    finally { setCloseBusy(false) }
+  }
 
   const updateAdvanced = (updates: Partial<AdvancedSettings>) => {
-    onSave({ advanced: { ...adv, ...updates } })
+    onSave({ advanced: updates })
+  }
+
+  const changeLowMemoryRendering = async (enabled: boolean) => {
+    if (lowMemorySave === 'saving') return
+    setLowMemorySave('saving')
+    try {
+      await onSaveLowMemoryRendering(enabled)
+      setLowMemorySave('idle')
+    } catch {
+      setLowMemorySave('error')
+    }
   }
 
   const updateOsProtocolRegistration = async (register: boolean) => {
     const bridge = window.devhub?.r8?.command?.registerOsProtocol
     if (!bridge) {
-      setProtocolError('当前运行环境未暴露 OS 协议注册桥接。')
+      setProtocolError(t('settings.advancedPanel.protocolBridgeUnavailable'))
       return
     }
     setProtocolBusy(true)
@@ -2927,38 +3152,80 @@ function AdvancedPanel({
     }
   }
 
+  const copyAboutContact = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopiedContact(value)
+    } catch {
+      setCopiedContact('error')
+    }
+  }
+
   return (
     <div className="space-y-6">
       <section>
-        <SectionHeader title="启动与托盘" />
+        <SectionHeader title={t('settings.advancedPanel.startupSection')} />
         <div className="space-y-2">
           <SettingToggle
-            label="开机自启动"
-            description="登录系统时自动启动 DevHub"
+            label={t('settings.advancedPanel.autoStart')}
+            description={t('settings.advancedPanel.autoStartDescription')}
             checked={adv.autoStartOnBoot}
             onChange={(v) => updateAdvanced({ autoStartOnBoot: v })}
           />
           <SettingToggle
-            label="关闭时最小化到托盘"
-            description="点击关闭按钮时隐藏到系统托盘而非退出"
+            label={t('settings.advancedPanel.minimizeToTray')}
+            description={t('settings.advancedPanel.minimizeToTrayDescription')}
             checked={adv.minimizeToTray}
             onChange={(v) => updateAdvanced({ minimizeToTray: v })}
           />
+          <SettingSelect<ClosePreference>
+            label={t('closeDialog.chooseTitle')}
+            value={adv.closePreference}
+            options={[
+              { value: 'unset', label: t('closeDialog.askAgain') },
+              { value: 'tray', label: t('closeDialog.tray') },
+              { value: 'quit', label: t('closeDialog.quit') }
+            ]}
+            disabled={closeBusy}
+            onChange={preference => { void changeClosePreference(preference) }}
+          />
+          {closeError && <p role="alert" className="text-xs text-warning break-words">{t('closeDialog.saveFailed')}</p>}
+          {window.devhub?.settings?.lowMemoryRenderingSupported && (
+            <div>
+              <SettingToggle
+                label={t('settings.advancedPanel.lowMemoryRendering')}
+                checked={adv.lowMemoryRendering === true}
+                onChange={value => { void changeLowMemoryRendering(value) }}
+                testId="settings-low-memory-rendering"
+                disabled={lowMemorySave === 'saving'}
+                ariaBusy={lowMemorySave === 'saving'}
+                ariaDescribedBy={lowMemoryHintId}
+              />
+              <p id={lowMemoryHintId} className="mt-1 px-3 text-xs text-text-muted">
+                {t('settings.advancedPanel.lowMemoryRenderingDescription')}
+              </p>
+              {lowMemorySave === 'error' && (
+                <p role="alert" className="mt-1 px-3 text-xs text-warning">
+                  {t('settings.advancedPanel.lowMemoryRenderingSaveFailed')}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
       <section>
-        <SectionHeader title="R8 功能开关" borderColor="border-warning" />
+        <SectionHeader title={t('settings.advancedPanel.r8FlagsSection')} borderColor="border-warning" />
         <DashboardFeatureFlagControl />
       </section>
 
       <section>
-        <SectionHeader title="外部 URI 协议" borderColor="border-info" />
+        <SectionHeader title={t('settings.advancedPanel.protocolSection')} borderColor="border-info" />
         <div className="space-y-3 p-4 bg-surface-800 border-l-3 border-surface-600 radius-sm">
           <div>
-            <div className="text-sm text-text-secondary">devhub:// 协议处理</div>
+            <div className="text-sm text-text-secondary">{t('settings.advancedPanel.protocolTitle')}</div>
             <div className="mt-1 text-xs text-text-muted">
-              注册后，外部应用打开 `devhub://port/3000` 会唤起 DevHub 并交给命令 URI 解析链路处理。
+              {t('settings.advancedPanel.protocolDescription')}
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -2968,7 +3235,7 @@ function AdvancedPanel({
               onClick={() => { void updateOsProtocolRegistration(true) }}
               className="px-4 py-2 bg-accent text-surface-950 text-sm hover:bg-accent/80 disabled:opacity-60 transition-colors radius-sm"
             >
-              注册 devhub://
+              {t('settings.advancedPanel.registerProtocol')}
             </button>
             <button
               type="button"
@@ -2976,12 +3243,23 @@ function AdvancedPanel({
               onClick={() => { void updateOsProtocolRegistration(false) }}
               className="px-4 py-2 bg-surface-700 text-text-secondary text-sm hover:bg-surface-600 disabled:opacity-60 transition-colors radius-sm"
             >
-              取消注册
+              {t('settings.advancedPanel.unregisterProtocol')}
             </button>
           </div>
           {protocolResult && (
             <div className="text-xs text-text-muted" data-testid="os-protocol-status">
-              当前状态：{protocolResult.registered ? '已注册' : '未注册'}；平台：{protocolResult.platform}；处理程序：{protocolResult.handlerPath ?? '当前打包应用'}
+              {t('settings.advancedPanel.protocolStatus')
+                .replace(
+                  '{{status}}',
+                  protocolResult.registered
+                    ? t('settings.advancedPanel.registered')
+                    : t('settings.advancedPanel.unregistered'),
+                )
+                .replace('{{platform}}', protocolResult.platform)
+                .replace(
+                  '{{handler}}',
+                  protocolResult.handlerPath ?? t('settings.advancedPanel.packagedApp'),
+                )}
             </div>
           )}
           {protocolError && <div className="text-xs text-warning" data-testid="os-protocol-error">{protocolError}</div>}
@@ -2989,27 +3267,27 @@ function AdvancedPanel({
       </section>
 
       <section>
-        <SectionHeader title="命令面板自定义命令" borderColor="border-accent" />
+        <SectionHeader title={t('settings.advancedPanel.customCommandsSection')} borderColor="border-accent" />
         <CustomCommandManager />
       </section>
 
       <section>
-        <SectionHeader title="日志与调试" borderColor="border-info" />
+        <SectionHeader title={t('settings.advancedPanel.loggingSection')} borderColor="border-info" />
         <div className="space-y-2">
           <SettingSelect<LogLevel>
-            label="日志级别"
+            label={t('settings.advancedPanel.logLevel')}
             value={adv.logLevel}
             options={[
-              { value: 'debug', label: 'Debug' },
-              { value: 'info', label: 'Info' },
-              { value: 'warn', label: 'Warn' },
-              { value: 'error', label: 'Error' },
+              { value: 'debug', label: t('settings.advancedPanel.debug') },
+              { value: 'info', label: t('notify.level.info') },
+              { value: 'warn', label: t('notify.level.warn') },
+              { value: 'error', label: t('notify.level.error') },
             ]}
             onChange={(v) => updateAdvanced({ logLevel: v })}
           />
           <SettingToggle
-            label="开发者模式"
-            description="启用后显示额外调试信息和开发工具"
+            label={t('settings.advancedPanel.developerMode')}
+            description={t('settings.advancedPanel.developerModeDescription')}
             checked={adv.developerMode}
             onChange={(v) => updateAdvanced({ developerMode: v })}
           />
@@ -3017,40 +3295,112 @@ function AdvancedPanel({
       </section>
 
       <section>
-        <SectionHeader title="AI CLI 检测" borderColor="border-info" />
+        <SectionHeader title={t('settings.advancedPanel.toolDetectionSection')} borderColor="border-info" />
         <ToolDetectPanel />
       </section>
 
       <section>
-        <SectionHeader title="语言与区域" borderColor="border-accent" />
+        <SectionHeader title={t('settings.advancedPanel.localeSection')} borderColor="border-accent" />
         <LocaleSwitcher />
       </section>
 
       <section>
-        <SectionHeader title="无障碍" borderColor="border-warning" />
+        <SectionHeader title={t('settings.advancedPanel.a11ySection')} borderColor="border-warning" />
         <A11ySettingsPanel />
       </section>
 
       <section data-testid="settings-about-fair-use">
-        <SectionHeader title="关于与商标声明" borderColor="border-info" />
-        <div className="space-y-3 p-4 bg-surface-800 border-l-3 border-surface-600 radius-sm">
-          <div>
-            <div className="text-sm text-text-secondary">DevHub</div>
-            <div className="mt-1 text-xs text-text-muted">
-              本应用用于本机开发工作台、窗口治理、任务运行与诊断观测；项目许可证为 AGPL-3.0，第三方依赖许可证以 NOTICE 与 CycloneDX SBOM 为准。
+        <SectionHeader title={t('settings.advancedPanel.aboutSection')} borderColor="border-info" />
+        <div className="space-y-4 p-4 bg-surface-800 border-l-3 border-surface-600 radius-sm">
+          <div className="flex items-center gap-4">
+            <DevHubBrandMark size={56} className="shrink-0" />
+            <div className="min-w-0">
+              <div className="text-lg font-semibold text-text-primary">{t('common.appName', 'DevHub')}</div>
+              <div className="mt-1 text-sm text-text-secondary">
+                {t('settings.advancedPanel.aboutTagline')}
+              </div>
             </div>
           </div>
+
+          <div className="grid gap-2 sm:grid-cols-3">
+            {[
+              t('settings.advancedPanel.aboutFocusWorkspace'),
+              t('settings.advancedPanel.aboutFocusWindowTasks'),
+              t('settings.advancedPanel.aboutFocusDiagnostics')
+            ].map((focus) => (
+              <div
+                key={focus}
+                data-testid="settings-about-focus"
+                className="p-3 bg-surface-900/60 border-l-2 border-accent text-xs text-text-secondary radius-sm"
+              >
+                {focus}
+              </div>
+            ))}
+          </div>
+
           <div className="text-xs text-text-muted leading-relaxed">
-            厂商名称与 logo 仅用于识别对应工具、服务或集成目标。OpenAI、Anthropic、Google、GitHub、Microsoft 及其他第三方名称和标识归各自权利人所有；在 DevHub 中出现不表示赞助、背书、授权代理或商业从属关系。
+            {t('settings.advancedPanel.aboutPurpose')}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href="https://github.com/ZRainbow1275/DevHub"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-surface-700 text-text-secondary hover:text-text-primary radius-sm"
+            >
+              <ExternalLinkIcon size={14} />
+              GitHub
+            </a>
+            <a
+              href="https://x.com/zrainbo"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-surface-700 text-text-secondary hover:text-text-primary radius-sm"
+            >
+              <ExternalLinkIcon size={14} />
+              X @zrainbo
+            </a>
+            {[
+              { label: t('settings.advancedPanel.aboutWechat'), display: 'niceday1257', copyValue: 'niceday1257' },
+              {
+                label: t('settings.advancedPanel.aboutPublicAccount'),
+                display: t('settings.advancedPanel.aboutPublicAccountDisplay'),
+                copyValue: '高天方寒'
+              }
+            ].map((contact) => (
+              <button
+                key={contact.copyValue}
+                type="button"
+                onClick={() => { void copyAboutContact(contact.copyValue) }}
+                aria-label={`${t('settings.advancedPanel.aboutCopy')} ${contact.label} ${contact.display}`}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-surface-700 text-text-secondary hover:text-text-primary radius-sm"
+              >
+                <CopyIcon size={14} />
+                {contact.label}: {contact.display}
+              </button>
+            ))}
+          </div>
+
+          {copiedContact && (
+            <div role="status" className={copiedContact === 'error' ? 'text-xs text-warning' : 'text-xs text-success'}>
+              {copiedContact === 'error'
+                ? t('settings.advancedPanel.aboutCopyFailed')
+                : t('settings.advancedPanel.aboutCopied').replace('{{value}}', copiedContact)}
+            </div>
+          )}
+
+          <div className="text-xs text-text-muted leading-relaxed">
+            {t('settings.advancedPanel.aboutTrademark')}
           </div>
           <div className="text-xs text-text-muted leading-relaxed">
-            README 中的 trademark and fair-use notice 是本声明的公开版本；应用内关于页保留相同边界，便于离线安装包和本地运行环境查看。
+            {t('settings.advancedPanel.aboutReadme')}
           </div>
         </div>
       </section>
 
       <section>
-        <SectionHeader title="数据管理" borderColor="border-gold" />
+        <SectionHeader title={t('settings.advancedPanel.dataSection')} borderColor="border-gold" />
         <div className="space-y-3">
           {/* Export / Import */}
           <div className="flex gap-3">
@@ -3059,14 +3409,14 @@ function AdvancedPanel({
               className="flex items-center gap-2 px-4 py-2.5 bg-surface-800 border-2 border-surface-600 text-text-secondary hover:border-surface-500 hover:text-text-primary transition-all text-sm radius-sm"
             >
               <DownloadIcon size={16} />
-              导出设置
+              {t('settings.advancedPanel.exportSettings')}
             </button>
             <button
               onClick={onImport}
               className="flex items-center gap-2 px-4 py-2.5 bg-surface-800 border-2 border-surface-600 text-text-secondary hover:border-surface-500 hover:text-text-primary transition-all text-sm radius-sm"
             >
               <UploadIcon size={16} />
-              导入设置
+              {t('settings.advancedPanel.importSettings')}
             </button>
           </div>
 
@@ -3078,14 +3428,14 @@ function AdvancedPanel({
                 className="flex items-center gap-2 px-4 py-2.5 text-error border-2 border-error/30 hover:bg-error hover:text-white transition-all text-sm radius-sm"
               >
                 <TrashIcon size={16} />
-                重置为默认设置
+                {t('settings.advancedPanel.resetSettings')}
               </button>
             ) : (
               <div
                 className="p-4 bg-error/10 border-2 border-error/30 radius-sm"
               >
                 <p className="text-sm text-text-secondary mb-3">
-                  确定要将所有设置恢复为默认值吗？此操作无法撤销。
+                  {t('settings.advancedPanel.resetConfirm')}
                 </p>
                 <div className="flex gap-2">
                   <button
@@ -3095,13 +3445,13 @@ function AdvancedPanel({
                     }}
                     className="px-4 py-2 bg-error text-white text-sm hover:bg-error/80 transition-colors radius-sm"
                   >
-                    确认重置
+                    {t('settings.advancedPanel.confirmReset')}
                   </button>
                   <button
                     onClick={() => setShowResetConfirm(false)}
                     className="px-4 py-2 bg-surface-700 text-text-secondary text-sm hover:bg-surface-600 transition-colors radius-sm"
                   >
-                    取消
+                    {t('settings.advancedPanel.cancel')}
                   </button>
                 </div>
               </div>
@@ -3111,7 +3461,7 @@ function AdvancedPanel({
       </section>
 
       <section>
-        <SectionHeader title="端口安全" borderColor="border-warning" />
+        <SectionHeader title={t('settings.advancedPanel.portSecuritySection')} borderColor="border-warning" />
         <BlocklistEditor />
       </section>
     </div>

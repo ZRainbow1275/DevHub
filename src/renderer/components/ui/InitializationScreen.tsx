@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { useScannerStore } from '../../stores/scannerStore'
 import { ScannerType } from '@shared/types-extended'
+import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 
 interface ScannerLineProps {
   label: string
@@ -9,14 +11,15 @@ interface ScannerLineProps {
   retrying: boolean
 }
 
-const SCANNER_LABELS: Record<ScannerType, string> = {
-  processes: '进程',
-  ports: '端口',
-  windows: '窗口',
-  aiTasks: 'AI 工具'
+const SCANNER_LABEL_KEYS: Record<ScannerType, TranslationKey> = {
+  processes: 'initialization.scanners.processes',
+  ports: 'initialization.scanners.ports',
+  windows: 'initialization.scanners.windows',
+  aiTasks: 'initialization.scanners.aiTasks'
 }
 
 function ScannerLine({ label, type, onRetry, retrying }: ScannerLineProps) {
+  const { t } = useT()
   const status = useScannerStore(s => s.scannerStatus[type])
 
   const icon = status.error ? '!' : status.ready ? '\u2713' : '\u25CE'
@@ -31,17 +34,19 @@ function ScannerLine({ label, type, onRetry, retrying }: ScannerLineProps) {
       <span className={`w-5 text-center ${iconColor}`}>{icon}</span>
       <span className="text-text-primary">
         {retrying
-          ? `${label}重试中...`
+          ? t('initialization.scannerState.retrying').replace('{{label}}', label)
           : status.ready
-            ? `${label}扫描完成`
+            ? t('initialization.scannerState.complete').replace('{{label}}', label)
             : status.error
-              ? `${label}扫描失败`
-              : `${label}扫描中...`
+              ? t('initialization.scannerState.failed').replace('{{label}}', label)
+              : t('initialization.scannerState.scanning').replace('{{label}}', label)
         }
       </span>
       {status.ready && (
         <span className="text-text-muted ml-auto">
-          {status.count} 个{label}已发现
+          {t('initialization.discovered')
+            .replace('{{count}}', String(status.count))
+            .replace('{{label}}', label)}
         </span>
       )}
       {status.error && !retrying && (
@@ -50,7 +55,7 @@ function ScannerLine({ label, type, onRetry, retrying }: ScannerLineProps) {
           className="ml-auto text-xs px-2 py-0.5 border border-accent/50 text-accent hover:bg-accent/10 transition-colors"
           style={{ borderRadius: 'var(--radius-sm, 0px)' }}
         >
-          RETRY
+          {t('initialization.retry')}
         </button>
       )}
       {status.error && retrying && (
@@ -65,6 +70,7 @@ interface InitializationScreenProps {
 }
 
 export function InitializationScreen({ onReady }: InitializationScreenProps) {
+  const { t } = useT()
   const initStatus = useScannerStore(s => s.initStatus)
   const scannerStatus = useScannerStore(s => s.scannerStatus)
   const onReadyCalledRef = useRef(false)
@@ -122,18 +128,18 @@ export function InitializationScreen({ onReady }: InitializationScreenProps) {
       {/* Status message */}
       <div className="text-sm relative z-10" style={{ color: '#a09888' }}>
         {initStatus === 'loading' && !hasErrors && (
-          <span className="animate-pulse">{'\u25C9'} Initializing system probes...</span>
+          <span className="animate-pulse">{'\u25C9'} {t('initialization.loading')}</span>
         )}
         {initStatus === 'loading' && hasErrors && (
           <span>
-            {'\u25C9'} Some scanners failed - click RETRY below
+            {'\u25C9'} {t('initialization.someFailed')}
           </span>
         )}
         {initStatus === 'partial' && (
-          <span className="animate-pulse">{'\u25C9'} Completing scans...</span>
+          <span className="animate-pulse">{'\u25C9'} {t('initialization.completing')}</span>
         )}
         {initStatus === 'ready' && (
-          <span style={{ color: '#4ade80' }}>{'\u2713'} Initialization complete</span>
+          <span style={{ color: '#4ade80' }}>{'\u2713'} {t('initialization.ready')}</span>
         )}
       </div>
 
@@ -145,10 +151,10 @@ export function InitializationScreen({ onReady }: InitializationScreenProps) {
           borderColor: '#3a3530'
         }}
       >
-        {(Object.keys(SCANNER_LABELS) as ScannerType[]).map((type) => (
+        {(Object.keys(SCANNER_LABEL_KEYS) as ScannerType[]).map((type) => (
           <ScannerLine
             key={type}
-            label={SCANNER_LABELS[type]}
+            label={t(SCANNER_LABEL_KEYS[type])}
             type={type}
             onRetry={handleRetry}
             retrying={retryingTypes.has(type)}

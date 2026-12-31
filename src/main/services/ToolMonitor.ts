@@ -1,15 +1,18 @@
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { CodingTool } from '@shared/types'
+import { isVersionedCodexNativeExecutable, type ProcessInfo } from '@shared/types-extended'
 import { PowerShellGateway, getPowerShellGateway } from './runtime/PowerShellGateway'
 
 const execFileAsync = promisify(execFile)
 
 type CompletionCallback = (tool: CodingTool) => void
+type ProcessSnapshot = readonly Pick<ProcessInfo, 'name' | 'command'>[]
+type ProcessSnapshotProvider = () => ProcessSnapshot | null | Promise<ProcessSnapshot | null>
 
 // 严格的进程名白名单 - 只允许这些进程名用于检测
 const VALID_PROCESS_NAMES = [
-  'codex', 'claude', 'gemini', 'node', 'cursor', 'code', 'windsurf',
+  'codex', 'claude', 'gemini', 'agy', 'node', 'cursor', 'code', 'windsurf',
   'opencode', 'aider', 'python', 'python3'
 ] as const
 type ValidProcessName = typeof VALID_PROCESS_NAMES[number]
@@ -55,6 +58,15 @@ const TOOL_DETECTION_CONFIG: Record<string, ToolDetectionConfigExt> = {
     commandPatterns: ['gemini-cli', '@google/gemini-cli'],
     excludePatterns: ['mcp-server'],
     windowTitlePatterns: ['gemini'],
+    interpreterType: 'node'
+  },
+  // source: 01-spec §3.1 — antigravity (agy) coexists with gemini-cli (gemini ~2026-06 EOL).
+  'antigravity': {
+    processNames: ['agy', 'node'],
+    nativeBinaries: ['agy'],
+    commandPatterns: ['agy', 'antigravity'],
+    excludePatterns: ['mcp-server'],
+    windowTitlePatterns: ['antigravity', 'agy'],
     interpreterType: 'node'
   },
   'opencode': {
@@ -110,6 +122,7 @@ export class ToolMonitor {
   private timeoutId: ReturnType<typeof setTimeout> | null = null
   private tools: CodingTool[] = []
   private previousStatus = new Map<string, boolean>()
+  private completionArmed = new Set<string>()
   private onCompletion: CompletionCallback | null = null
   private statusResetTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private isStopped: boolean = true
@@ -117,6 +130,10 @@ export class ToolMonitor {
   // 通知去重：记录每个工具最后一次发送完成通知的时间戳
   private lastNotificationTime = new Map<string, number>()
   private static readonly NOTIFICATION_DEDUP_WINDOW_MS = 30000 // 30秒内同一工具不重复通知
+  private static readonly OS_PROBE_RETRY_COOLDOWN_MS = 60_000
+  private tasklistRetryAfterMs = 0
+  private interpreterCommandLineRetryAfterMs = 0
+  private processSnapshotProvider: ProcessSnapshotProvider | null = null
 
   // 智能轮询配置
   private baseIntervalMs: number = 3000
@@ -126,8 +143,21 @@ export class ToolMonitor {
   private consecutiveIdleCount: number = 0
   private idleThreshold: number = 3  // 连续3次空闲后切换到慢速模式
 
-  constructor(powerShellGateway: PowerShellGateway = getPowerShellGateway()) {
+  // source: 0602/00-overview §MONOTONIC-CLOCK — dedup window is a cooldown; it must use a monotonic
+  // clock so a wall-clock jump (NTP/manual) never suppresses or spuriously fires completion toasts.
+  // Injected (default performance.now) for deterministic tests, mirroring RequestContinueScheduler.
+  private readonly monotonicNow: () => number
+
+  constructor(
+    powerShellGateway: PowerShellGateway = getPowerShellGateway(),
+    monotonicNow: () => number = () => performance.now()
+  ) {
     this.powerShellGateway = powerShellGateway
+    this.monotonicNow = monotonicNow
+  }
+
+  setProcessSnapshotProvider(provider: ProcessSnapshotProvider | null): void {
+    this.processSnapshotProvider = provider
   }
 
   start(
@@ -141,17 +171,12 @@ export class ToolMonitor {
     this.baseIntervalMs = checkIntervalMs
     this.currentIntervalMs = checkIntervalMs
 
-    // Initialize previous status
-    this.tools.forEach((tool) => {
-      this.previousStatus.set(tool.id, false)
-    })
+    // The first reliable observation is a baseline, never a synthetic task start.
+    this.previousStatus.clear()
+    this.completionArmed.clear()
 
     // Run initial check and start smart polling
-    this.checkTools().then(() => {
-      if (!this.isStopped) {
-        this.scheduleNextCheck()
-      }
-    })
+    this.runCheckAndSchedule()
   }
 
   stop(): void {
@@ -167,8 +192,10 @@ export class ToolMonitor {
     this.statusResetTimers.forEach((timer) => clearTimeout(timer))
     this.statusResetTimers.clear()
 
-    // 清理通知去重记录
+    // 清理通知去重记录与启动基线
     this.lastNotificationTime.clear()
+    this.previousStatus.clear()
+    this.completionArmed.clear()
 
     // 重置轮询状态
     this.consecutiveIdleCount = 0
@@ -176,6 +203,23 @@ export class ToolMonitor {
   }
 
   // 智能轮询调度
+  private runCheckAndSchedule(): void {
+    void this.checkTools()
+      .catch((error) => {
+        console.warn(
+          'ToolMonitor: process check failed; retrying on the next interval:',
+          error instanceof Error ? error.message : 'Unknown error'
+        )
+        // An unavailable inventory is not evidence that a tool completed.
+        this.previousStatus.clear()
+        this.completionArmed.clear()
+        this.adjustPollingInterval(false)
+      })
+      .finally(() => {
+        if (!this.isStopped) this.scheduleNextCheck()
+      })
+  }
+
   private scheduleNextCheck(): void {
     if (this.isStopped) return
 
@@ -185,11 +229,7 @@ export class ToolMonitor {
 
     this.timeoutId = setTimeout(() => {
       if (this.isStopped) return
-      this.checkTools().then(() => {
-        if (!this.isStopped) {
-          this.scheduleNextCheck()
-        }
-      })
+      this.runCheckAndSchedule()
     }, this.currentIntervalMs)
   }
 
@@ -238,31 +278,54 @@ export class ToolMonitor {
     let hasActiveTools = false
     const failedToolDetections: Map<string, string> = new Map()
 
-    // 一次性获取所有进程列表，避免为每个工具单独调用 tasklist
+    // Reuse the coordinator-owned process inventory when available. The legacy tasklist/CIM path
+    // remains only for standalone ToolMonitor consumers.
     let allProcessNames: Set<string>
-    try {
-      allProcessNames = await this.getAllProcessNames()
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : 'Unknown error'
-      console.warn(`Failed to get process list: ${errorMsg}`)
-      // 关键修复：进程列表获取失败时，清除 previousStatus 以避免
-      // 下次成功检查时误判"从 running 到 stopped"的状态转变
-      this.previousStatus.clear()
-      this.tools.forEach((tool) => {
-        this.previousStatus.set(tool.id, false)
-      })
-      this.adjustPollingInterval(false)
-      return
+    let commandLines: string[] | null = null
+    if (this.processSnapshotProvider) {
+      try {
+        const processes = await this.processSnapshotProvider()
+        if (processes === null) {
+          this.adjustPollingInterval(false)
+          return
+        }
+        const normalized = processes
+          .map(process => ({
+            name: process.name.split(/[\\/]/).at(-1)?.toLowerCase() ?? '',
+            command: process.command?.trim() ?? ''
+          }))
+          // DevHub runs bounded CLI capability probes at startup. They are not user sessions.
+          .filter(process => !/(?:^|\s)--version(?:\s|$)/i.test(process.command))
+        allProcessNames = new Set(normalized.map(process => process.name).filter(Boolean))
+        commandLines = normalized
+          .filter(process => ['node.exe', 'python.exe', 'python3.exe'].includes(process.name))
+          .map(process => process.command)
+          .filter(Boolean)
+      } catch (error) {
+        console.warn('ToolMonitor: shared process snapshot unavailable, using OS fallback:', error)
+        allProcessNames = await this.getAllProcessNames()
+      }
+    } else {
+      try {
+        allProcessNames = await this.getAllProcessNames()
+      } catch (error) {
+        const errorMsg = error instanceof Error ? error.message : 'Unknown error'
+        console.warn(`Failed to get process list: ${errorMsg}`)
+        // A failed inventory invalidates the baseline; never turn recovery into completion.
+        this.previousStatus.clear()
+        this.completionArmed.clear()
+        this.adjustPollingInterval(false)
+        return
+      }
     }
 
     // 二次检查：获取进程列表期间可能已被 stop()
     if (this.isStopped) return
 
     // 预先获取命令行信息（有 node 或 python 进程时需要）
-    let commandLines: string[] | null = null
     const needsCommandLines = allProcessNames.has('node.exe') ||
       allProcessNames.has('python.exe') || allProcessNames.has('python3.exe')
-    if (needsCommandLines) {
+    if (needsCommandLines && commandLines === null) {
       try {
         commandLines = await this.getInterpreterCommandLines()
       } catch (error) {
@@ -280,29 +343,46 @@ export class ToolMonitor {
       if (this.isStopped) return
 
       try {
-        const isRunning = this.isToolDetected(tool.id, allProcessNames, commandLines)
+        const detection = this.isToolDetected(tool.id, allProcessNames, commandLines)
+        const hasBaseline = this.previousStatus.has(tool.id)
         const wasRunning = this.previousStatus.get(tool.id) ?? false
+
+        if (detection === null) {
+          if (wasRunning) hasActiveTools = true
+          continue
+        }
+
+        const isRunning = detection
 
         if (isRunning) {
           hasActiveTools = true
         }
 
-        // Update tool status
+        if (!hasBaseline) {
+          tool.status = isRunning ? 'running' : 'idle'
+          if (isRunning) {
+            tool.lastRunAt = Date.now()
+          }
+          this.previousStatus.set(tool.id, isRunning)
+          continue
+        }
+
+        // Only a post-baseline idle -> running edge can arm a completion callback.
         if (isRunning) {
+          if (!wasRunning) {
+            this.completionArmed.add(tool.id)
+          }
           tool.status = 'running'
           tool.lastRunAt = Date.now()
-        } else if (wasRunning && !isRunning) {
-          // Transition from running to stopped = completed
+        } else if (wasRunning && this.completionArmed.delete(tool.id)) {
           tool.status = 'completed'
           tool.lastCompletedAt = Date.now()
 
-          // 通知去重：检查是否在去重时间窗口内
           if (this.shouldSendNotification(tool.id)) {
-            this.lastNotificationTime.set(tool.id, Date.now())
+            this.lastNotificationTime.set(tool.id, this.monotonicNow())
             this.onCompletion?.(tool)
           }
 
-          // 使用安全的状态重置方法
           this.scheduleStatusReset(tool.id)
         } else {
           tool.status = 'idle'
@@ -339,47 +419,80 @@ export class ToolMonitor {
     const lastTime = this.lastNotificationTime.get(toolId)
     if (lastTime === undefined) return true
 
-    return (Date.now() - lastTime) >= ToolMonitor.NOTIFICATION_DEDUP_WINDOW_MS
+    // MONOTONIC-CLOCK: elapsed since last notification must be measured monotonically.
+    return (this.monotonicNow() - lastTime) >= ToolMonitor.NOTIFICATION_DEDUP_WINDOW_MS
   }
 
   // 一次性获取所有进程名称（CSV 格式，解析后返回 Set）
   private async getAllProcessNames(): Promise<Set<string>> {
-    const { stdout } = await execFileAsync(
-      'tasklist',
-      ['/FO', 'CSV', '/NH'],
-      { windowsHide: true }
+    if (this.monotonicNow() >= this.tasklistRetryAfterMs) {
+      try {
+        const { stdout } = await execFileAsync(
+          'tasklist',
+          ['/FO', 'CSV', '/NH'],
+          { windowsHide: true, timeout: 5000 }
+        )
+        this.tasklistRetryAfterMs = 0
+        const names = new Set<string>()
+        for (const line of stdout.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed) continue
+          // CSV format: "ImageName","PID","Session Name","Session#","Mem Usage"
+          const match = trimmed.match(/^"([^"]+)"/)
+          if (match) names.add(match[1].toLowerCase())
+        }
+        return names
+      } catch (error) {
+        this.tasklistRetryAfterMs = this.monotonicNow() +
+          ToolMonitor.OS_PROBE_RETRY_COOLDOWN_MS
+        console.warn(
+          'tasklist process list failed; using Get-Process fallback:',
+          error instanceof Error ? error.message : 'Unknown error'
+        )
+      }
+    }
+
+    const stdout = await this.powerShellGateway.execute(
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process -ErrorAction Stop | Select-Object -ExpandProperty ProcessName',
+      {
+        label: 'tool-monitor:process-names-fallback',
+        maxBuffer: 1024 * 1024,
+        timeoutMs: 5000,
+        windowsHide: true
+      }
     )
     const names = new Set<string>()
     for (const line of stdout.split('\n')) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      // CSV format: "ImageName","PID","Session Name","Session#","Mem Usage"
-      const match = trimmed.match(/^"([^"]+)"/)
-      if (match) {
-        names.add(match[1].toLowerCase())
-      }
+      const name = line.trim().toLowerCase()
+      if (name) names.add(name.endsWith('.exe') ? name : `${name}.exe`)
     }
     return names
   }
 
   // 获取所有 node/python 解释器进程的命令行（仅调用一次）
-  private async getInterpreterCommandLines(): Promise<string[]> {
+  private async getInterpreterCommandLines(): Promise<string[] | null> {
+    if (this.monotonicNow() < this.interpreterCommandLineRetryAfterMs) return null
+
     try {
       const stdout = await this.powerShellGateway.execute(
-        "Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*node*' -or $_.Name -like '*python*' } | Select-Object -ExpandProperty CommandLine",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name = 'node.exe' OR Name = 'python.exe' OR Name = 'python3.exe'\" -OperationTimeoutSec 3 -ErrorAction Stop | Select-Object -ExpandProperty CommandLine",
         {
           label: 'tool-monitor:interpreter-command-lines',
           maxBuffer: 1024 * 1024,
-          timeoutMs: 5000
+          timeoutMs: 5000,
+          windowsHide: true
         }
       )
+      this.interpreterCommandLineRetryAfterMs = 0
       return stdout.split('\n').filter(l => l.trim())
     } catch (error) {
+      this.interpreterCommandLineRetryAfterMs = this.monotonicNow() +
+        ToolMonitor.OS_PROBE_RETRY_COOLDOWN_MS
       console.warn(
         'PowerShell command line check failed:',
         error instanceof Error ? error.message : 'Unknown error'
       )
-      return []
+      return null
     }
   }
 
@@ -388,10 +501,14 @@ export class ToolMonitor {
     toolId: string,
     allProcessNames: Set<string>,
     commandLines: string[] | null
-  ): boolean {
+  ): boolean | null {
     const config = TOOL_DETECTION_CONFIG[toolId]
     if (!config) {
       return false
+    }
+
+    if (toolId === 'codex' && Array.from(allProcessNames).some(isVersionedCodexNativeExecutable)) {
+      return true
     }
 
     // Layer 1: 原生二进制名匹配 (最快，零解析开销)
@@ -412,12 +529,14 @@ export class ToolMonitor {
       interpreterNames.push('python', 'python3')
     }
 
+    let interpreterPresent = false
     for (const pName of interpreterNames) {
       if (!isValidProcessName(pName)) continue
       if (!allProcessNames.has(`${pName}.exe`)) continue
+      interpreterPresent = true
 
       // 解释器进程需要进一步检查命令行参数
-      if (!commandLines || config.commandPatterns.length === 0) continue
+      if (commandLines === null || config.commandPatterns.length === 0) continue
       for (const line of commandLines) {
         const lowerLine = line.toLowerCase()
         const matchesPattern = config.commandPatterns.some(p => lowerLine.includes(p.toLowerCase()))
@@ -425,6 +544,10 @@ export class ToolMonitor {
         const isExcluded = config.excludePatterns?.some(p => lowerLine.includes(p.toLowerCase())) ?? false
         if (!isExcluded) return true
       }
+    }
+
+    if (interpreterPresent && commandLines === null && config.commandPatterns.length > 0) {
+      return null
     }
 
     // Layer 2 fallback: 对于无解释器类型的独立应用 (cursor, windsurf)
@@ -460,8 +583,8 @@ export class ToolMonitor {
     if (needsCommandLines) {
       commandLines = await this.getInterpreterCommandLines()
     }
-    const isRunning = this.isToolDetected(tool.id, allProcessNames, commandLines)
-    tool.status = isRunning ? 'running' : 'idle'
+    const detection = this.isToolDetected(tool.id, allProcessNames, commandLines)
+    if (detection !== null) tool.status = detection ? 'running' : 'idle'
 
     return tool
   }

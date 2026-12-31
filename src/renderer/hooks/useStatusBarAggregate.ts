@@ -8,11 +8,18 @@ import {
   type StatusTile
 } from '@shared/schemas/r8-runtime'
 import type { CodingTool, Project } from '@shared/types'
-import type { AITask, PortInfo, SystemSummary } from '@shared/types-extended'
+import type { SystemMetrics } from '@shared/schemas/system-monitor'
+import { buildSystemResourceStatusTiles } from '@shared/system-resource-metrics'
+import {
+  isAIWorkingTask,
+  type AITask,
+  type PortInfo,
+  type SystemSummary
+} from '@shared/types-extended'
 import { useToolStatus } from './useToolStatus'
+import { useSystemMetrics } from './useSystemMetrics'
 import { getPaletteDisplayName } from '../theme/theme-language'
 import { useProjectStore } from '../stores/projectStore'
-import { usePortPopoutStore } from '../stores/portPopoutStore'
 import { useScannerStore } from '../stores/scannerStore'
 import {
   createEmptyStatusAggregate,
@@ -51,7 +58,7 @@ function aiTaskState(task: AITask): string {
 
 function runningAiTasks(aiTasks: readonly AITask[], summary: SystemSummary): number {
   if (aiTasks.length === 0) return summary.aiToolCount
-  return aiTasks.filter(task => ['running', 'waiting'].includes(aiTaskState(task))).length
+  return aiTasks.filter(isAIWorkingTask).length
 }
 
 function failedAiTasks(aiTasks: readonly AITask[]): number {
@@ -73,29 +80,6 @@ function numericTileValue(tile: StatusTile | undefined): number {
   return 0
 }
 
-function mergeRendererPopoutTile(
-  tiles: readonly StatusTile[],
-  runtimePopouts: number,
-  rendererPopouts: number,
-  now: number
-): StatusTile[] {
-  const combinedPopouts = runtimePopouts + rendererPopouts
-  return tiles.map(tile => tile.id !== 'popouts'
-    ? tile
-    : {
-        ...tile,
-        value: combinedPopouts,
-        badgeType: 'number',
-        badgeValue: combinedPopouts,
-        tone: combinedPopouts > 0 ? 'accent' : 'neutral',
-        updatedAt: now,
-        source: rendererPopouts > 0 ? 'renderer' : tile.source,
-        tooltip: rendererPopouts > 0
-          ? `当前浮卡数量（BrowserWindow ${runtimePopouts} / renderer ${rendererPopouts}）`
-          : tile.tooltip
-      })
-}
-
 export function buildRendererStatusTiles(input: {
   projects: readonly Project[]
   summary: SystemSummary
@@ -104,9 +88,9 @@ export function buildRendererStatusTiles(input: {
   tools: readonly CodingTool[]
   popoutsActive: number
   now: number
+  systemMetrics?: SystemMetrics | null
+  systemMetricsUpdatedAt?: number
 }): StatusTile[] {
-  const cpuPct = Math.round(input.summary.cpuTotal)
-  const memPct = Math.round(input.summary.memoryUsedPercent)
   const projectsCount = input.projects.filter(project => project.status === 'running').length
   const aiTasksRunning = runningAiTasks(input.aiTasks, input.summary)
   const aiTasksFailed = failedAiTasks(input.aiTasks)
@@ -115,22 +99,7 @@ export function buildRendererStatusTiles(input: {
   const runningTools = input.tools.filter(tool => tool.status === 'running').length
 
   return [
-    createStatusTile('cpu', cpuPct, input.now, {
-      tone: cpuPct >= 80 ? 'warning' : 'neutral',
-      badgeType: cpuPct >= 80 ? 'warning' : 'number',
-      badgeValue: `${cpuPct}%`,
-      iconToken: 'MonitorIcon',
-      tooltip: 'CPU 使用率',
-      clickAction: { type: 'open-drawer', args: { slot: 'bottom', contentId: 'observability' } }
-    }),
-    createStatusTile('mem', memPct, input.now, {
-      tone: memPct >= 80 ? 'warning' : 'neutral',
-      badgeType: memPct >= 80 ? 'warning' : 'number',
-      badgeValue: `${memPct}%`,
-      iconToken: 'ProcessIcon',
-      tooltip: '内存使用率',
-      clickAction: { type: 'open-drawer', args: { slot: 'bottom', contentId: 'observability' } }
-    }),
+    ...buildSystemResourceStatusTiles(input.systemMetrics, input.systemMetricsUpdatedAt),
     createStatusTile('net', 0, input.now, {
       badgeType: 'experimental',
       badgeValue: 'EXP',
@@ -157,7 +126,7 @@ export function buildRendererStatusTiles(input: {
       badgeValue: aiTasksFailed > 0 ? aiTasksFailed : aiTasksRunning + runningTools,
       iconToken: 'AIIcon',
       tooltip: 'AI 任务运行数',
-      clickAction: { type: 'open-drawer', args: { slot: 'right', contentId: 'ai-task.detail', monitorTab: 'ai-task' } }
+      clickAction: { type: 'navigate', args: { route: 'monitor', tab: 'ai-task' } }
     }),
     createStatusTile('public-ports', publicPortsCount, input.now, {
       tone: publicPortsCount > 0 ? 'warning' : 'success',
@@ -187,8 +156,8 @@ export function buildRendererStatusTiles(input: {
       badgeType: 'number',
       badgeValue: input.popoutsActive,
       iconToken: 'WindowIcon',
-      tooltip: '当前浮卡数量',
-      clickAction: { type: 'open-drawer', args: { slot: 'floating', contentId: 'popout.manager' } }
+      tooltip: '当前独立窗口数量',
+      clickAction: { type: 'open-drawer', args: { slot: 'right', contentId: 'popout.manager' } }
     }),
     createStatusTile('theme', currentTheme(), input.now, {
       tone: 'accent',
@@ -211,46 +180,121 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+interface RuntimeAggregateSnapshot {
+  aggregate: StatusAggregate | null
+  error: string | null
+}
+
+type RuntimeAggregateListener = (snapshot: RuntimeAggregateSnapshot) => void
+
+// StatusBar and the compact status drawer consume the same runtime aggregate.
+// Keep one renderer-side source so multiple mounted consumers do not each poll
+// `status:aggregate` once per second and exceed the channel's 60 RPM budget.
+const runtimeAggregateListeners = new Set<RuntimeAggregateListener>()
+let runtimeAggregateSnapshot: RuntimeAggregateSnapshot = { aggregate: null, error: null }
+let runtimeAggregateReceivedAt = 0
+let runtimeAggregateRequest: Promise<void> | null = null
+let runtimeAggregateSourceActive = false
+let runtimeAggregatePushUnsubscribe: (() => void) | undefined
+let runtimeAggregateFallbackTimer: number | null = null
+
+function emitRuntimeAggregate(): void {
+  for (const listener of runtimeAggregateListeners) listener(runtimeAggregateSnapshot)
+}
+
+function acceptRuntimeAggregate(value: unknown): void {
+  try {
+    const aggregate = statusAggregateSchema.parse(value)
+    if (!runtimeAggregateSnapshot.aggregate || aggregate.generatedAt >= runtimeAggregateSnapshot.aggregate.generatedAt) {
+      runtimeAggregateSnapshot = { aggregate, error: null }
+    } else {
+      runtimeAggregateSnapshot = { ...runtimeAggregateSnapshot, error: null }
+    }
+    runtimeAggregateReceivedAt = Date.now()
+  } catch (reason) {
+    runtimeAggregateSnapshot = { ...runtimeAggregateSnapshot, error: toErrorMessage(reason) }
+  }
+  emitRuntimeAggregate()
+}
+
+function requestRuntimeAggregate(force = false): Promise<void> {
+  if (runtimeAggregateRequest) return runtimeAggregateRequest
+  if (!force && runtimeAggregateReceivedAt > 0 && Date.now() - runtimeAggregateReceivedAt < STATUSBAR_LIMITS.REFRESH_INTERVAL_MS) {
+    return Promise.resolve()
+  }
+  const aggregate = window.devhub?.r8?.status?.aggregate
+  if (!aggregate) return Promise.resolve()
+
+  runtimeAggregateRequest = aggregate()
+    .then(acceptRuntimeAggregate)
+    .catch(reason => {
+      runtimeAggregateSnapshot = { ...runtimeAggregateSnapshot, error: toErrorMessage(reason) }
+      emitRuntimeAggregate()
+    })
+    .finally(() => {
+      runtimeAggregateRequest = null
+    })
+  return runtimeAggregateRequest
+}
+
+function stopRuntimeAggregateSource(): void {
+  runtimeAggregatePushUnsubscribe?.()
+  runtimeAggregatePushUnsubscribe = undefined
+  if (runtimeAggregateFallbackTimer !== null) window.clearInterval(runtimeAggregateFallbackTimer)
+  runtimeAggregateFallbackTimer = null
+  runtimeAggregateSourceActive = false
+}
+
+function startRuntimeAggregateSource(): void {
+  if (runtimeAggregateSourceActive) return
+  const status = window.devhub?.r8?.status
+  if (!status?.aggregate) return
+
+  runtimeAggregateSourceActive = true
+  try {
+    runtimeAggregatePushUnsubscribe = status.onAggregate?.(acceptRuntimeAggregate)
+  } catch (reason) {
+    runtimeAggregateSnapshot = { ...runtimeAggregateSnapshot, error: toErrorMessage(reason) }
+    emitRuntimeAggregate()
+  }
+
+  // Current runtimes publish the aggregate stream every second. Poll only as a
+  // compatibility fallback when that stream is not exposed.
+  if (!runtimeAggregatePushUnsubscribe) {
+    runtimeAggregateFallbackTimer = window.setInterval(
+      () => { void requestRuntimeAggregate(true) },
+      STATUSBAR_LIMITS.REFRESH_INTERVAL_MS
+    )
+  }
+  void requestRuntimeAggregate()
+}
+
+function subscribeRuntimeAggregate(listener: RuntimeAggregateListener): () => void {
+  runtimeAggregateListeners.add(listener)
+  listener(runtimeAggregateSnapshot)
+  startRuntimeAggregateSource()
+  return () => {
+    runtimeAggregateListeners.delete(listener)
+    if (runtimeAggregateListeners.size === 0) stopRuntimeAggregateSource()
+  }
+}
+
 export function useStatusBarAggregate(): StatusBarAggregateModel {
   const { tools } = useToolStatus()
+  const { metrics: systemMetrics, updatedAt: systemMetricsUpdatedAt } = useSystemMetrics(undefined, 'summary')
   const projects = useProjectStore(state => state.projects)
   const summary = useScannerStore(state => state.summary)
   const ports = useScannerStore(state => state.ports)
   const aiTasks = useScannerStore(state => state.aiTasks)
-  const rendererPortPopouts = usePortPopoutStore(state => state.popouts.length)
-  const [runtimeAggregate, setRuntimeAggregate] = useState<StatusAggregate | null>(null)
+  const [runtimeAggregate, setRuntimeAggregate] = useState<StatusAggregate | null>(() => runtimeAggregateSnapshot.aggregate)
   const [statusbarConfig, setStatusbarConfig] = useState<StatusbarConfig | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(() => runtimeAggregateSnapshot.error)
 
   useEffect(() => {
-    let disposed = false
-    const loadRuntimeAggregate = () => {
-      void window.devhub?.r8?.status?.aggregate?.()
-        .then(result => {
-          if (disposed) return
-          setRuntimeAggregate(statusAggregateSchema.parse(result))
-          setError(null)
-        })
-        .catch(reason => {
-          if (!disposed) setError(toErrorMessage(reason))
-        })
-    }
-    loadRuntimeAggregate()
-    const unsubscribe = window.devhub?.r8?.status?.onAggregate?.(result => {
-      if (disposed) return
-      try {
-        setRuntimeAggregate(statusAggregateSchema.parse(result))
-        setError(null)
-      } catch (reason) {
-        setError(toErrorMessage(reason))
-      }
+    return subscribeRuntimeAggregate(snapshot => {
+      setRuntimeAggregate(snapshot.aggregate)
+      setError(snapshot.error)
     })
-    const timer = window.setInterval(loadRuntimeAggregate, STATUSBAR_LIMITS.REFRESH_INTERVAL_MS)
-    return () => {
-      disposed = true
-      window.clearInterval(timer)
-      unsubscribe?.()
-    }
   }, [])
 
   useEffect(() => {
@@ -288,23 +332,20 @@ export function useStatusBarAggregate(): StatusBarAggregateModel {
   const aggregate = useMemo(() => {
     const now = Date.now()
     const rendererAggregate = createEmptyStatusAggregate(now)
+    const runtimeTiles = runtimeAggregate?.tiles ?? []
+    const runtimePopouts = numericTileValue(runtimeTiles.find(tile => tile.id === 'popouts'))
     const rendererTiles = buildRendererStatusTiles({
       projects,
       summary,
       ports,
       aiTasks,
       tools,
-      popoutsActive: rendererPortPopouts,
+      systemMetrics,
+      systemMetricsUpdatedAt,
+      popoutsActive: runtimePopouts,
       now
     })
-    const runtimeTiles = runtimeAggregate?.tiles ?? []
-    const runtimePopouts = numericTileValue(runtimeTiles.find(tile => tile.id === 'popouts'))
-    const mergedTiles = mergeRendererPopoutTile(
-      mergeStatusTiles(runtimeTiles, rendererTiles),
-      runtimePopouts,
-      rendererPortPopouts,
-      now
-    )
+    const mergedTiles = mergeStatusTiles(runtimeTiles, rendererTiles)
     const tiles = applyStatusbarConfig(mergedTiles, statusbarConfig)
     return statusAggregateSchema.parse({
       generatedAt: runtimeAggregate?.generatedAt ?? now,
@@ -312,7 +353,7 @@ export function useStatusBarAggregate(): StatusBarAggregateModel {
       badges: tiles.filter(tile => tile.visible && tile.badgeType !== undefined).slice(0, 6),
       refreshIntervalMs: runtimeAggregate?.refreshIntervalMs ?? rendererAggregate.refreshIntervalMs
     })
-  }, [aiTasks, ports, projects, rendererPortPopouts, runtimeAggregate, statusbarConfig, summary, tools])
+  }, [aiTasks, ports, projects, runtimeAggregate, statusbarConfig, summary, tools, systemMetrics, systemMetricsUpdatedAt])
 
   const { visibleTiles, overflowTiles } = useMemo(() => splitStatusBarTiles(aggregate.tiles), [aggregate.tiles])
 

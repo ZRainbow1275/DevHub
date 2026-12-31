@@ -48,7 +48,9 @@ describe('InjectService', () => {
       recordingId: null
     }
 
-    expect(selector.select({ ...baseAction, targetAlias: 'codex-terminal' })).toEqual({ mode: 'pty', fallback: ['clipboard-paste', 'sendinput'] })
+    // source: 0602/03-spec §5.3 — external CLI alias (no SHIM) now prefers console-input; SHIM keeps pty.
+    expect(selector.select({ ...baseAction, targetAlias: 'codex-terminal' })).toEqual({ mode: 'console-input', fallback: ['clipboard-paste', 'sendinput'] })
+    expect(selector.select({ ...baseAction, targetAlias: 'codex-terminal' }, { shimInstalled: true })).toEqual({ mode: 'pty', fallback: ['clipboard-paste', 'sendinput'] })
     expect(selector.select({ ...baseAction, targetAlias: 'cursor-gui' })).toEqual({ mode: 'clipboard-paste', fallback: ['uia', 'sendinput'] })
     expect(selector.select({ ...baseAction, isMetaCommand: true })).toEqual({ mode: 'pty', fallback: [] })
     expect(selector.select({ ...baseAction, mode: 'uia', modeFallback: ['clipboard-paste', 'sendinput'] })).toEqual({ mode: 'uia', fallback: ['clipboard-paste', 'sendinput'] })
@@ -77,7 +79,7 @@ describe('InjectService', () => {
       recordingId: null
     }
 
-    expect(registry.list()).toEqual(['sendinput', 'pty', 'uia', 'clipboard-paste'])
+    expect(registry.list()).toEqual(['sendinput', 'pty', 'uia', 'clipboard-paste', 'console-input'])
     await expect(registry.execute('sendinput', {
       action,
       chunks,
@@ -98,6 +100,19 @@ describe('InjectService', () => {
       success: false,
       error: expect.stringContaining('clipboard ownership integration')
     })
+    // console-input requires an available ConsoleBridge; without one it fails gracefully.
+    await expect(registry.execute('console-input', { action, chunks, typeSendInputChunks: async () => ({ success: true }) })).resolves.toMatchObject({
+      mode: 'console-input',
+      success: false,
+      error: expect.stringContaining('console-input requires an available ConsoleBridge')
+    })
+    // With a bridge + resolved pid it injects through ConsoleBridge.inject.
+    await expect(registry.execute('console-input', {
+      action: { ...action, target: { selector: 'pid', aliasOrId: 'codex', pid: 4321 } },
+      chunks,
+      typeSendInputChunks: async () => ({ success: true }),
+      consoleBridge: { inject: async input => ({ ok: true, charsWritten: input.text.length }) }
+    })).resolves.toMatchObject({ mode: 'console-input', success: true, data: { characters: 9 } })
   })
 
   const windowsIt = process.platform === 'win32' ? it : it.skip
@@ -297,8 +312,8 @@ describe('InjectService', () => {
     expect(service.buildScenarioAction('watchdog-restart-resume', { targetAlias: 'codex-terminal', text: 'resume prompt' })).toMatchObject({
       scenario: 'watchdog-restart-resume',
       text: 'resume prompt\n\n[continue]',
-      mode: 'pty',
-      modeFallback: ['uia', 'sendinput'],
+      mode: 'console-input',
+      modeFallback: ['pty'],
       confirmedBy: 'auto-policy'
     })
     expect(service.buildScenarioAction('manual-template', { targetAlias: 'cursor-gui', text: 'manual prompt' })).toMatchObject({
@@ -514,7 +529,10 @@ describe('InjectService', () => {
       nativeTyper,
       resolveTarget: (): InjectTargetResolution => ({ found: true, ready: true, target: { resolvedTool: 'claude' } }),
       flagOverrides: () => ({ 'R8.A.libs.nut-js': true }),
-      shimControlBridge: { send: shimSend }
+      shimControlBridge: { send: shimSend },
+      // SHIM installed -> selector keeps pty (spec §5.3); without this the external CLI alias would
+      // prefer console-input.
+      shimInstalledForAction: () => true
     })
 
     const result = await service.execute({ targetAlias: 'claude-terminal', text: 'prompt body', mode: 'pty', confirmedBy: 'vitest' })
@@ -547,6 +565,7 @@ describe('InjectService', () => {
       resolveTarget: (): InjectTargetResolution => ({ found: true, ready: true, target: { resolvedTool: 'codex', resolvedHwnd: 909 } }),
       flagOverrides: () => ({ 'R8.A.libs.nut-js': true }),
       shimControlBridge: { send: shimSend },
+      shimInstalledForAction: () => true,
       screenshotBridge
     })
 
@@ -744,5 +763,33 @@ describe('InjectService', () => {
     expect(chunks.length).toBeGreaterThan(1)
     expect(chunks.map(chunk => chunk.text).join('')).toBe('abcdef中文')
     expect(chunks.every(chunk => chunk.bytes <= 8)).toBe(true)
+  })
+
+  it('writes through ConsoleBridge while DevHub, not the external terminal, owns foreground focus', async () => {
+    const foregroundWindowProvider = vi.fn(async () => ({ hwnd: 10, title: 'DevHub' }))
+    const consoleInject = vi.fn(async (input: { text: string }) => ({ ok: true, charsWritten: input.text.length }))
+    const service = new InjectService({
+      store: new MemoryStore(),
+      nativeTyper: { typeText: vi.fn(async () => ({ success: false, error: 'sendinput must not run' })) },
+      resolveTarget: (): InjectTargetResolution => ({
+        found: true,
+        ready: true,
+        target: { resolvedPid: 4321, resolvedHwnd: 99 }
+      }),
+      flagOverrides: () => ({}),
+      foregroundWindowProvider,
+      consoleBridge: { inject: consoleInject }
+    })
+
+    const result = await service.execute({
+      target: { selector: 'pid', aliasOrId: 'codex-4321', pid: 4321 },
+      text: 'continue from DevHub',
+      mode: 'console-input',
+      confirmedBy: 'user-explicit'
+    })
+
+    expect(result).toMatchObject({ success: true, modeUsed: 'console-input' })
+    expect(consoleInject).toHaveBeenCalledWith(expect.objectContaining({ pid: 4321, text: 'continue from DevHub' }))
+    expect(foregroundWindowProvider).toHaveBeenCalled()
   })
 })

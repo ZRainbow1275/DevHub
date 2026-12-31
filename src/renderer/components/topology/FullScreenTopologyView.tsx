@@ -12,13 +12,17 @@ import {
   OPEN_GLOBAL_TOPOLOGY_EVENT,
   parseGlobalTopologyGraphKind,
   readPendingGlobalTopologyGraphKind,
-  readPendingGlobalTopologyNodeId
+  readPendingGlobalTopologyNodeId,
+  readPendingGlobalTopologyScopeIntent
 } from '../../utils/globalTopologyNavigation'
 import { navigateMonitorTab } from '../../utils/navigateMonitorTab'
 import { useT } from '../../hooks/useT'
+import { ResizableDetailSurface } from '../monitor/ResizableDetailSurface'
+import type { DetachableViewProps } from '../popout/detachable-registry'
 
 type ScopeValue = GraphSlice['scope']
 
+const TOPOLOGY_PRESENTATION_IDENTITY = { kind: 'singleton', surface: 'topology' } as const
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
@@ -29,7 +33,16 @@ function graphKindFromOpenEvent(event: Event): GraphKind | null {
 }
 
 function parseTargetIds(value: string): Array<string | number> {
-  return value.split(',').map(part => part.trim()).filter(Boolean).map(part => /^\d+$/.test(part) ? Number(part) : part)
+  return value.split(',').map(part => part.trim()).filter(Boolean).map(part => {
+    const decoded = (() => {
+      try { return decodeURIComponent(part) } catch { return part }
+    })()
+    return /^\d+$/.test(decoded) ? Number(decoded) : decoded
+  })
+}
+
+function formatTargetIds(targetIds: GraphSlice['targetIds']): string {
+  return targetIds.map(target => typeof target === 'number' ? String(target) : encodeURIComponent(target)).join(',')
 }
 
 function errorMessage(reason: unknown): string {
@@ -50,12 +63,13 @@ function Fact({ label, value }: { label: string; value: string | number }) {
   )
 }
 
-export function FullScreenTopologyView() {
+export function FullScreenTopologyView({ onContentReady }: DetachableViewProps = {}) {
   const { t } = useT()
+  const [initialScopeIntent] = useState(() => readPendingGlobalTopologyScopeIntent())
   const [graphKind, setGraphKind] = useState<GraphKind>(() => readPendingGlobalTopologyGraphKind() ?? 'network-topology')
   const [layout, setLayout] = useState<GraphLayout>('dagre')
-  const [scope, setScope] = useState<ScopeValue>('global')
-  const [targetIdsText, setTargetIdsText] = useState('')
+  const [scope, setScope] = useState<ScopeValue>(() => initialScopeIntent?.scope ?? 'global')
+  const [targetIdsText, setTargetIdsText] = useState(() => formatTargetIds(initialScopeIntent?.targetIds ?? []))
   const [depth, setDepth] = useState(3)
   const [asOfTs, setAsOfTs] = useState<number | null>(null)
   const [expandAll, setExpandAll] = useState(false)
@@ -99,6 +113,9 @@ export function FullScreenTopologyView() {
   useEffect(() => { void loadGraph() }, [loadGraph])
   useEffect(() => { void refreshSnapshots().catch(() => undefined) }, [refreshSnapshots])
   useEffect(() => {
+    if (snapshot && !error) onContentReady?.()
+  }, [error, onContentReady, snapshot])
+  useEffect(() => {
     const handleGlobalTopologyOpen = (event: Event) => {
       const eventGraphKind = graphKindFromOpenEvent(event)
       const pendingGraphKind = readPendingGlobalTopologyGraphKind()
@@ -108,6 +125,11 @@ export function FullScreenTopologyView() {
       if (nextSelectedNodeId) {
         setSelectedNodeId(nextSelectedNodeId)
         setSelectedNode(null)
+      }
+      const nextScopeIntent = readPendingGlobalTopologyScopeIntent()
+      if (nextScopeIntent) {
+        setScope(nextScopeIntent.scope)
+        setTargetIdsText(formatTargetIds(nextScopeIntent.targetIds))
       }
     }
     window.addEventListener(OPEN_GLOBAL_TOPOLOGY_EVENT, handleGlobalTopologyOpen)
@@ -152,23 +174,35 @@ export function FullScreenTopologyView() {
   const isLimited = snapshot?.degraded || warnings.some(warning => warning.code === 'E_GRAPH_NODE_LIMIT')
 
   return (
-    <div data-testid="full-screen-topology-view" className="h-full overflow-hidden bg-surface-950 text-text-primary">
-      <div className="flex h-full flex-col">
+    <ResizableDetailSurface
+      surface="topology"
+    >
+      <div
+        data-testid="full-screen-topology-view"
+        data-r8-content-ready={snapshot ? 'true' : 'false'}
+        data-r8-content-surface="topology"
+        className="h-full min-h-0 overflow-y-auto overscroll-contain bg-surface-950 text-text-primary"
+      >
+      <div className="flex min-h-full flex-col">
         <header className="flex-shrink-0 border-b-2 border-surface-700 bg-surface-900/90 p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <NetworkIcon size={20} className="text-accent" />
               <div>
-                <h2 className="text-gold font-bold uppercase tracking-wider" style={{ fontFamily: 'var(--font-display)' }}>全局拓扑</h2>
-                <p className="text-xs text-text-muted">本地 scanner cache / process / port / window / project / AI task 关系图，不外发数据。</p>
+                <h2 className="text-gold font-bold uppercase tracking-wider" style={{ fontFamily: 'var(--font-display)' }}>{t('topology.title')}</h2>
+                <p className="text-xs text-text-muted">{t('topology.description')}</p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="btn-secondary flex items-center gap-2" onClick={() => { void loadGraph() }} disabled={loading}>
-                <RefreshIcon size={14} />刷新
+                <RefreshIcon size={14} />{t('common.refresh')}
               </button>
               <GraphExportMenu disabled={!snapshot} onExport={format => { void exportSnapshot(format) }} />
-              <PanelDetachButton surface="topology" />
+              <PanelDetachButton
+                surface="topology"
+                testId="topology-independent-window-button"
+                targetIdentity={TOPOLOGY_PRESENTATION_IDENTITY}
+              />
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -183,19 +217,19 @@ export function FullScreenTopologyView() {
             <div className="flex flex-wrap items-center gap-2">
               <AlertIcon size={14} />
               {error && <span>{error}</span>}
-              {isLimited && <span>节点数超限，请按 process/port/project 切片；确需全量可展开全部。</span>}
+              {isLimited && <span>{t('topology.nodeLimitWarning')}</span>}
               {exportError && <span>{exportError}</span>}
               {isLimited && !expandAll && (
-                <button type="button" className="btn-secondary px-2 py-1 text-[10px]" onClick={() => { setExpandAll(true); setLayout('cose-bilkent') }}>展开全部</button>
+                <button data-testid="topology-expand-all" type="button" className="btn-secondary px-2 py-1 text-[10px]" onClick={() => { setExpandAll(true); setLayout('cose-bilkent') }}>{t('topology.expandAll')}</button>
               )}
             </div>
           </div>
         )}
-        <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_320px] gap-4 p-4">
+        <main data-testid="topology-content-grid" className="grid min-h-0 flex-1 grid-cols-1 items-start gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_320px]">
           <GraphCanvas ref={graphCanvasRef} snapshot={snapshot} focusNodeId={selectedNodeId ?? selectedNode?.id ?? null} onNodeClick={selectGraphNode} />
-          <aside className="min-h-0 overflow-y-auto border border-surface-700 bg-surface-900/70 p-4 radius-md">
+          <aside data-testid="topology-detail-sidebar" className="min-w-0 border border-surface-700 bg-surface-900/70 p-4 radius-md lg:min-h-0 lg:overflow-y-auto">
             <section className="mb-4">
-              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">当前快照</div>
+              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">{t('topology.sections.currentSnapshot')}</div>
               <div className="space-y-2 text-xs">
                 <Fact label={t('topology.fact.snapshot', 'Snapshot')} value={snapshot?.snapshotId ?? 'pending'} />
                 <Fact label={t('topology.fact.graphKind', 'GraphKind')} value={snapshot?.slice.graphKind ?? graphKind} />
@@ -206,31 +240,31 @@ export function FullScreenTopologyView() {
               </div>
             </section>
             <section className="mb-4">
-              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">节点详情</div>
+              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">{t('topology.sections.nodeDetails')}</div>
               {selectedNode ? (
                 <div className="space-y-2 text-xs" data-testid="topology-node-detail">
                   <Fact label={t('topology.fact.id', 'ID')} value={selectedNode.id} />
                   <Fact label={t('topology.fact.kind', 'Kind')} value={selectedNode.kind} />
                   <Fact label={t('topology.fact.label', 'Label')} value={selectedNode.label} />
                   <Fact label={t('topology.fact.signal', 'Signal')} value={selectedNode.signals?.state ?? 'live'} />
-                  <button type="button" className="btn-secondary w-full" disabled={nodePid(selectedNode) === null} onClick={openProcessDetail}>open in process detail</button>
+                  <button type="button" className="btn-secondary w-full" disabled={nodePid(selectedNode) === null} onClick={openProcessDetail}>{t('topology.openInProcessDetail', 'open in process detail')}</button>
                 </div>
               ) : (
-                <p className="text-xs text-text-muted">点击图中节点查看详情。</p>
+                <p className="text-xs text-text-muted">{t('topology.nodeDetailsHint')}</p>
               )}
             </section>
             <section className="mb-4">
-              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">保存快照</div>
+              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">{t('topology.sections.saveSnapshot')}</div>
               <div className="space-y-2">
                 <input data-testid="graph-save-label" className="input-sm w-full bg-surface-950" placeholder={t('topology.placeholder.snapshotLabel', 'snapshot label')} value={saveLabel} onChange={event => setSaveLabel(event.target.value)} />
                 <input data-testid="graph-confirmed-by" className="input-sm w-full bg-surface-950" placeholder={t('topology.placeholder.confirmedBy', 'confirmedBy')} value={confirmedBy} onChange={event => setConfirmedBy(event.target.value)} />
-                <button type="button" className="btn-secondary w-full" disabled={!snapshot} onClick={() => { void saveSnapshot() }}>保存当前快照</button>
+                <button type="button" className="btn-secondary w-full" disabled={!snapshot} onClick={() => { void saveSnapshot() }}>{t('topology.saveCurrentSnapshot')}</button>
               </div>
             </section>
             <section className="mb-4">
-              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">最近快照</div>
+              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">{t('topology.sections.recentSnapshots')}</div>
               <div className="max-h-28 overflow-y-auto space-y-1 text-xs" data-testid="graph-snapshot-list">
-                {savedSnapshots.length === 0 ? <span className="text-text-muted">暂无保存记录</span> : savedSnapshots.map(item => (
+                {savedSnapshots.length === 0 ? <span className="text-text-muted">{t('topology.noSavedSnapshots')}</span> : savedSnapshots.map(item => (
                   <div key={item.id} className="border border-surface-800 bg-surface-950 p-2 radius-sm">
                     <div className="truncate text-text-primary">{item.label}</div>
                     <div className="font-mono text-[10px] text-text-muted">{item.id}</div>
@@ -239,12 +273,13 @@ export function FullScreenTopologyView() {
               </div>
             </section>
             <section>
-              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">导出结果</div>
+              <div className="mb-2 text-xs font-bold uppercase tracking-[0.22em] text-accent">{t('topology.sections.exportResult')}</div>
               <textarea data-testid="graph-export-output" className="h-32 w-full resize-none bg-surface-950 p-2 font-mono text-[10px] text-text-secondary radius-sm" readOnly value={exportResult ?? ''} />
             </section>
           </aside>
         </main>
       </div>
-    </div>
+      </div>
+    </ResizableDetailSurface>
   )
 }

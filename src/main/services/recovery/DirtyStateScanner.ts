@@ -12,6 +12,7 @@ import {
   type DirtySeverity
 } from '@shared/schemas/recovery'
 import type { TaskRun } from '@shared/schemas/r8-runtime'
+import type { TabSession } from '@shared/schemas/tab-session'
 import { AppLifecycle } from '../AppLifecycle'
 
 export interface DirtyStateProcess {
@@ -30,6 +31,10 @@ export interface DirtyStateScannerOptions {
   getStoreSnapshot: () => Record<string, unknown>
   sqlitePaths?: () => string[] | Promise<string[]>
   processProbe?: () => Promise<DirtyStateProcess[]>
+  // source: 05-spec §5.5 — F4 TabSession list, wired so the dirty scanner can offer to restore the
+  // sessions that were still launching/running when the app exited uncleanly. Optional + defaults to an
+  // empty list so existing callers (and the recovery flow when F4 is disabled) keep working unchanged.
+  listTabSessions?: () => TabSession[]
   now?: () => number
 }
 
@@ -42,6 +47,11 @@ const ACTIVE_TASK_STATES = new Set<TaskRun['status']>([
   'retrying',
   'awaiting-human'
 ])
+
+// source: 05-spec §5.5 / §8 — only TabSessions left mid-flight (launching/running) when the app died
+// are candidates for the "restore N sessions" offer; saved/exited/failed/unknown are intentional rest
+// states and must NOT trigger a recovery prompt.
+const ACTIVE_TAB_SESSION_STATES = new Set<TabSession['status']>(['launching', 'running'])
 
 const DIRTY_STORE_SUFFIXES = ['.tmp', '.pending', '.dirty'] as const
 
@@ -68,6 +78,7 @@ export class DirtyStateScanner {
     const scanners: Array<() => Promise<DirtyFinding[]>> = [
       () => this.scanLifecycle(),
       () => this.scanPendingTasks(),
+      () => this.scanTabSessions(),
       () => this.scanOrphanShimProcesses(),
       () => this.scanUnsavedStore(),
       () => this.scanTruncatedAuditLog(),
@@ -93,14 +104,23 @@ export class DirtyStateScanner {
 
   private async scanLifecycle(): Promise<DirtyFinding[]> {
     const marker = this.readLifecycleMarker()
-    if (!marker) return []
-    if (marker.status === 'clean-shutdown') return []
-    if (marker.pid === process.pid) return []
+    if (!this.isUncleanPreviousExit()) return []
     return [this.finding('unclean-shutdown', 'high', {
-      previousPid: marker.pid,
-      previousBootId: marker.bootId,
-      markerUpdatedAt: marker.updatedAt
+      previousPid: marker!.pid,
+      previousBootId: marker!.bootId,
+      markerUpdatedAt: marker!.updatedAt
     }, 'restore')]
+  }
+
+  // Did the *previous* run end without a clean-shutdown marker? Used both for the unclean-shutdown
+  // finding and to gate the TabSession restore offer (spec-34 dirty flag set, 05-spec §5.5). A marker
+  // owned by the current pid (e.g. a fresh markRunning before any crash) is not a previous unclean exit.
+  private isUncleanPreviousExit(): boolean {
+    const marker = this.readLifecycleMarker()
+    if (!marker) return false
+    if (marker.status === 'clean-shutdown') return false
+    if (marker.pid === process.pid) return false
+    return true
   }
 
   private async scanPendingTasks(): Promise<DirtyFinding[]> {
@@ -110,6 +130,22 @@ export class DirtyStateScanner {
       count: activeTasks.length,
       runIds: activeTasks.slice(0, 20).map(task => task.runId),
       statuses: this.countBy(activeTasks.map(task => task.status))
+    }, 'restore')]
+  }
+
+  // source: 05-spec §5.5 / §8 ASSERT_TAB_CRASH_RECOVERY — after an unclean exit, if any TabSession was
+  // still launching/running, surface a 'dirty-tab-sessions' finding that offers to restore the N
+  // sessions (recommendedAction 'restore'). Gated on the unclean previous-exit signal: a clean shutdown
+  // (or no F4 sessions wired) produces nothing, so DevHub never nags on a normal restart.
+  private async scanTabSessions(): Promise<DirtyFinding[]> {
+    if (!this.options.listTabSessions) return []
+    if (!this.isUncleanPreviousExit()) return []
+    const activeSessions = this.options.listTabSessions().filter(session => ACTIVE_TAB_SESSION_STATES.has(session.status))
+    if (activeSessions.length === 0) return []
+    return [this.finding('dirty-tab-sessions', 'high', {
+      count: activeSessions.length,
+      sessionIds: activeSessions.slice(0, 50).map(session => session.id),
+      statuses: this.countBy(activeSessions.map(session => session.status))
     }, 'restore')]
   }
 

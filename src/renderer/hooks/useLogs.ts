@@ -3,41 +3,64 @@ import { useProjectStore } from '../stores/projectStore'
 import { LogEntry } from '@shared/types'
 
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
+const logSubscriptionCounts = new Map<string, number>()
+let detachLogEntryListener: (() => void) | null = null
 
-export function useLogs(projectId: string | null) {
-  const logs = useProjectStore(s => s.logs)
-  const addLog = useProjectStore(s => s.addLog)
-  const clearLogs = useProjectStore(s => s.clearLogs)
+function retainProjectLogs(projectId: string): () => void {
+  if (!isElectron) return () => undefined
 
-  // Subscribe to logs for the selected project
-  useEffect(() => {
-    if (!projectId || !isElectron) return
-
-    const currentProjectId = projectId
-
-    // Subscribe to log entries
-    try {
-      window.devhub?.logs?.subscribe?.(currentProjectId)
-    } catch (error) {
-      console.warn('Failed to subscribe to logs:', error instanceof Error ? error.message : 'Unknown error')
+  try {
+    if (!detachLogEntryListener) {
+      detachLogEntryListener = window.devhub.logs.onEntry((entry: LogEntry) => {
+        if (logSubscriptionCounts.has(entry.projectId)) {
+          useProjectStore.getState().addLog(entry)
+        }
+      })
     }
 
-    const unsubscribe = window.devhub?.logs?.onEntry?.((entry: LogEntry) => {
-      if (entry.projectId === currentProjectId) {
-        addLog(entry)
-      }
-    })
+    const count = logSubscriptionCounts.get(projectId) ?? 0
+    if (count === 0) window.devhub.logs.subscribe(projectId)
+    logSubscriptionCounts.set(projectId, count + 1)
+  } catch (error) {
+    console.warn('Failed to subscribe to logs:', error instanceof Error ? error.message : 'Unknown error')
+    if (logSubscriptionCounts.size === 0) {
+      detachLogEntryListener?.()
+      detachLogEntryListener = null
+    }
+    return () => undefined
+  }
 
-    return () => {
-      unsubscribe?.()
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const count = logSubscriptionCounts.get(projectId) ?? 0
+    if (count <= 1) {
+      logSubscriptionCounts.delete(projectId)
       try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ;(window.devhub?.logs as any)?.unsubscribe?.(currentProjectId)
+        window.devhub.logs.unsubscribe(projectId)
       } catch (error) {
         console.warn('Failed to unsubscribe from logs:', error instanceof Error ? error.message : 'Unknown error')
       }
+    } else {
+      logSubscriptionCounts.set(projectId, count - 1)
     }
-  }, [projectId, addLog])
+
+    if (logSubscriptionCounts.size === 0) {
+      detachLogEntryListener?.()
+      detachLogEntryListener = null
+    }
+  }
+}
+
+export function useLogs(projectId: string | null) {
+  const logs = useProjectStore(s => s.logs)
+  const clearLogs = useProjectStore(s => s.clearLogs)
+
+  useEffect(() => {
+    if (!projectId || !isElectron) return
+    return retainProjectLogs(projectId)
+  }, [projectId])
 
   const projectLogs = projectId ? logs.get(projectId) || [] : []
 

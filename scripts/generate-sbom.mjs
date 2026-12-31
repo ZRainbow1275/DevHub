@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
@@ -7,10 +7,9 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const rootDir = resolve(__dirname, '..')
+const PNPM_VERSION = '11.13.1'
 const checkOnly = process.argv.includes('--check')
-const outputPath = checkOnly
-  ? resolve(rootDir, 'out', 'sbom.cyclonedx.json')
-  : resolve(rootDir, 'sbom.cyclonedx.json')
+const outputPath = resolve(rootDir, 'sbom.cyclonedx.json')
 
 function readJsonFromNodeEval(script) {
   const result = spawnSync(process.execPath, ['-e', script], {
@@ -22,10 +21,13 @@ function readJsonFromNodeEval(script) {
 }
 
 function runPnpmLicenses() {
-  const result = spawnSync('pnpm', ['licenses', 'list', '--json', '--prod'], {
+  const command = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : 'corepack'
+  const args = process.platform === 'win32'
+    ? ['/d', '/s', '/c', 'corepack.cmd', `pnpm@${PNPM_VERSION}`, 'licenses', 'list', '--json', '--prod']
+    : [`pnpm@${PNPM_VERSION}`, 'licenses', 'list', '--json', '--prod']
+  const result = spawnSync(command, args, {
     cwd: rootDir,
-    encoding: 'utf8',
-    shell: process.platform === 'win32'
+    encoding: 'utf8'
   })
   if (result.status !== 0) throw new Error(`pnpm licenses list failed: ${result.stderr || result.stdout}`)
   return JSON.parse(result.stdout)
@@ -101,6 +103,22 @@ function validateSbom(sbom) {
 
 const sbom = buildSbom()
 validateSbom(sbom)
-mkdirSync(dirname(outputPath), { recursive: true })
-writeFileSync(outputPath, `${JSON.stringify(sbom, null, 2)}\n`)
-console.log(`SBOM generated: ${outputPath} (${sbom.components.length} components)`)
+
+if (checkOnly) {
+  const stored = JSON.parse(readFileSync(outputPath, 'utf8'))
+  validateSbom(stored)
+  const stable = value => {
+    const copy = structuredClone(value)
+    delete copy.serialNumber
+    delete copy.metadata?.timestamp
+    return copy
+  }
+  if (JSON.stringify(stable(stored)) !== JSON.stringify(stable(sbom))) {
+    throw new Error('sbom.cyclonedx.json is stale; run pnpm sbom:generate')
+  }
+  console.log(`SBOM verified: ${outputPath} (${stored.components.length} components)`)
+} else {
+  mkdirSync(dirname(outputPath), { recursive: true })
+  writeFileSync(outputPath, `${JSON.stringify(sbom, null, 2)}\n`)
+  console.log(`SBOM generated: ${outputPath} (${sbom.components.length} components)`)
+}

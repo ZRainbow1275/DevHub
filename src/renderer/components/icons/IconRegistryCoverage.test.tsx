@@ -16,4 +16,8 @@ describe('LEGACY_ICON_TOKENS registry coverage', () => {
     expect(resolution.fallbackToken).toBeNull()
     expect(resolution.token).toBe(token)
   })
+
+  it('uses different semantics for grouped and card views', () => {
+    expect(LEGACY_ICON_TOKENS.GroupIcon).not.toBe(LEGACY_ICON_TOKENS.GridIcon)
+  })
 })

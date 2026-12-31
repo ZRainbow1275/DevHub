@@ -8,23 +8,29 @@ import {
   type WeightProfileId
 } from '@shared/schemas/signal-fusion'
 import { CheckIcon, SettingsIcon } from '../../components/icons'
+import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 
 type WeightDraft = Record<SignalSource, number>
 
-const SOURCE_LABELS: Record<SignalSource, string> = {
-  cli_parse: 'CLI 解析',
-  window_title: '窗口标题',
-  process_cpu_io: '进程 CPU/IO',
-  task_queue: '任务队列',
-  watchdog: 'Watchdog',
-  user_feedback: '用户反馈'
+const SOURCE_LABEL_KEYS: Record<SignalSource, TranslationKey> = {
+  cli_parse: 'settings.signalWeight.sources.cliParse',
+  window_title: 'settings.signalWeight.sources.windowTitle',
+  process_cpu_io: 'settings.signalWeight.sources.processCpuIo',
+  task_queue: 'settings.signalWeight.sources.taskQueue',
+  watchdog: 'settings.signalWeight.sources.watchdog',
+  user_feedback: 'settings.signalWeight.sources.userFeedback',
+  // source: 0602/01-spec §3.4 — new content/state signal sources.
+  console_content: 'settings.signalWeight.sources.consoleContent',
+  spinner_present: 'settings.signalWeight.sources.spinnerPresent',
+  ever_active: 'settings.signalWeight.sources.everActive'
 }
 
-const PROFILE_LABELS: Record<WeightProfileId, string> = {
-  default: '默认均衡',
-  'cli-heavy': 'CLI 优先',
-  'window-heavy': '窗口优先',
-  'user-custom': '自定义'
+const PROFILE_LABEL_KEYS: Record<WeightProfileId, TranslationKey> = {
+  default: 'settings.signalWeight.profiles.default',
+  'cli-heavy': 'settings.signalWeight.profiles.cliHeavy',
+  'window-heavy': 'settings.signalWeight.profiles.windowHeavy',
+  'user-custom': 'settings.signalWeight.profiles.custom'
 }
 
 function emptyDraft(): WeightDraft {
@@ -44,19 +50,20 @@ function pct(value: number): string {
 }
 
 export function SignalWeightPanel() {
+  const { t } = useT()
   const [profiles, setProfiles] = useState<WeightProfile[]>([])
   const [activeProfile, setActiveProfile] = useState<WeightProfileId>('default')
   const [draft, setDraft] = useState<WeightDraft>(emptyDraft)
   const [config, setConfig] = useState<Partial<FusionConfig> | null>(null)
   const [latest, setLatest] = useState<SignalContributionSnapshot | null>(null)
-  const [status, setStatus] = useState('等待加载融合配置')
+  const [status, setStatus] = useState(() => t('settings.signalWeight.status.waiting'))
   const api = window.devhub?.r8?.ai
 
   useEffect(() => {
     let cancelled = false
     async function load() {
       if (!api) {
-        setStatus('当前 preload 未暴露 AI 融合配置接口')
+        setStatus(t('settings.signalWeight.status.preloadUnavailable'))
         return
       }
       try {
@@ -70,9 +77,9 @@ export function SignalWeightPanel() {
         setActiveProfile(profileId)
         setDraft(draftFromProfiles(loadedProfiles, profileId))
         setConfig(loadedConfig as Partial<FusionConfig>)
-        setStatus('融合配置已加载')
+        setStatus(t('settings.signalWeight.status.loaded'))
       } catch (error) {
-        if (!cancelled) setStatus(error instanceof Error ? error.message : '融合配置加载失败')
+        if (!cancelled) setStatus(error instanceof Error ? error.message : t('settings.signalWeight.status.loadFailed'))
       }
     }
     void load()
@@ -81,7 +88,7 @@ export function SignalWeightPanel() {
       cancelled = true
       unsubscribe?.()
     }
-  }, [api])
+  }, [api, t])
 
   const draftSum = useMemo(() => Object.values(draft).reduce((total, value) => total + value, 0), [draft])
   const contributionSum = useMemo(() => {
@@ -107,9 +114,9 @@ export function SignalWeightPanel() {
       setDraft(normalized)
       const loadedProfiles = await api.listWeightProfiles()
       setProfiles(loadedProfiles)
-      setStatus(result.warning ?? '自定义权重已保存并立即生效')
+      setStatus(result.warning ?? t('settings.signalWeight.status.saved'))
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '权重保存失败')
+      setStatus(error instanceof Error ? error.message : t('settings.signalWeight.status.saveFailed'))
     }
   }
 
@@ -118,9 +125,9 @@ export function SignalWeightPanel() {
     try {
       const next = await api.fusionConfig(patch) as Partial<FusionConfig>
       setConfig(next)
-      setStatus('融合运行参数已更新')
+      setStatus(t('settings.signalWeight.status.configUpdated'))
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '融合运行参数更新失败')
+      setStatus(error instanceof Error ? error.message : t('settings.signalWeight.status.configUpdateFailed'))
     }
   }
 
@@ -130,11 +137,13 @@ export function SignalWeightPanel() {
         <div className="flex items-center gap-3">
           <SettingsIcon size={18} className="text-accent" />
           <div>
-            <h3 className="text-text-primary font-semibold">AI 信号融合权重</h3>
-            <p className="text-xs text-text-muted">weighted mean + confidence decay + contribution transparency</p>
+            <h3 className="text-text-primary font-semibold">{t('settings.signalWeight.title')}</h3>
+            <p className="text-xs text-text-muted">{t('settings.signalWeightDescription', 'weighted mean + confidence decay + contribution transparency')}</p>
           </div>
         </div>
-        <span className="text-xs text-text-muted font-mono">sum {draftSum.toFixed(3)}</span>
+        <span className="text-xs text-text-muted font-mono">
+          {t('settings.signalWeight.weightSum').replace('{{value}}', draftSum.toFixed(3))}
+        </span>
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -145,7 +154,7 @@ export function SignalWeightPanel() {
             onClick={() => selectProfile(profileId)}
             className={`px-3 py-2 text-sm border radius-sm transition-colors ${activeProfile === profileId ? 'bg-accent text-white border-accent' : 'bg-surface-800 text-text-secondary border-surface-600 hover:bg-surface-700'}`}
           >
-            {PROFILE_LABELS[profileId]}
+            {t(PROFILE_LABEL_KEYS[profileId])}
           </button>
         ))}
       </div>
@@ -154,7 +163,7 @@ export function SignalWeightPanel() {
         {SIGNAL_SOURCES.map(source => (
           <label key={source} className="block p-3 bg-surface-800 border-l-3 border-surface-600 radius-sm">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-sm text-text-secondary">{SOURCE_LABELS[source]}</span>
+              <span className="text-sm text-text-secondary">{t(SOURCE_LABEL_KEYS[source])}</span>
               <span className="text-xs text-accent font-mono">{draft[source].toFixed(3)}</span>
             </div>
             <input
@@ -173,30 +182,34 @@ export function SignalWeightPanel() {
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" onClick={saveProfile} className="px-4 py-2 bg-accent text-white text-sm hover:bg-accent-600 transition-colors radius-sm flex items-center gap-2">
           <CheckIcon size={14} />
-          保存自定义权重
+          {t('settings.signalWeight.saveCustom')}
         </button>
         <label className="flex items-center gap-2 text-xs text-text-muted">
-          衰减
+          {t('settings.signalWeight.decay')}
           <input
             type="checkbox"
             checked={config?.decayEnabled ?? true}
             onChange={event => void updateConfig({ decayEnabled: event.target.checked })}
           />
         </label>
-        <span className="text-xs text-text-muted">minSources {config?.minSourcesForFusion ?? 2}</span>
-        <span className="text-xs text-text-muted">stream {config?.streamThrottleMs ?? 100}ms</span>
+        <span className="text-xs text-text-muted">
+          {t('settings.signalWeight.minimumSources').replace('{{count}}', String(config?.minSourcesForFusion ?? 2))}
+        </span>
+        <span className="text-xs text-text-muted">
+          {t('settings.signalWeight.streamThrottle').replace('{{duration}}', String(config?.streamThrottleMs ?? 100))}
+        </span>
       </div>
 
       <div className="p-3 bg-surface-800 border-l-3 border-surface-600 radius-sm">
         <div className="flex items-center justify-between mb-2">
-          <span className="text-sm text-text-secondary">最近融合贡献</span>
-          <span className="text-xs text-text-muted font-mono">{latest ? latest.instanceId : 'no-stream'}</span>
+          <span className="text-sm text-text-secondary">{t('settings.signalWeight.recentContribution')}</span>
+          <span className="text-xs text-text-muted font-mono">{latest ? latest.instanceId : t('settings.signalWeight.waitingStream')}</span>
         </div>
         {latest ? (
           <div className="space-y-2">
             {SIGNAL_SOURCES.map(source => (
               <div key={source} className="grid grid-cols-[96px_1fr_48px] gap-2 items-center text-xs">
-                <span className="text-text-muted">{SOURCE_LABELS[source]}</span>
+                <span className="text-text-muted">{t(SOURCE_LABEL_KEYS[source])}</span>
                 <div className="h-2 bg-surface-700 radius-sm overflow-hidden">
                   <div className="h-full bg-accent" style={{ width: pct(latest.contributions[source].contributionPct) }} />
                 </div>
@@ -204,10 +217,12 @@ export function SignalWeightPanel() {
                 <span className="text-text-secondary font-mono text-right">{pct(latest.contributions[source].contributionPct)}</span>
               </div>
             ))}
-            <div className="text-[11px] text-text-muted">contribution sum {contributionSum.toFixed(3)}</div>
+            <div className="text-[11px] text-text-muted">
+              {t('settings.signalWeight.contributionSum').replace('{{value}}', contributionSum.toFixed(3))}
+            </div>
           </div>
         ) : (
-          <p className="text-xs text-text-muted">等待真实 `ai:fusion-stream` 推送；不会使用模拟样本填充。</p>
+          <p className="text-xs text-text-muted">{t('settings.signalWeight.realStreamHint')}</p>
         )}
       </div>
 

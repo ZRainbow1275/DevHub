@@ -91,12 +91,10 @@ export const LayoutPreview = memo(function LayoutPreview({ windows }: LayoutPrev
 
       {/* Mini-map container */}
       <div
-        className="relative bg-surface-900 border border-surface-600 overflow-hidden"
+        data-testid="window-layout-preview-map"
+        className="relative h-36 w-full overflow-hidden border border-surface-600 bg-surface-900 sm:h-40"
         style={{
           borderRadius: '2px',
-          // Maintain aspect ratio with a max height
-          width: '100%',
-          paddingBottom: `${Math.min((layout.totalHeight / layout.totalWidth) * 100, 60)}%`,
         }}
       >
         {windowsWithBounds.map((w, i) => {

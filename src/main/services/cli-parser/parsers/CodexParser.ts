@@ -25,9 +25,17 @@ function eventTypeFromMarker(field: string): CliOutputEvent['eventType'] {
 
 function progressFromMarker(field: string, value: string): number | null {
   if (field !== 'PROGRESS') return null
-  const numeric = Number(value.replace('%', ''))
+  const cleaned = value.replace('%', '').trim()
+  const numeric = Number(cleaned)
   if (!Number.isFinite(numeric)) return null
-  return Math.max(0, Math.min(numeric > 1 ? numeric / 100 : numeric, 1))
+  // source: 0602 code-review finding #5 — the shim emits PERCENT (0-100); the existing protocol test uses
+  // `PROGRESS=42` => 42%. The old `numeric > 1 ? numeric/100 : numeric` heuristic misread an integer percent
+  // of exactly 1 (`PROGRESS=1` meaning 1%) as the fraction 1.0 (=100%). Disambiguate explicitly: a fraction
+  // is written with a decimal point AND is < 1 (e.g. `0.5` => 0.5); anything else is a percent in 0-100
+  // (`1` => 0.01, `100` => 1.0). This keeps `PROGRESS=42` => 0.42 and fixes `PROGRESS=1` => 0.01.
+  const isFraction = cleaned.includes('.') && numeric < 1
+  const fraction = isFraction ? numeric : numeric / 100
+  return Math.max(0, Math.min(fraction, 1))
 }
 
 export class CodexParser implements IParser {
@@ -78,7 +86,26 @@ export class CodexParser implements IParser {
       })]
     }
 
-    if (line.startsWith(MARKER_PREFIX)) return this.line.parseChunk(line, context)
+    // source: 0602 code-review finding #8 — a line that LOOKS like a marker (has the prefix) but FAILED to
+    // parse must NOT be routed to LineBasedStrategy, which would surface the raw `DEVHUB::MARKER::...`
+    // protocol text as user-facing prose (and could even trip a completion/keyword match inside the marker
+    // value). Discard it as a low-confidence diagnostic 'unknown' event with a redacted line instead.
+    if (line.startsWith(MARKER_PREFIX)) {
+      return [cliOutputEventSchema.parse({
+        tool: 'codex',
+        stream: context.stream,
+        line: '[malformed-marker]',
+        progress: null,
+        confidence: 0.05,
+        phase: 'working',
+        observedAt: context.observedAt,
+        eventType: 'unknown',
+        rawSource: 'shim',
+        instanceId: context.session.instanceId,
+        sessionId: context.session.sessionId,
+        payload: { kind: 'malformed-marker' }
+      })]
+    }
     if (line.startsWith('{')) return this.shim.parseChunk(line, context)
     return this.line.parseChunk(line, context)
   }

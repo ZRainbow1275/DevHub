@@ -5,6 +5,11 @@ node_modules/
 out/
 dist/
 release/
+/src/renderer/public/.devhub-monaco-worker/
+/electron.vite.config.d.ts
+/vitest.config.d.ts
+/playwright.config.d.ts
+/tsconfig.node.tsbuildinfo
 resources/shims/**/*.exe
 resources/shims/**/*.bin
 resources/shims/**/*.sha256
@@ -36,9 +41,16 @@ Thumbs.db
 *.log
 npm-debug.log*
 
+# Local runtime data
+process-history.sqlite3
+/artifacts/**/.venv*/
+/artifacts/**/recording-user-data*/
+
 # Temp files
 *.tmp
 tmpclaude-*-cwd
+/tmp/
+/*.stackdump
 
 # Tool config
 .ace-tool/

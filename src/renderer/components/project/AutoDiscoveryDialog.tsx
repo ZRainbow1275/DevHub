@@ -3,6 +3,7 @@ import { SearchIcon, CloseIcon, CheckIcon, FolderIcon } from '../icons'
 import { ProjectTypeBadge } from './ProjectTypeBadge'
 import type { ProjectType } from '@shared/types'
 import { useT } from '../../hooks/useT'
+import i18n from '../../i18n'
 
 interface DiscoveredProject {
   path: string
@@ -19,7 +20,7 @@ interface AutoDiscoveryDialogProps {
 }
 
 export function AutoDiscoveryDialog({ isOpen, projects, onImport, onClose }: AutoDiscoveryDialogProps) {
-  const { t } = useT()
+  const { t, locale } = useT()
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [isImporting, setIsImporting] = useState(false)
 
@@ -103,14 +104,15 @@ export function AutoDiscoveryDialog({ isOpen, projects, onImport, onClose }: Aut
                   transformOrigin: 'left center'
                 }}
               >
-                {t('project.autoDiscovery.title', '发现项目')}
+                {t('project.autoDiscovery.title')}
               </h2>
-              <p className="text-xs text-text-muted">{t('project.autoDiscovery.subtitle', 'AUTO DISCOVERY')}</p>
+              <p className="text-xs text-text-muted">{t('project.autoDiscovery.subtitle')}</p>
             </div>
           </div>
           <button
             onClick={onClose}
             className="btn-icon-sm text-text-muted hover:text-text-primary"
+            aria-label={t('project.autoDiscovery.close')}
           >
             <CloseIcon size={20} />
           </button>
@@ -119,7 +121,7 @@ export function AutoDiscoveryDialog({ isOpen, projects, onImport, onClose }: Aut
         {/* Content */}
         <div className="p-6 overflow-y-auto flex-1 relative z-10">
           <p className="text-sm text-text-secondary mb-4">
-            首次启动检测到以下项目，请选择要导入的项目：
+            {t('project.autoDiscovery.description')}
           </p>
 
           {/* Select All / Deselect All */}
@@ -127,20 +129,24 @@ export function AutoDiscoveryDialog({ isOpen, projects, onImport, onClose }: Aut
             <span
               className="text-sm text-text-muted bg-surface-800 px-2 py-1 border-l-2 border-surface-600 radius-sm"
             >
-              {selected.size} / {projects.length} 已选择
+              {String(i18n.t('project.autoDiscovery.selected', {
+                lng: locale,
+                selected: selected.size,
+                total: projects.length,
+              }))}
             </span>
             <div className="flex gap-2">
               <button
                 onClick={handleSelectAll}
                 className="px-3 py-1 text-xs text-text-secondary bg-surface-800 hover:bg-surface-700 transition-colors border-l-2 border-surface-600 radius-sm"
               >
-                全选
+                {t('project.autoDiscovery.selectAll')}
               </button>
               <button
                 onClick={handleDeselectAll}
                 className="px-3 py-1 text-xs text-text-secondary bg-surface-800 hover:bg-surface-700 transition-colors border-l-2 border-surface-600 radius-sm"
               >
-                全不选
+                {t('project.autoDiscovery.deselectAll')}
               </button>
             </div>
           </div>
@@ -209,14 +215,16 @@ export function AutoDiscoveryDialog({ isOpen, projects, onImport, onClose }: Aut
             onClick={onClose}
             className="px-4 py-2.5 text-text-secondary hover:bg-surface-800 transition-colors radius-sm"
           >
-            跳过
+            {t('project.autoDiscovery.skip')}
           </button>
           <button
             onClick={handleImport}
             disabled={isImporting || selected.size === 0}
             className="px-4 py-2.5 bg-accent text-white font-medium hover:bg-accent-600 disabled:opacity-50 disabled:cursor-not-allowed transition-all border-l-2 border-accent radius-sm"
           >
-            {isImporting ? '导入中...' : `导入选中 (${selected.size})`}
+            {isImporting
+              ? t('project.autoDiscovery.importing')
+              : String(i18n.t('project.autoDiscovery.importSelected', { lng: locale, count: selected.size }))}
           </button>
         </div>
       </div>

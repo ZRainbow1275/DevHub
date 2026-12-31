@@ -1,5 +1,5 @@
 import { memo, useCallback } from 'react'
-import { Monitor } from 'lucide-react'
+import Monitor from 'lucide-react/dist/esm/icons/monitor.mjs'
 import { useVirtualDesktop } from '../../../hooks/useVirtualDesktop'
 import { useT } from '../../../hooks/useT'
 
@@ -48,7 +48,7 @@ export const VdSwitcher = memo(function VdSwitcher({ hwnd, onMoved }: VdSwitcher
             onClick={() => { void handleMove(desktop.id) }}
             type="button"
           >
-            {desktop.name ?? `VD ${desktop.index + 1}`} <span className="text-text-subtle">{shortDesktopId(desktop.id)}</span>
+            {desktop.name ?? t('monitor.labels.virtualDesktop', 'Virtual desktop {{id}}').replace('{{id}}', String(desktop.index + 1))} <span className="text-text-subtle">{shortDesktopId(desktop.id)}</span>
           </button>
         ))}
       </div>

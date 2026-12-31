@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { buildScopedFlow, buildScopedTopologyGraph, topologyScopeSchema } from './scope'
+import {
+  buildScopedFlow,
+  buildScopedTopologyGraph,
+  createPortTopologyScopeTargetId,
+  topologyScopeSchema,
+} from './scope'
 import type { Project } from '../types'
 import type { PortInfo, ProcessInfo, WindowInfo } from '../types-extended'
+import type { PortDetailTarget } from '../schemas/r8-runtime'
 
 const process: ProcessInfo = {
   pid: 4200,
@@ -11,6 +17,7 @@ const process: ProcessInfo = {
   memory: 256,
   status: 'running',
   startTime: 1713830400000,
+  startTimeReal: 1713830400000,
   type: 'dev-server',
   projectId: 'devhub',
   workingDir: 'D:/Desktop/CREATOR ONE/devhub',
@@ -71,7 +78,7 @@ describe('scoped topology builder', () => {
 
     expect(graph.nodes.map(node => node.id)).toEqual([
       'process-4200',
-      'port-5173-4200-TCP',
+      'port-5173-4200-TCP-127.0.0.1%3A5173',
       'window-10001',
     ])
     expect(graph.edges).toHaveLength(2)
@@ -88,7 +95,7 @@ describe('scoped topology builder', () => {
     expect(graph.nodes.map(node => node.id)).toEqual([
       'project-devhub',
       'process-4200',
-      'port-5173-4200-TCP',
+      'port-5173-4200-TCP-127.0.0.1%3A5173',
       'window-10001',
     ])
     expect(graph.edges.map(edge => edge.kind)).toContain('project-owns-process')
@@ -106,5 +113,45 @@ describe('scoped topology builder', () => {
     expect(flow.steps.some(step => step.nodeId === 'window-10001')).toBe(true)
     expect(flow.steps.some(step => step.nodeId === 'process-4200')).toBe(true)
     expect(flow.links.length).toBeGreaterThan(0)
+  })
+
+  it('uses the exact port tuple and current owner generation instead of the first matching number', () => {
+    const target: PortDetailTarget = {
+      kind: 'port',
+      protocol: 'UDP',
+      localAddress: '0.0.0.0:5173',
+      port: 5173,
+      owner: { kind: 'process', pid: 4300, processStartedAt: 1713830401000 }
+    }
+    const udpOwner = { ...process, pid: 4300, name: 'udp.exe', startTimeReal: 1713830401000 }
+    const udpPort = { ...port, pid: 4300, processName: 'udp.exe', protocol: 'UDP' as const, localAddress: '0.0.0.0:5173' }
+    const graph = buildScopedTopologyGraph(
+      { kind: 'port', targetId: createPortTopologyScopeTargetId(target), depth: 2 },
+      { processes: [process, udpOwner], ports: [port, udpPort], windows: [] },
+      'renderer-store'
+    )
+
+    expect(graph.nodes.filter(node => node.root).map(node => node.id)).toEqual([
+      'port-5173-4300-UDP-0.0.0.0%3A5173'
+    ])
+    expect(graph.nodes.map(node => node.id)).not.toContain('port-5173-4200-TCP-127.0.0.1%3A5173')
+  })
+
+  it('fails closed when an exact port owner generation is stale', () => {
+    const target: PortDetailTarget = {
+      kind: 'port',
+      protocol: port.protocol,
+      localAddress: port.localAddress,
+      port: port.port,
+      owner: { kind: 'process', pid: process.pid, processStartedAt: (process.startTimeReal ?? 0) - 1 }
+    }
+    const graph = buildScopedTopologyGraph(
+      { kind: 'port', targetId: createPortTopologyScopeTargetId(target), depth: 2 },
+      { processes: [process], ports: [port], windows: [windowInfo] },
+      'renderer-store'
+    )
+
+    expect(graph.nodes).toEqual([])
+    expect(graph.edges).toEqual([])
   })
 })

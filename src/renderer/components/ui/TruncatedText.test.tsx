@@ -1,9 +1,13 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TruncatedText } from './TruncatedText'
 
 describe('TruncatedText', () => {
   const ELLIPSIS = '\u2026'
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
 
   it('按字符上限截断长标题并补全省略号', () => {
     const text = 'A'.repeat(55)
@@ -61,5 +65,27 @@ describe('TruncatedText', () => {
     fireEvent.click(node, { detail: 1 })
     expect(node).toHaveAttribute('data-marquee-active', 'false')
     expect(node.textContent).toBe(`${text.slice(0, 40)}${ELLIPSIS}`)
+  })
+
+  it('被动文本不创建 ResizeObserver，仅在启用 marquee 后观察尺寸', () => {
+    const observe = vi.fn()
+    vi.stubGlobal('ResizeObserver', class {
+      observe = observe
+      disconnect() {}
+    })
+
+    const text = 'Long window title '.repeat(4)
+    render(
+      <TruncatedText
+        text={text}
+        maxChars={40}
+        enableMarquee
+        testId="window-title-cell"
+      />
+    )
+
+    expect(observe).not.toHaveBeenCalled()
+    fireEvent.doubleClick(screen.getByTestId('window-title-cell'))
+    expect(observe).toHaveBeenCalledTimes(1)
   })
 })

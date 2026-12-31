@@ -1,8 +1,8 @@
 /**
  * Popout-aware cross-tab navigation for the system monitor.
  *
- * The Monitor tabs (process / port / window / ai-task / topology / r8-ops) are
- * hosted by {@link MonitorPanel} in the MAIN window, which switches the active
+ * The Monitor tabs (process / port / window / ai-task / topology / r8-ops / tabs / profile)
+ * are hosted by {@link MonitorPanel} in the MAIN window, which switches the active
  * tab by listening for the `devhub:monitor-navigate` window event.
  *
  * Cross-process caveat (PR2/PR3): detail/panel/toolbar surfaces can be detached
@@ -29,9 +29,12 @@
  * used across `ProcessView` / `WindowView` / topology.
  */
 
-export type MonitorTab = 'process' | 'port' | 'window' | 'ai-task' | 'topology' | 'r8-ops'
+// source: 0602/05-spec §6 — F4 Tab persistence adds the 'tabs' sub-view. R7-NO-DELETE: only EXTEND the
+// union (every existing member stays); the new member hosts the Tabs/Sessions panel.
+// source: 0602/04-spec §6 entry #1 — F3 Profile adds the 'profile' sub-view (ADDITIVE; hosts ProfileManager).
+export type MonitorTab = 'process' | 'port' | 'window' | 'ai-task' | 'topology' | 'r8-ops' | 'tabs' | 'profile'
 
-const MONITOR_TABS = new Set<MonitorTab>(['process', 'port', 'window', 'ai-task', 'topology', 'r8-ops'])
+const MONITOR_TABS = new Set<MonitorTab>(['process', 'port', 'window', 'ai-task', 'topology', 'r8-ops', 'tabs', 'profile'])
 
 export function isMonitorTab(value: unknown): value is MonitorTab {
   return typeof value === 'string' && MONITOR_TABS.has(value as MonitorTab)
@@ -46,8 +49,8 @@ export function isInsidePanelPopout(): boolean {
 export interface NavigateMonitorTabOptions {
   /**
    * Optional selection payload to carry on the local navigate event so a tab can
-   * pre-select an item once it mounts. Ignored by the command-bridge hop (the
-   * main window re-selects via its own mechanisms / popout hydration).
+   * pre-select an item once it mounts. The command bridge carries the same
+   * payload when the caller is detached.
    */
   detail?: Record<string, unknown>
   /**
@@ -59,12 +62,13 @@ export interface NavigateMonitorTabOptions {
 
 function dispatchLocalNavigate(tab: MonitorTab, options?: NavigateMonitorTabOptions): void {
   if (typeof window === 'undefined') return
+  const detail = { tab, ...(options?.detail ?? {}) }
   if (options?.openMonitor !== false) {
-    window.dispatchEvent(new CustomEvent('devhub:open-monitor'))
+    window.dispatchEvent(new CustomEvent('devhub:open-monitor', { detail }))
   }
   window.dispatchEvent(
     new CustomEvent('devhub:monitor-navigate', {
-      detail: { tab, ...(options?.detail ?? {}) }
+      detail
     })
   )
 }
@@ -81,7 +85,10 @@ export function navigateMonitorTab(tab: MonitorTab, options?: NavigateMonitorTab
     const invoke = window.devhub?.r8?.command?.invoke
     if (invoke) {
       // Cross-process: route through main so the MAIN window switches tabs.
-      void invoke(`monitor.${tab}`).catch(() => {
+      const command = options?.detail
+        ? invoke(`monitor.${tab}`, options.detail)
+        : invoke(`monitor.${tab}`)
+      void command.catch(() => {
         // Bridge rejected (e.g. command missing) — degrade to local event rather
         // than silently failing.
         dispatchLocalNavigate(tab, options)

@@ -1,0 +1,9 @@
+Welcome to Claude Code
+
+> migrate the database schema to the new format
+
+I started analyzing the migration but the task is stuck with no progress.
+watchdog: heartbeat 心跳停滞 no progress for 4 minutes
+
+Press Enter to continue
+>

@@ -1,0 +1,6 @@
+OpenAI Codex CLI
+
+  model:  gpt-5-codex
+  cwd:    D:\Desktop\CREATOR ONE\devhub
+
+codex>

@@ -1,0 +1,12 @@
+ ___ _____ __  __ ___ _  _ ___
+/ __| __|  \/  |_ _| \| |_ _|
+\__ \ _|| |\/| || || .` || |
+|___/___|_|  |_|___|_|\_|___|
+
+Gemini CLI  v0.1.7
+Tips for getting started:
+1. Ask questions, edit files, or run commands.
+2. Be specific for the best results.
+
+Using model: gemini-1.5-pro
+gemini>

@@ -12,6 +12,7 @@ export interface NotificationDeliveryContext {
   mainWindow: BrowserWindow | null
   sendToRenderer: (channel: string, payload: unknown) => void
   invokeAction: (notificationId: string, actionId: string) => Promise<void>
+  activateOsNotification: (notificationId: string) => Promise<void>
 }
 
 export interface NotificationChannelAdapter {

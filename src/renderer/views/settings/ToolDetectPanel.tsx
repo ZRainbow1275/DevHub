@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { ToolDetectResult, ToolDetectionState } from '@shared/schemas/r8-runtime'
+import type { ToolDetectResult, ToolDetectionState, ToolDetectStrategy } from '@shared/schemas/r8-runtime'
 import { RefreshIcon, TerminalIcon } from '../../components/icons'
+import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 
-const TOOL_ORDER: ToolDetectResult['tool'][] = ['codex', 'claude', 'gemini', 'cursor', 'copilot']
+// source: 0602/01-spec §5 — antigravity (agy) row added to the detection panel; existing order preserved.
+const TOOL_ORDER: ToolDetectResult['tool'][] = ['codex', 'claude', 'gemini', 'antigravity', 'cursor', 'copilot']
 type ToolName = ToolDetectResult['tool']
+
+const STRATEGY_LABEL_KEYS: Record<ToolDetectStrategy, TranslationKey> = {
+  path: 'settings.toolDetect.strategies.path',
+  'path-env': 'settings.toolDetect.strategies.pathEnv',
+  where: 'settings.toolDetect.strategies.where',
+  'known-path': 'settings.toolDetect.strategies.knownPath',
+  'user-override': 'settings.toolDetect.strategies.userOverride',
+  'module-list': 'settings.toolDetect.strategies.moduleList',
+  'not-found': 'settings.toolDetect.strategies.notFound'
+}
 
 function emptyTool(tool: ToolDetectResult['tool']): ToolDetectResult {
   const checkedAt = Date.now()
@@ -15,25 +28,27 @@ function emptyTool(tool: ToolDetectResult['tool']): ToolDetectResult {
     detectStrategy: 'not-found',
     recommendedParser: null,
     capabilities: [],
-    errors: ['not scanned'],
-    error: 'not scanned',
+    errors: [],
+    error: null,
     checkedAt,
     detectedAt: checkedAt
   }
 }
 
-function formatTime(ts: number | null): string {
-  if (!ts) return 'N/A'
+function formatTime(ts: number | null, fallback: string): string {
+  if (!ts) return fallback
   return new Date(ts).toLocaleTimeString()
 }
 
 export function ToolDetectPanel() {
+  const { t } = useT()
   const [state, setState] = useState<ToolDetectionState | null>(null)
   const [scanning, setScanning] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [pathDrafts, setPathDrafts] = useState<Partial<Record<ToolName, string>>>({})
   const [savingTool, setSavingTool] = useState<ToolName | null>(null)
   const [overrideMessages, setOverrideMessages] = useState<Partial<Record<ToolName, string>>>({})
+  const disabled = error?.includes('E_FEATURE_DISABLED:R8.C.cli.detect') ?? false
 
   const rows = useMemo(() => {
     const byTool = new Map((state?.results ?? []).map(result => [result.tool, result]))
@@ -64,19 +79,21 @@ export function ToolDetectPanel() {
   const saveOverride = async (tool: ToolName) => {
     const path = (pathDrafts[tool] ?? '').trim()
     if (!path) {
-      setMessageForTool(tool, '请输入真实可执行文件路径')
+      setMessageForTool(tool, t('settings.toolDetect.pathRequired'))
       return
     }
 
     setSavingTool(tool)
     try {
       const saved = await window.devhub.r8.cli.setToolOverride(tool, path, 'settings-panel')
-      setMessageForTool(tool, `已保存覆盖路径：${saved.path}`)
+      setMessageForTool(tool, t('settings.toolDetect.savedPath').replace('{{path}}', saved.path))
       const next = await window.devhub.r8.cli.detectAll({ force: true })
       setState(next)
       setError(null)
     } catch (reason) {
-      setMessageForTool(tool, reason instanceof Error ? reason.message : String(reason))
+      const message = reason instanceof Error ? reason.message : String(reason)
+      if (message.includes('E_FEATURE_DISABLED:R8.C.cli.detect')) setError(message)
+      else setMessageForTool(tool, message)
     } finally {
       setSavingTool(null)
     }
@@ -87,12 +104,16 @@ export function ToolDetectPanel() {
     try {
       const cleared = await window.devhub.r8.cli.clearToolOverride(tool, 'settings-panel')
       setDraftForTool(tool, '')
-      setMessageForTool(tool, cleared.cleared ? '已清除覆盖路径' : '当前没有覆盖路径')
+      setMessageForTool(tool, cleared.cleared
+        ? t('settings.toolDetect.clearedPath')
+        : t('settings.toolDetect.noOverride'))
       const next = await window.devhub.r8.cli.detectAll({ force: true })
       setState(next)
       setError(null)
     } catch (reason) {
-      setMessageForTool(tool, reason instanceof Error ? reason.message : String(reason))
+      const message = reason instanceof Error ? reason.message : String(reason)
+      if (message.includes('E_FEATURE_DISABLED:R8.C.cli.detect')) setError(message)
+      else setMessageForTool(tool, message)
     } finally {
       setSavingTool(null)
     }
@@ -100,7 +121,10 @@ export function ToolDetectPanel() {
 
   useEffect(() => {
     void scan(false)
-    return window.devhub.r8.cli.onDetectionEvent?.(setState)
+    return window.devhub.r8.cli.onDetectionEvent?.(next => {
+      setState(next)
+      setError(null)
+    })
   }, [scan])
 
   useEffect(() => {
@@ -123,9 +147,13 @@ export function ToolDetectPanel() {
         <div className="flex items-center gap-2">
           <TerminalIcon size={16} className="text-accent" />
           <div>
-            <div className="text-sm font-semibold text-text-primary">AI CLI 检测</div>
+            <div className="text-sm font-semibold text-text-primary">{t('settings.toolDetect.title')}</div>
             <div className="text-xs text-text-muted">
-              {state ? `上次扫描 ${formatTime(state.lastFullScanAt)} · ${state.scanDurationMs}ms` : '尚未扫描'}
+              {state
+                ? t('settings.toolDetect.lastScan')
+                    .replace('{{time}}', formatTime(state.lastFullScanAt, t('settings.toolDetect.unavailable')))
+                    .replace('{{duration}}', String(state.scanDurationMs))
+                : t('settings.toolDetect.notScanned')}
             </div>
           </div>
         </div>
@@ -136,13 +164,13 @@ export function ToolDetectPanel() {
           onClick={() => { void scan(true) }}
         >
           <RefreshIcon size={14} />
-          {scanning ? '扫描中...' : '重新扫描'}
+          {scanning ? t('settings.toolDetect.scanning') : t('settings.toolDetect.rescan')}
         </button>
       </div>
 
-      {error && <div className="rounded border border-warning/50 bg-warning/10 px-3 py-2 text-xs text-warning">{error}</div>}
+      {error && <div role="status" className="rounded border border-warning/50 bg-warning/10 px-3 py-2 text-xs text-warning">{disabled ? t('settings.toolDetect.disabled') : error}</div>}
 
-      <div className="grid gap-2">
+      {!disabled && <div className="grid gap-2">
         {rows.map(result => {
           const draft = pathDrafts[result.tool] ?? result.path ?? ''
           const saving = savingTool === result.tool
@@ -150,15 +178,25 @@ export function ToolDetectPanel() {
             <div key={result.tool} className="grid gap-2 rounded border border-surface-800 bg-surface-950 px-3 py-2 md:grid-cols-[96px_96px_1fr]">
               <div className="font-mono text-xs uppercase text-text-primary">{result.tool}</div>
               <div className={result.found ? 'text-xs font-semibold text-success' : 'text-xs text-text-muted'}>
-                {result.found ? '可用' : '未检测到'}
+                {result.found ? t('settings.toolDetect.available') : t('settings.toolDetect.notDetected')}
               </div>
               <div className="min-w-0 text-xs text-text-muted">
-                <div className="truncate">{result.version ?? result.error ?? result.errors[0] ?? '无版本信息'}</div>
-                <div className="truncate">策略 {result.detectStrategy} · 解析 {result.recommendedParser ?? 'N/A'} · 路径 {result.path ?? 'N/A'}</div>
+                <div className="truncate">
+                  {result.version
+                    ?? result.error
+                    ?? result.errors[0]
+                    ?? (state ? t('settings.toolDetect.noVersion') : t('settings.toolDetect.notScanned'))}
+                </div>
+                <div className="truncate">
+                  {t('settings.toolDetect.details')
+                    .replace('{{strategy}}', t(STRATEGY_LABEL_KEYS[result.detectStrategy]))
+                    .replace('{{parser}}', result.recommendedParser ?? t('settings.toolDetect.unavailable'))
+                    .replace('{{path}}', result.path ?? t('settings.toolDetect.unavailable'))}
+                </div>
               </div>
               <div className="grid gap-1 md:col-span-3">
                 <label className="text-[11px] font-medium text-text-muted" htmlFor={`tool-detect-path-${result.tool}`}>
-                  真实可执行路径覆盖
+                  {t('settings.toolDetect.overrideLabel')}
                 </label>
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <input
@@ -166,7 +204,7 @@ export function ToolDetectPanel() {
                     data-testid={`tool-detect-path-${result.tool}`}
                     className="input flex-1 font-mono text-xs"
                     value={draft}
-                    placeholder="例如 C:\\Program Files\\DevHub\\tool.exe"
+                    placeholder={t('settings.toolDetect.pathPlaceholder')}
                     onChange={event => setDraftForTool(result.tool, event.target.value)}
                   />
                   <button
@@ -176,7 +214,7 @@ export function ToolDetectPanel() {
                     disabled={saving || scanning}
                     onClick={() => { void saveOverride(result.tool) }}
                   >
-                    {saving ? '保存中...' : '保存并重扫'}
+                    {saving ? t('settings.toolDetect.saving') : t('settings.toolDetect.saveAndRescan')}
                   </button>
                   <button
                     type="button"
@@ -185,7 +223,7 @@ export function ToolDetectPanel() {
                     disabled={saving || scanning}
                     onClick={() => { void clearOverride(result.tool) }}
                   >
-                    清除覆盖
+                    {t('settings.toolDetect.clearOverride')}
                   </button>
                 </div>
                 {overrideMessages[result.tool] && (
@@ -197,7 +235,7 @@ export function ToolDetectPanel() {
             </div>
           )
         })}
-      </div>
+      </div>}
     </div>
   )
 }

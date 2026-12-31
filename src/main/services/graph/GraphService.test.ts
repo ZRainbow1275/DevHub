@@ -5,7 +5,8 @@ import { performance } from 'node:perf_hooks'
 import { describe, expect, it } from 'vitest'
 import type { Project } from '@shared/types'
 import type { AITask, PortInfo, ProcessInfo, ScannerCacheSnapshot, WindowInfo } from '@shared/types-extended'
-import type { GraphKind } from '@shared/schemas/r8-runtime'
+import type { GraphKind, PortDetailTarget } from '@shared/schemas/r8-runtime'
+import { createPortTopologyScopeTargetId } from '@shared/topology/scope'
 import { GraphService } from './GraphService'
 import { GraphSnapshotter } from './GraphSnapshotter'
 
@@ -37,6 +38,7 @@ function processInfo(overrides: Partial<ProcessInfo> & { ppid?: number } = {}): 
     status: 'running',
     projectId: 'project-1',
     startTime: 10,
+    startTimeReal: 1_000,
     type: 'dev-server',
     workingDir: 'D:/repo/devhub',
     ...overrides
@@ -202,8 +204,55 @@ describe('GraphService', () => {
 
     const ids = graph.nodes.map(node => node.id)
     expect(graph.slice.selectedNodeId).toBe('process-1234')
-    expect(ids).toEqual(expect.arrayContaining(['process-1', 'process-1234', 'process-1235', 'port-5173-1234-TCP', 'window-9001']))
+    expect(ids).toEqual(expect.arrayContaining(['process-1', 'process-1234', 'process-1235', 'port-5173-1234-TCP-127.0.0.1', 'window-9001']))
     expect(ids).not.toContain('process-9999')
+  })
+
+  it('slices port scope by exact tuple and current process generation', async () => {
+    const target: PortDetailTarget = {
+      kind: 'port',
+      protocol: 'UDP',
+      localAddress: '0.0.0.0:5173',
+      port: 5173,
+      owner: { kind: 'process', pid: 4321, processStartedAt: 2_000 }
+    }
+    const graph = await service({
+      snapshot: snapshot({
+        processes: [processInfo(), processInfo({ pid: 4321, name: 'udp.exe', startTimeReal: 2_000 })],
+        ports: [portInfo(), portInfo({ pid: 4321, processName: 'udp.exe', protocol: 'UDP', localAddress: '0.0.0.0:5173' })]
+      })
+    }).buildGlobal({
+      scope: 'port',
+      targetIds: [createPortTopologyScopeTargetId(target)],
+      graphKind: 'network-topology',
+      depth: 1
+    })
+
+    const ids = graph.nodes.map(node => node.id)
+    expect(ids).toContain('port-5173-4321-UDP-0.0.0.0%3A5173')
+    expect(ids).not.toContain('port-5173-1234-TCP-127.0.0.1')
+    expect(ids).not.toContain('process-1234')
+  })
+
+  it('returns no live port scope for a stale exact process generation', async () => {
+    const target: PortDetailTarget = {
+      kind: 'port',
+      protocol: 'TCP',
+      localAddress: '127.0.0.1',
+      port: 5173,
+      owner: { kind: 'process', pid: 1234, processStartedAt: 999 }
+    }
+    const graph = await service({
+      snapshot: snapshot({ processes: [processInfo()], ports: [portInfo()] })
+    }).buildGlobal({
+      scope: 'port',
+      targetIds: [createPortTopologyScopeTargetId(target)],
+      graphKind: 'network-topology',
+      depth: 1
+    })
+
+    expect(graph.nodes).toEqual([])
+    expect(graph.edges).toEqual([])
   })
 
   it('degrades at the default 500 node limit and expands to the 2000 cap explicitly', async () => {

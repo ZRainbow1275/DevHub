@@ -109,4 +109,24 @@ describe('AIAliasManager', () => {
     expect(second?.alias).toBe('p4-active-1')
     expect(second?.id).not.toBe(first?.id)
   })
+
+  it('does not collapse separate sessions onto a truncated executable directory identity', () => {
+    const command = '"C:\\Program Files\\nodejs\\node.exe" C:\\Users\\HP\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js'
+
+    const first = new AIAliasManager().matchOrCreateAlias(
+      undefined,
+      createClaudeProcess({ pid: 31, command, workingDir: 'C:\\Program' }),
+      'claude-code'
+    )
+    const second = new AIAliasManager().matchOrCreateAlias(
+      undefined,
+      createClaudeProcess({ pid: 32, command, workingDir: 'C:\\Program' }),
+      'claude-code'
+    )
+
+    expect(first).toBeNull()
+    expect(second).toBeNull()
+    expect(storeData.aliases).toEqual([])
+    expect(storeData.autoNameCounters).toEqual({})
+  })
 })

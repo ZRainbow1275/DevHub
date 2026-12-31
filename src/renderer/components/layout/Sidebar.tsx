@@ -1,15 +1,20 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import type { DrawerSlot } from '@shared/schemas/r8-runtime'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { useProjectStore } from '../../stores/projectStore'
 import { useDrawerStore } from '../../stores/drawerStore'
-import { useProjects } from '../../hooks/useProjects'
+import { useProcessStore } from '../../stores/processStore'
+import { usePortStore } from '../../stores/portStore'
+import { useWindowStore } from '../../stores/windowStore'
+import { useAITaskStore } from '../../stores/aiTaskStore'
+import { commitProjectMutation, useProjects } from '../../hooks/useProjects'
 import { useWindowSize } from '../../hooks/useWindowSize'
 import { useT } from '../../hooks/useT'
+import { useWorkbenchRetention } from '../../utils/workbenchRetention'
 import { useToast } from '../ui/Toast'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { ContextMenu } from '../ui/ContextMenu'
-import { DRAWER_CONTENT_REGISTRY, DRAWER_SLOTS } from '../drawer/drawer-model'
-import { FolderIcon, TagIcon, GroupIcon, GearIcon, ChevronLeftIcon, ChevronRightIcon, PlayIcon, StopIcon, TopologyIcon, PlusIcon, InfoIcon, TrashIcon, MenuIcon, BellIcon, TerminalIcon, WindowIcon, GridIcon } from '../icons'
+import { BUILTIN_DRAWER_CONTENTS, DRAWER_SLOTS, type ActiveDrawerSlot } from '../drawer/drawer-model'
+import { FolderIcon, TagIcon, GroupIcon, GearIcon, ChevronLeftIcon, ChevronRightIcon, PlayIcon, StopIcon, PlusIcon, InfoIcon, TrashIcon, MenuIcon, BellIcon, TerminalIcon } from '../icons'
 
 const PROJECT_DRAG_MIME = 'application/x-devhub-project'
 
@@ -21,6 +26,27 @@ const MIN_SIDEBAR_WIDTH = 12.5 // rem (200px @ 16px root)
 const MAX_SIDEBAR_WIDTH = 25 // rem (400px @ 16px root)
 const DEFAULT_SIDEBAR_WIDTH = 14 // rem (224px @ 16px root)
 const COLLAPSED_WIDTH = 3.5 // rem (56px @ 16px root)
+
+const DRAWER_LAUNCHERS = [
+  {
+    slot: 'top',
+    contentId: BUILTIN_DRAWER_CONTENTS.TOP_NOTIFICATIONS,
+    labelKey: 'dashboard.metrics.notifications',
+    fallback: 'Notifications'
+  },
+  {
+    slot: 'right',
+    contentId: BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_SELECTION,
+    labelKey: 'monitor.aiTask.view.detail',
+    fallback: 'Details'
+  },
+  {
+    slot: 'bottom',
+    contentId: BUILTIN_DRAWER_CONTENTS.BOTTOM_TERMINAL,
+    labelKey: 'settings.profile.launcher.terminal',
+    fallback: 'Terminal'
+  }
+] as const
 
 /** Read the root font size so we can translate pointer-pixel deltas into rem. */
 function rootFontSizePx(): number {
@@ -45,12 +71,19 @@ function parseStoredSidebarWidth(stored: string | null): number | null {
 
 interface SidebarProps {
   onSettingsClick: () => void
-  onTopologyClick: () => void
+  focusMode?: boolean
+  focusExpanded?: boolean
+  onFocusExpandedChange?: (expanded: boolean) => void
 }
 
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
 
-export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
+export function Sidebar({
+  onSettingsClick,
+  focusMode = false,
+  focusExpanded = false,
+  onFocusExpandedChange
+}: SidebarProps) {
   const [tags, setTags] = useState<string[]>([])
   const [groups, setGroups] = useState<string[]>([])
   const [collapsed, setCollapsed] = useState(() => {
@@ -61,6 +94,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
   })
   const [isDragging, setIsDragging] = useState(false)
   const sidebarRef = useRef<HTMLElement>(null)
+  const isCollapsed = focusMode ? !focusExpanded : collapsed
 
   const filter = useProjectStore(s => s.filter)
   const setTagFilter = useProjectStore(s => s.setTagFilter)
@@ -70,12 +104,14 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
   const { startGroup, stopGroup, startByTag, stopByTag, getGroupStats, getTagStats } = useProjects()
   const { width } = useWindowSize()
   const { showToast } = useToast()
+  const { t } = useT()
 
   // Group management state
   const [groupCreatorOpen, setGroupCreatorOpen] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
   const [editingGroup, setEditingGroup] = useState<string | null>(null)
   const [editingGroupDraft, setEditingGroupDraft] = useState('')
+  useWorkbenchRetention(groupCreatorOpen || editingGroup !== null)
   const [groupContextMenu, setGroupContextMenu] = useState<{ x: number; y: number; group: string } | null>(null)
   const [groupDeleteConfirm, setGroupDeleteConfirm] = useState<string | null>(null)
   const [dragOverGroup, setDragOverGroup] = useState<string | null>(null)
@@ -88,6 +124,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
   // sidebar collapsed once the window grows back.
   const autoCollapsedRef = useRef(false)
   useEffect(() => {
+    if (focusMode) return
     if (width < 1000) {
       if (!collapsed) {
         autoCollapsedRef.current = true
@@ -97,7 +134,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       autoCollapsedRef.current = false
       setCollapsed(false)
     }
-  }, [width]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [focusMode, width]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!isElectron || !window.devhub.tags || !window.devhub.groups) return
@@ -114,7 +151,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
 
   // Drag handle for width adjustment
   const handleDragStart = useCallback((e: React.PointerEvent) => {
-    if (collapsed) return
+    if (isCollapsed) return
     e.preventDefault()
     setIsDragging(true)
 
@@ -142,7 +179,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
 
     document.addEventListener('pointermove', onPointerMove)
     document.addEventListener('pointerup', onPointerUp)
-  }, [collapsed, sidebarWidth])
+  }, [isCollapsed, sidebarWidth])
 
   // Persist width when it changes during drag
   useEffect(() => {
@@ -152,13 +189,17 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
   }, [sidebarWidth, isDragging])
 
   const handleToggleCollapse = useCallback(() => {
+    if (focusMode) {
+      onFocusExpandedChange?.(isCollapsed)
+      return
+    }
     const next = !collapsed
     // A manual toggle is user intent: clear the auto-collapse flag so the
     // responsive effect does not later override the user's choice.
     autoCollapsedRef.current = false
     setCollapsed(next)
     localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next))
-  }, [collapsed])
+  }, [collapsed, focusMode, isCollapsed, onFocusExpandedChange])
 
   const isAllActive = !filter.tag && !filter.group
 
@@ -216,20 +257,20 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       return
     }
     if (groups.includes(name)) {
-      showToast('warning', `分组 "${name}" 已存在`)
+      showToast('warning', t('sidebar.groupExists').replace('{{name}}', name))
       return
     }
     try {
       await window.devhub.groups.add(name)
       await refreshGroups()
-      showToast('success', `分组 "${name}" 已创建`)
+      showToast('success', t('sidebar.groupCreated').replace('{{name}}', name))
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '创建分组失败')
+      showToast('error', err instanceof Error ? err.message : t('sidebar.createGroupFailed'))
     } finally {
       setGroupCreatorOpen(false)
       setNewGroupName('')
     }
-  }, [newGroupName, groups, refreshGroups, showToast])
+  }, [newGroupName, groups, refreshGroups, showToast, t])
 
   const handleStartRenameGroup = useCallback((group: string) => {
     setEditingGroup(group)
@@ -249,7 +290,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       return
     }
     if (groups.includes(next)) {
-      showToast('warning', `分组 "${next}" 已存在`)
+      showToast('warning', t('sidebar.groupExists').replace('{{name}}', next))
       return
     }
     if (!isElectron || !window.devhub.groups) {
@@ -262,8 +303,8 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       const affected = projects.filter(p => p.group === originalGroup)
       await Promise.all(
         affected.map(p =>
-          window.devhub.projects.update(p.id, { group: next }).then(() => {
-            updateProjectInStore(p.id, { group: next })
+          window.devhub.projects.update(p.id, { group: next }).then((updated) => {
+            if (updated) commitProjectMutation(() => updateProjectInStore(p.id, updated))
           })
         )
       )
@@ -273,13 +314,13 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       if (filter.group === originalGroup) {
         setGroupFilter(next)
       }
-      showToast('success', `分组已重命名为 "${next}"`)
+      showToast('success', t('sidebar.groupRenamed').replace('{{name}}', next))
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '重命名分组失败')
+      showToast('error', err instanceof Error ? err.message : t('sidebar.renameGroupFailed'))
     } finally {
       handleCancelRename()
     }
-  }, [editingGroupDraft, groups, projects, updateProjectInStore, refreshGroups, filter.group, setGroupFilter, showToast, handleCancelRename])
+  }, [editingGroupDraft, groups, projects, updateProjectInStore, refreshGroups, filter.group, setGroupFilter, showToast, handleCancelRename, t])
 
   const handleRequestDeleteGroup = useCallback((group: string) => {
     setGroupDeleteConfirm(group)
@@ -298,8 +339,8 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       // Clear group on affected projects first so list view stays consistent
       await Promise.all(
         affected.map(p =>
-          window.devhub.projects.update(p.id, { group: undefined }).then(() => {
-            updateProjectInStore(p.id, { group: undefined })
+          window.devhub.projects.update(p.id, { group: undefined }).then((updated) => {
+            if (updated) commitProjectMutation(() => updateProjectInStore(p.id, updated))
           })
         )
       )
@@ -308,13 +349,13 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       if (filter.group === target) {
         setGroupFilter(null)
       }
-      showToast('success', `分组 "${target}" 已删除`)
+      showToast('success', t('sidebar.groupDeleted').replace('{{name}}', target))
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '删除分组失败')
+      showToast('error', err instanceof Error ? err.message : t('sidebar.deleteGroupFailed'))
     } finally {
       setGroupDeleteConfirm(null)
     }
-  }, [groupDeleteConfirm, projects, updateProjectInStore, refreshGroups, filter.group, setGroupFilter, showToast])
+  }, [groupDeleteConfirm, projects, updateProjectInStore, refreshGroups, filter.group, setGroupFilter, showToast, t])
 
   const handleGroupContextMenu = useCallback((e: React.MouseEvent, group: string) => {
     e.preventDefault()
@@ -349,13 +390,18 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
     if (!project) return
     if (project.group === group) return
     try {
-      await window.devhub.projects.update(projectId, { group })
-      updateProjectInStore(projectId, { group })
-      showToast('success', `已将 "${project.name}" 分配到 "${group}"`)
+      const updated = await window.devhub.projects.update(projectId, { group })
+      if (updated) commitProjectMutation(() => updateProjectInStore(projectId, updated))
+      showToast(
+        'success',
+        t('sidebar.projectAssigned')
+          .replace('{{project}}', project.name)
+          .replace('{{group}}', group)
+      )
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '分配分组失败')
+      showToast('error', err instanceof Error ? err.message : t('sidebar.assignGroupFailed'))
     }
-  }, [projects, updateProjectInStore, showToast])
+  }, [projects, updateProjectInStore, showToast, t])
 
   const handleGroupKeyDown = useCallback((e: React.KeyboardEvent, group: string) => {
     if (e.key === 'F2') {
@@ -364,87 +410,109 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
     }
   }, [handleStartRenameGroup])
 
-  // ---- Drawer launcher (moved from DrawerSystemHost) ----
-  const { t } = useT()
+  // The rail stays outside the business-pane drawer host.
   const drawerSetContent = useDrawerStore(store => store.setContent)
   const drawerSetOpen = useDrawerStore(store => store.setOpen)
+  const drawerFocusSlot = useDrawerStore(store => store.focusSlot)
+  const drawerStates = useDrawerStore(store => store.states)
   const [drawerMenuOpen, setDrawerMenuOpen] = useState(false)
-  const drawerMenuRef = useRef<HTMLDivElement | null>(null)
+  const drawerMenuRef = useRef<HTMLElement | null>(null)
   const drawerToggleRef = useRef<HTMLButtonElement | null>(null)
-  const [flyoutPos, setFlyoutPos] = useState<{ left: number; bottom: number } | null>(null)
-  const drawerSlotLabels: Record<DrawerSlot, string> = {
-    top: t('drawer.axis.top', 'TOP'),
-    right: t('drawer.axis.right', 'RIGHT'),
-    bottom: t('drawer.axis.bottom', 'BOTTOM'),
-    floating: t('drawer.axis.floating', 'FLOAT'),
-    statusbar: t('drawer.axis.statusbar', 'STATUS')
-  }
-
-  const drawerSlotIcon = useCallback((slot: DrawerSlot) => {
-    if (slot === 'top') return <BellIcon size={12} />
-    if (slot === 'right') return <InfoIcon size={12} />
-    if (slot === 'bottom') return <TerminalIcon size={12} />
-    if (slot === 'floating') return <WindowIcon size={12} />
-    return <GridIcon size={12} />
+  const menuInitialLast = useRef(false)
+  const recentDetailContent = useRef<string | null>(null)
+  const [flyoutPos, setFlyoutPos] = useState({ left: 0, top: 0 })
+  const closeDrawerMenu = useCallback((returnFocus = true) => {
+    setDrawerMenuOpen(false)
+    if (returnFocus) drawerToggleRef.current?.focus()
   }, [])
-
-  const getDefaultContentId = useCallback((slot: DrawerSlot): string => {
-    return DRAWER_CONTENT_REGISTRY.find(d => d.defaultSlot === slot)?.id ?? 'statusbar.aggregate'
-  }, [])
-
-  const openDrawerMenu = useCallback(() => {
-    const btn = drawerToggleRef.current
-    if (btn) {
-      const rect = btn.getBoundingClientRect()
-      setFlyoutPos({ left: rect.right + 8, bottom: window.innerHeight - rect.bottom })
-    }
+  const openDrawerMenu = useCallback((last = false) => {
+    menuInitialLast.current = last
     setDrawerMenuOpen(true)
   }, [])
 
   useEffect(() => {
+    // Only transient selection changes establish recency; scanner publications do not.
+    const subscriptions = [
+      useProcessStore.subscribe((state, previous) => {
+        if (state.selectedProcessTarget && state.selectedProcessTarget !== previous.selectedProcessTarget) recentDetailContent.current = BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_PROCESS
+      }),
+      usePortStore.subscribe((state, previous) => {
+        if (state.selectedPortTarget && state.selectionRevision !== previous.selectionRevision) recentDetailContent.current = BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_PORT
+      }),
+      useWindowStore.subscribe((state, previous) => {
+        if (state.selectedWindowSnapshot && state.selectionRevision !== previous.selectionRevision) recentDetailContent.current = BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_WINDOW
+      }),
+      useAITaskStore.subscribe((state, previous) => {
+        if (state.selectedTaskId && (state.selectedTaskId !== previous.selectedTaskId || state.selectedTaskStartedAt !== previous.selectedTaskStartedAt)) recentDetailContent.current = BUILTIN_DRAWER_CONTENTS.RIGHT_AI_TASK_DETAIL
+      })
+    ]
+    return () => subscriptions.forEach(unsubscribe => unsubscribe())
+  }, [])
+
+  useLayoutEffect(() => {
     if (!drawerMenuOpen) return
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setDrawerMenuOpen(false)
-    }
+    const menu = drawerMenuRef.current
+    const button = drawerToggleRef.current
+    if (!menu || !button) return
+    const rect = button.getBoundingClientRect()
+    const menuRect = menu.getBoundingClientRect()
+    setFlyoutPos({
+      left: Math.max(8, Math.min(rect.right + 8, window.innerWidth - menuRect.width - 8)),
+      top: Math.max(8, Math.min(rect.bottom - menuRect.height, window.innerHeight - menuRect.height - 8))
+    })
+    const items = menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')
+    items[menuInitialLast.current ? items.length - 1 : 0]?.focus()
+  }, [drawerMenuOpen])
+
+  useEffect(() => {
+    if (!drawerMenuOpen) return
     const handlePointer = (event: PointerEvent) => {
-      const node = drawerMenuRef.current
-      if (!node) return
-      if (event.target instanceof Node && node.contains(event.target)) return
-      const toggleBtn = drawerToggleRef.current
-      if (toggleBtn && event.target instanceof Node && toggleBtn.contains(event.target)) return
-      setDrawerMenuOpen(false)
+      if (!(event.target instanceof Node)) return
+      if (drawerMenuRef.current?.contains(event.target) || drawerToggleRef.current?.contains(event.target)) return
+      closeDrawerMenu(false)
     }
-    // The flyout is anchored at fixed coords captured on open; if the window or
-    // rail is resized while it is open the coords go stale, so close it to avoid
-    // a detached menu floating away from the toggle.
-    const handleResize = () => setDrawerMenuOpen(false)
-    window.addEventListener('keydown', handleKey)
+    const handleResize = () => closeDrawerMenu()
     window.addEventListener('pointerdown', handlePointer)
     window.addEventListener('resize', handleResize)
     return () => {
-      window.removeEventListener('keydown', handleKey)
       window.removeEventListener('pointerdown', handlePointer)
       window.removeEventListener('resize', handleResize)
     }
-  }, [drawerMenuOpen])
+  }, [closeDrawerMenu, drawerMenuOpen])
 
-  const handleSelectDrawerSlot = useCallback((slot: DrawerSlot) => {
-    void drawerSetContent(slot, getDefaultContentId(slot))
-    setDrawerMenuOpen(false)
-  }, [drawerSetContent, getDefaultContentId])
+  const handleSelectDrawer = useCallback((slot: ActiveDrawerSlot, contentId: string) => {
+    if (slot === 'right') {
+      const process = useProcessStore.getState()
+      const port = usePortStore.getState()
+      const windowSelection = useWindowStore.getState()
+      const ai = useAITaskStore.getState()
+      const candidates = [
+        process.selectedProcessTarget && process.selectedProcessSnapshot ? BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_PROCESS : null,
+        port.selectedPortTarget ? BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_PORT : null,
+        windowSelection.selectedWindowSnapshot ? BUILTIN_DRAWER_CONTENTS.RIGHT_DETAIL_WINDOW : null,
+        ai.selectedTaskId && ai.activeTasks.some(task => task.id === ai.selectedTaskId && task.startTime === ai.selectedTaskStartedAt) ? BUILTIN_DRAWER_CONTENTS.RIGHT_AI_TASK_DETAIL : null
+      ]
+      contentId = candidates.find(candidate => candidate && candidate === recentDetailContent.current)
+        ?? candidates.find(candidate => candidate !== null)
+        ?? contentId
+    }
+    closeDrawerMenu()
+    if (drawerStates[slot].open && drawerStates[slot].contentId === contentId) drawerFocusSlot(slot)
+    else void drawerSetContent(slot, contentId)
+  }, [closeDrawerMenu, drawerFocusSlot, drawerSetContent, drawerStates])
 
   const handleCloseAllDrawers = useCallback(() => {
-    for (const slot of DRAWER_SLOTS) {
-      void drawerSetOpen(slot, false)
-    }
-    setDrawerMenuOpen(false)
-  }, [drawerSetOpen])
+    closeDrawerMenu()
+    for (const slot of DRAWER_SLOTS) void drawerSetOpen(slot, false)
+  }, [closeDrawerMenu, drawerSetOpen])
 
-  const actualWidth = collapsed ? COLLAPSED_WIDTH : sidebarWidth
+  const actualWidth = isCollapsed ? COLLAPSED_WIDTH : sidebarWidth
 
   return (
     <aside
       ref={sidebarRef}
+      data-testid="project-sidebar"
+      data-collapse-origin={focusMode ? 'workspace-focus' : 'regular'}
       className={`
         bg-surface-900 border-r-2 border-surface-700 flex flex-col h-full relative
         sidebar-transition animate-sidebar-enter
@@ -458,17 +526,18 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       {/* Collapse Toggle Button */}
       <button
         type="button"
-        aria-expanded={!collapsed}
-        aria-label={collapsed ? '展开侧边栏' : '折叠侧边栏'}
-        title={collapsed ? '展开侧边栏' : '折叠侧边栏'}
+        aria-expanded={!isCollapsed}
+        aria-label={isCollapsed ? t('sidebar.expand') : t('sidebar.collapse')}
+        title={isCollapsed ? t('sidebar.expand') : t('sidebar.collapse')}
         onClick={handleToggleCollapse}
+        data-testid="sidebar-collapse-toggle"
         className="absolute -right-3 top-1/2 -translate-y-1/2 z-20 w-6 h-6 bg-surface-800 border border-surface-600 flex items-center justify-center text-text-muted hover:text-accent hover:border-accent transition-all duration-200 radius-sm"
       >
-        {collapsed ? <ChevronRightIcon size={14} /> : <ChevronLeftIcon size={14} />}
+        {isCollapsed ? <ChevronRightIcon size={14} /> : <ChevronLeftIcon size={14} />}
       </button>
 
       {/* Drag Handle on right edge */}
-      {!collapsed && (
+      {!isCollapsed && (
         <div
           className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize z-10 hover:bg-accent/30 transition-colors"
           style={{
@@ -480,7 +549,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       )}
 
       {/* Header Decoration */}
-      {!collapsed && (
+      {!isCollapsed && (
         <div className="px-4 py-4 relative overflow-visible">
           <div
             className="text-accent-300 font-bold uppercase tracking-wider text-sm whitespace-nowrap overflow-visible"
@@ -490,7 +559,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
               transformOrigin: 'left center'
             }}
           >
-            工程控制台
+            {t('sidebar.console')}
           </div>
           <div className="mt-3 divider-diagonal" />
         </div>
@@ -499,19 +568,6 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       {/* Navigation */}
       <nav className="flex-1 py-2 overflow-y-auto">
         <div className="px-2 mb-2">
-          <button
-            type="button"
-            onClick={onTopologyClick}
-            className="nav-item nav-item-animate border-l-2 border-accent/70 bg-accent/10 text-text-primary"
-            style={{ animationDelay: '25ms' }}
-            title="全局拓扑 (Ctrl+T)"
-            aria-label="全局拓扑 (Ctrl+T)"
-            aria-keyshortcuts="Control+T"
-            data-activity-bar-icon="topology-global"
-          >
-            <TopologyIcon size={18} className="text-accent flex-shrink-0" />
-            {!collapsed && <span className="font-medium truncate whitespace-nowrap min-w-0 flex-1 text-left">全局拓扑</span>}
-          </button>
         </div>
 
         {/* All Projects */}
@@ -523,24 +579,24 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
             }}
             className={`nav-item nav-item-animate ${isAllActive ? 'nav-item-active' : ''}`}
             style={{ animationDelay: '50ms' }}
-            title={collapsed ? '全部项目' : undefined}
+            title={isCollapsed ? t('sidebar.allProjects') : undefined}
           >
             <FolderIcon size={18} className={`flex-shrink-0 ${isAllActive ? 'text-accent' : ''}`} />
-            {!collapsed && <span className="font-medium truncate whitespace-nowrap min-w-0 flex-1 text-left">全部项目</span>}
+            {!isCollapsed && <span className="font-medium truncate whitespace-nowrap min-w-0 flex-1 text-left">{t('sidebar.allProjects')}</span>}
           </button>
         </div>
 
         {/* Tags Section */}
         {tags.length > 0 && (
           <div className="mt-4 px-2">
-            {!collapsed && (
+            {!isCollapsed && (
               <h3 className="section-header section-header-bar mb-3 nav-item-animate flex items-center gap-1.5" style={{ animationDelay: '100ms' }}>
                 <TagIcon size={14} />
-                <span>标签</span>
+                <span>{t('sidebar.tags')}</span>
                 <span
                   className="text-text-muted hover:text-accent cursor-help inline-flex"
-                  title="标签 (Tags)：多对多属性筛选，一个项目可拥有多个标签。"
-                  aria-label="标签说明"
+                  title={t('sidebar.tagsHelp')}
+                  aria-label={t('sidebar.tagsHelpAria')}
                 >
                   <InfoIcon size={11} />
                 </span>
@@ -559,29 +615,29 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
                     <button
                       onClick={() => setTagFilter(isActive ? null : tag)}
                       className="flex items-center gap-2 flex-1 min-w-0"
-                      title={collapsed ? tag : undefined}
+                      title={isCollapsed ? tag : undefined}
                     >
                       <span className={`w-2 h-2 ${isActive ? 'bg-accent' : 'bg-surface-500'} radius-sm`} />
-                      {!collapsed && (
+                      {!isCollapsed && (
                         <>
                           <span className="truncate flex-1 text-left">{tag}</span>
                           <span className="text-xs text-text-muted">{stats.running}/{stats.total}</span>
                         </>
                       )}
                     </button>
-                    {!collapsed && (
+                    {!isCollapsed && (
                       <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                         <button
                           onClick={(e) => handleStartTag(e, tag)}
                           className="p-1 hover:text-green-400 transition-colors"
-                          title="启动全部"
+                          title={t('sidebar.startAll')}
                         >
                           <PlayIcon size={12} />
                         </button>
                         <button
                           onClick={(e) => handleStopTag(e, tag)}
                           className="p-1 hover:text-red-400 transition-colors"
-                          title="停止全部"
+                          title={t('sidebar.stopAll')}
                         >
                           <StopIcon size={12} />
                         </button>
@@ -596,17 +652,17 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
 
         {/* Groups Section */}
         <div className="mt-4 px-2">
-          {!collapsed && (
+          {!isCollapsed && (
             <div
               className="section-header section-header-bar mb-3 nav-item-animate flex items-center gap-1.5"
               style={{ animationDelay: `${150 + tags.length * 50}ms` }}
             >
               <GroupIcon size={14} />
-              <span>分组</span>
+              <span>{t('sidebar.groups')}</span>
               <span
                 className="text-text-muted hover:text-accent cursor-help inline-flex"
-                title="分组 (Groups)：互斥分类，一个项目只能属于一个分组。"
-                aria-label="分组说明"
+                title={t('sidebar.groupsHelp')}
+                aria-label={t('sidebar.groupsHelpAria')}
               >
                 <InfoIcon size={11} />
               </span>
@@ -614,8 +670,8 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
                 type="button"
                 onClick={handleOpenGroupCreator}
                 className="ml-auto p-1 text-text-muted hover:text-accent transition-colors"
-                title="创建分组"
-                aria-label="创建分组"
+                title={t('sidebar.createGroup')}
+                aria-label={t('sidebar.createGroup')}
                 data-testid="sidebar-group-add-button"
               >
                 <PlusIcon size={12} />
@@ -624,7 +680,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
           )}
 
           {/* Inline creator */}
-          {!collapsed && groupCreatorOpen && (
+          {!isCollapsed && groupCreatorOpen && (
             <div className="mb-2 px-1">
               <input
                 ref={newGroupInputRef}
@@ -641,7 +697,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
                   }
                 }}
                 onBlur={handleConfirmCreateGroup}
-                placeholder="分组名称"
+                placeholder={t('sidebar.groupName')}
                 maxLength={64}
                 className="input-sm w-full text-xs"
                 data-testid="sidebar-group-add-input"
@@ -649,9 +705,9 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
             </div>
           )}
 
-          {groups.length === 0 && !collapsed && !groupCreatorOpen && (
+          {groups.length === 0 && !isCollapsed && !groupCreatorOpen && (
             <div className="text-xs text-text-muted px-2 py-1 whitespace-nowrap">
-              暂无分组。点击 + 创建。
+              {t('sidebar.noGroups')}
             </div>
           )}
 
@@ -672,7 +728,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
                   onDrop={(e) => handleGroupDrop(e, group)}
                   onKeyDown={(e) => handleGroupKeyDown(e, group)}
                   onDoubleClick={(e) => {
-                    if (collapsed) return
+                    if (isCollapsed) return
                     e.stopPropagation()
                     handleStartRenameGroup(group)
                   }}
@@ -680,7 +736,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
                   data-testid="sidebar-group-item"
                   data-group={group}
                 >
-                  {isEditing && !collapsed ? (
+                  {isEditing && !isCollapsed ? (
                     <input
                       ref={editingInputRef}
                       type="text"
@@ -705,29 +761,29 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
                       <button
                         onClick={() => setGroupFilter(isActive ? null : group)}
                         className="flex items-center gap-2 flex-1 min-w-0"
-                        title={collapsed ? group : `${group} (双击重命名 / F2 / 右键更多)`}
+                        title={isCollapsed ? group : t('sidebar.groupHint').replace('{{group}}', group)}
                       >
                         <span className={`w-2 h-2 ${isActive ? 'bg-accent' : 'bg-surface-500'}`} />
-                        {!collapsed && (
+                        {!isCollapsed && (
                           <>
                             <span className="truncate flex-1 text-left">{group}</span>
                             <span className="text-xs text-text-muted">{stats.running}/{stats.total}</span>
                           </>
                         )}
                       </button>
-                      {!collapsed && (
+                      {!isCollapsed && (
                         <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                           <button
                             onClick={(e) => handleStartGroup(e, group)}
                             className="p-1 hover:text-green-400 transition-colors"
-                            title="启动全部"
+                            title={t('sidebar.startAll')}
                           >
                             <PlayIcon size={12} />
                           </button>
                           <button
                             onClick={(e) => handleStopGroup(e, group)}
                             className="p-1 hover:text-red-400 transition-colors"
-                            title="停止全部"
+                            title={t('sidebar.stopAll')}
                           >
                             <StopIcon size={12} />
                           </button>
@@ -759,38 +815,75 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
             aria-expanded={drawerMenuOpen}
             aria-haspopup="menu"
             className="btn-icon flex-shrink-0 w-9 h-9 border border-surface-700 bg-surface-800 hover:border-surface-600 hover:bg-surface-700 hover:text-text-primary group"
-            onClick={openDrawerMenu}
-            onFocus={openDrawerMenu}
-            onMouseEnter={openDrawerMenu}
+            onClick={() => drawerMenuOpen ? closeDrawerMenu() : openDrawerMenu()}
+            onKeyDown={event => {
+              if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+              event.preventDefault()
+              openDrawerMenu(event.key === 'ArrowUp')
+            }}
             data-testid="drawer-launcher-toggle"
           >
             <MenuIcon size={18} />
           </button>
-          {drawerMenuOpen && (
+          {drawerMenuOpen && createPortal(
             <nav
               ref={drawerMenuRef}
               aria-label={t('drawer.launchers.aria', 'R8 drawer launchers')}
               role="menu"
-              className="fixed flex w-44 flex-col gap-1 border border-surface-600 bg-surface-950/95 p-2 shadow-elevated radius-sm z-[2100]"
-              style={flyoutPos ? { left: flyoutPos.left, bottom: flyoutPos.bottom } : undefined}
+              className="fixed flex w-44 max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto flex-col gap-1 border border-surface-600 bg-surface-950 p-2 shadow-elevated radius-sm z-[2500]"
+              style={flyoutPos}
+              onKeyDown={event => {
+                if (event.key === 'Escape' || event.key === 'Tab') {
+                  if (event.key === 'Escape') event.preventDefault()
+                  event.stopPropagation()
+                  // Restore the trigger before native Tab moves out of the portalled menu.
+                  closeDrawerMenu()
+                  return
+                }
+                if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+                event.preventDefault()
+                const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+                const index = items.findIndex(item => item === document.activeElement)
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+                items[next]?.focus()
+              }}
               data-testid="drawer-launcher-panel"
               data-open="true"
             >
-              {DRAWER_SLOTS.map(slot => (
-                <button
-                  key={slot}
+              {DRAWER_LAUNCHERS.map(launcher => {
+                const label = t(launcher.labelKey, launcher.fallback)
+                return (
+                  <button
+                    key={launcher.slot}
+                    type="button"
+                    aria-current={drawerStates[launcher.slot].open ? 'true' : undefined}
+                    role="menuitem"
+                    data-testid={`open-drawer-${launcher.slot}`}
+                    title={label}
+                    aria-label={label}
+                    className="flex items-center gap-2 border border-surface-600 bg-surface-900 px-2 py-1 text-xs font-bold uppercase tracking-wider whitespace-nowrap text-text-secondary hover:border-accent hover:text-accent radius-sm"
+                    onClick={() => handleSelectDrawer(launcher.slot, launcher.contentId)}
+                  >
+                    {launcher.slot === 'top'
+                      ? <BellIcon size={12} />
+                      : launcher.slot === 'right'
+                        ? <InfoIcon size={12} />
+                        : <TerminalIcon size={12} />}
+                    {label}
+                  </button>
+                )
+              })}
+              {DRAWER_LAUNCHERS.filter(launcher => drawerStates[launcher.slot].open).map(launcher => {
+                const label = `${t('common.close')} ${t(launcher.labelKey, launcher.fallback)}`
+                return <button
+                  key={`close-${launcher.slot}`}
                   type="button"
                   role="menuitem"
-                  data-testid={`open-drawer-${slot}`}
-                  title={drawerSlotLabels[slot]}
-                  aria-label={drawerSlotLabels[slot]}
-                  className="flex items-center gap-2 border border-surface-600 bg-surface-900 px-2 py-1 text-xs font-bold uppercase tracking-wider whitespace-nowrap text-text-secondary hover:border-accent hover:text-accent radius-sm"
-                  onClick={() => handleSelectDrawerSlot(slot)}
-                >
-                  {drawerSlotIcon(slot)}
-                  {drawerSlotLabels[slot]}
-                </button>
-              ))}
+                  data-testid={`close-drawer-${launcher.slot}`}
+                  className="border border-surface-600 bg-surface-900 px-2 py-1 text-xs whitespace-nowrap text-text-muted hover:text-error radius-sm"
+                  onClick={() => { closeDrawerMenu(); void drawerSetOpen(launcher.slot, false) }}
+                >{label}</button>
+              })}
               <button
                 type="button"
                 role="menuitem"
@@ -800,19 +893,19 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
               >
                 {t('drawer.launchers.closeAll', 'Close all')}
               </button>
-            </nav>
+            </nav>, document.body
           )}
         </div>
 
         <button
           onClick={onSettingsClick}
           className="nav-item hover:text-text-primary group"
-          title={collapsed ? '设置' : undefined}
-          aria-label="设置"
+          title={isCollapsed ? t('common.settings') : undefined}
+          aria-label={t('common.settings')}
           data-testid="sidebar-settings-button"
         >
           <GearIcon size={18} className="group-hover:animate-gear-spin flex-shrink-0" style={{ animationDuration: '2s' }} />
-          {!collapsed && <span className="font-medium truncate whitespace-nowrap min-w-0 flex-1 text-left">设置</span>}
+          {!isCollapsed && <span className="font-medium truncate whitespace-nowrap min-w-0 flex-1 text-left">{t('common.settings')}</span>}
         </button>
       </div>
 
@@ -820,7 +913,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       <ContextMenu
         items={groupContextMenu ? [
           {
-            label: '重命名分组',
+            label: t('sidebar.renameGroup'),
             icon: <GroupIcon size={16} />,
             onClick: () => {
               const g = groupContextMenu.group
@@ -830,7 +923,7 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
           },
           { label: '', onClick: () => {}, divider: true },
           {
-            label: '删除分组',
+            label: t('sidebar.deleteGroup'),
             icon: <TrashIcon size={16} />,
             danger: true,
             onClick: () => handleRequestDeleteGroup(groupContextMenu.group)
@@ -843,15 +936,17 @@ export function Sidebar({ onSettingsClick, onTopologyClick }: SidebarProps) {
       {/* Delete confirmation */}
       <ConfirmDialog
         isOpen={groupDeleteConfirm !== null}
-        title="删除分组"
+        title={t('sidebar.deleteGroup')}
         message={(() => {
           if (!groupDeleteConfirm) return ''
           const count = projects.filter(p => p.group === groupDeleteConfirm).length
           return count > 0
-            ? `删除分组 "${groupDeleteConfirm}" 将解除其中 ${count} 个项目的归属（不会删除项目本身）。确认？`
-            : `确定删除分组 "${groupDeleteConfirm}" 吗？`
+            ? t('sidebar.deleteGroupWithProjects')
+                .replace('{{group}}', groupDeleteConfirm)
+                .replace('{{count}}', String(count))
+            : t('sidebar.deleteGroupConfirm').replace('{{group}}', groupDeleteConfirm)
         })()}
-        confirmText="删除"
+        confirmText={t('common.delete')}
         variant="danger"
         onConfirm={handleConfirmDeleteGroup}
         onCancel={() => setGroupDeleteConfirm(null)}

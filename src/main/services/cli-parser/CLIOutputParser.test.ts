@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { CLIOutputParser } from './CLIOutputParser'
 
 describe('CLIOutputParser', () => {
@@ -38,6 +38,50 @@ describe('CLIOutputParser', () => {
     expect(events[0].progress).toBe(0.5)
     expect(events[0].phase).toBe('validating')
     expect(parser.getProgress('codex-1')?.source).toBe('cli-real')
+  })
+
+  it('publishes only validated step counts from redacted line progress', () => {
+    const privateLine = 'Step 2/4 running a private check'
+    const input = {
+      tool: 'gemini', strategy: 'line', instanceId: 'gemini-managed',
+      chunk: `${privateLine}\nStep 1/0 running a different private check`,
+    } as const
+    const raw = new CLIOutputParser().parseChunk(input)
+    expect(raw[0]).toMatchObject({
+      line: privateLine,
+      payload: { step: 2, total: 4, kind: expect.any(String), ruleVersion: expect.any(Number) },
+    })
+
+    const parser = new CLIOutputParser()
+    const subscriber = vi.fn()
+    parser.subscribe(subscriber)
+    const events = parser.parseChunk({ ...input, exposeLine: false })
+
+    expect(events.map(({ line, payload }) => ({ line, payload }))).toEqual([
+      { line: '[managed-terminal:validating]', payload: { step: 2, total: 4 } },
+      { line: '[managed-terminal:validating]', payload: undefined },
+    ])
+    expect(parser.listEvents()).toEqual(events)
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith(events)
+    expect(parser.getProgress(input.instanceId)?.message).toBe('[managed-terminal:validating]')
+  })
+
+  it('parses a read-screen snapshot without publishing or mutating live stream history', () => {
+    const parser = new CLIOutputParser()
+    const subscriber = vi.fn()
+    parser.subscribe(subscriber)
+
+    const events = parser.parseSnapshot({
+      tool: 'codex',
+      instanceId: 'codex-screen-snapshot',
+      strategy: 'line',
+      chunk: 'Step 2/4 running typecheck'
+    })
+
+    expect(events[0]).toMatchObject({ progress: 0.5, phase: 'validating' })
+    expect(subscriber).not.toHaveBeenCalled()
+    expect(parser.listSessions()).toEqual([])
+    expect(parser.listEvents()).toEqual([])
   })
 
   it('parses SSE data frames through the structured parser path', () => {

@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, fireEvent, screen, within, cleanup } from '@testing-library/react'
 import { act } from 'react'
+import { I18nextProvider } from 'react-i18next'
 import type { Project } from '@shared/types'
+import i18n from '../../i18n'
 import { ProjectCard } from './ProjectCard'
 
 const baseProject: Project = {
@@ -33,8 +35,17 @@ function makeProps(overrides: Partial<Parameters<typeof ProjectCard>[0]> = {}) {
   }
 }
 
+function renderCard(props: Parameters<typeof ProjectCard>[0]) {
+  return render(
+    <I18nextProvider i18n={i18n}>
+      <ProjectCard {...props} />
+    </I18nextProvider>
+  )
+}
+
 describe('ProjectCard split-button 打开按钮契约', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN')
     cleanup()
     if (window.devhub?.projects) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -45,7 +56,7 @@ describe('ProjectCard split-button 打开按钮契约', () => {
   it('渲染包含 data-testid="project-open-button" 主按钮', async () => {
     const props = makeProps()
     await act(async () => {
-      render(<ProjectCard {...props} />)
+      renderCard(props)
     })
 
     const mainBtn = screen.getByTestId('project-open-button')
@@ -56,7 +67,7 @@ describe('ProjectCard split-button 打开按钮契约', () => {
   it('渲染包含 data-testid="project-open-chevron" 的 chevron 按钮', async () => {
     const props = makeProps()
     await act(async () => {
-      render(<ProjectCard {...props} />)
+      renderCard(props)
     })
 
     const chevron = screen.getByTestId('project-open-chevron')
@@ -64,11 +75,30 @@ describe('ProjectCard split-button 打开按钮契约', () => {
     expect(chevron.tagName).toBe('BUTTON')
   })
 
+  it('keeps Enter and Space available to the nested project-details button', async () => {
+    const onSelect = vi.fn()
+    const onShowDetail = vi.fn()
+    await act(async () => {
+      renderCard(makeProps({ onSelect, onShowDetail }))
+    })
+
+    const details = screen.getByTitle('项目详情')
+    for (const key of ['Enter', ' ']) {
+      expect(fireEvent.keyDown(details, { key })).toBe(true)
+    }
+    expect(onSelect).not.toHaveBeenCalled()
+    fireEvent.click(details)
+    expect(onShowDetail).toHaveBeenCalledOnce()
+
+    fireEvent.keyDown(screen.getByTestId('project-card'), { key: 'Enter' })
+    expect(onSelect).toHaveBeenCalledOnce()
+  })
+
   it('点击主按钮直接调用 onOpenFolder 且不弹出菜单', async () => {
     const onOpenFolder = vi.fn()
     const props = makeProps({ onOpenFolder })
     await act(async () => {
-      render(<ProjectCard {...props} />)
+      renderCard(props)
     })
 
     expect(within(document.body).queryByTestId('context-menu-portal')).toBeNull()
@@ -84,7 +114,7 @@ describe('ProjectCard split-button 打开按钮契约', () => {
   it('点击 chevron 弹出菜单且包含 5 个 open target 项', async () => {
     const props = makeProps()
     await act(async () => {
-      render(<ProjectCard {...props} />)
+      renderCard(props)
     })
 
     await act(async () => {
@@ -99,5 +129,64 @@ describe('ProjectCard split-button 打开按钮契约', () => {
     expect(text).toContain('资源管理器')
     expect(text).toContain('终端')
     expect(text).toContain('复制路径')
+  })
+
+  it('鼠标悬浮或键盘聚焦不改变虚拟列表滚动位置或卡片最小宽度', async () => {
+    await act(async () => {
+      renderCard(makeProps())
+    })
+
+    const card = screen.getByTestId('project-card')
+    const scrollIntoView = vi.fn()
+    Object.defineProperty(card, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoView
+    })
+
+    fireEvent.mouseEnter(card)
+    fireEvent.focus(card)
+
+    expect(scrollIntoView).not.toHaveBeenCalled()
+    expect(card.style.minWidth).toBe('')
+  })
+
+  it('按真实 projectType 显示 registry 技术图标，并为 unknown 使用稳定 fallback', async () => {
+    const { rerender } = renderCard(makeProps())
+
+    expect(await screen.findByTestId('project-type-icon')).toHaveAttribute(
+      'data-icon-token',
+      'brand:Npm'
+    )
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <ProjectCard {...makeProps({ project: { ...baseProject, projectType: 'unknown' } })} />
+      </I18nextProvider>
+    )
+
+    expect(screen.getByTestId('project-type-icon')).toHaveAttribute(
+      'data-icon-token',
+      'lucide:Folder'
+    )
+  })
+
+  it('shares one periodic Git refresh timer across project cards', async () => {
+    vi.useFakeTimers()
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+    try {
+      const first = renderCard(makeProps())
+      const second = renderCard(makeProps({ project: { ...baseProject, id: 'split-2', path: 'D:/Projects/split-button-2' } }))
+      await act(async () => { await Promise.resolve() })
+
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
+      expect(window.devhub.projects.getGitInfo).toHaveBeenCalledTimes(4)
+
+      first.unmount()
+      second.unmount()
+    } finally {
+      setIntervalSpy.mockRestore()
+      vi.useRealTimers()
+    }
   })
 })

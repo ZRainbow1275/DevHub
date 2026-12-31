@@ -1,48 +1,50 @@
-import type { CSSProperties } from 'react'
-import type { DrawerSlot as DrawerSlotName } from '@shared/schemas/r8-runtime'
+import { useCallback, type CSSProperties } from 'react'
 import { useDrawer } from '../../hooks/useDrawer'
-import { DRAWER_LIMITS } from './drawer-model'
+import { BUILTIN_DRAWER_CONTENTS, DRAWER_LIMITS, type ActiveDrawerSlot, type DrawerPresentation } from './drawer-model'
 import { DrawerContentRegistry } from './DrawerContentRegistry'
 import { DrawerHeader } from './DrawerHeader'
 import { DrawerResizeHandle } from './DrawerResizeHandle'
+import { useDrawerStore } from '../../stores/drawerStore'
 
 interface DrawerSlotProps {
-  slot: DrawerSlotName
+  slot: ActiveDrawerSlot
+  presentation?: DrawerPresentation
 }
 
-function getSlotStyle(slot: DrawerSlotName, size: number, zIndex: number): CSSProperties {
+function getSlotStyle(slot: ActiveDrawerSlot, size: number, zIndex: number): CSSProperties {
   if (slot === 'top') return { height: size, zIndex }
   if (slot === 'right') return { width: size, zIndex }
   if (slot === 'bottom') return { height: size, zIndex }
-  if (slot === 'statusbar') return { height: size, zIndex }
-  // floating: clamp to the viewport so a wide saved size cannot push the panel
-  // off-screen, and use rem-based floors so it scales with root font-size on zoom.
-  return {
-    width: `min(${size}px, calc(100vw - 2rem))`,
-    maxHeight: 'calc(100vh - 5rem)',
-    minHeight: 'min(15rem, 60vh)',
-    zIndex
-  }
+  return { height: size, zIndex }
 }
 
-function getSlotClassName(slot: DrawerSlotName): string {
+function getSlotClassName(slot: ActiveDrawerSlot): string {
   if (slot === 'top') return 'absolute left-0 right-0 top-0 border-b border-surface-700'
   if (slot === 'right') return 'absolute right-0 top-0 bottom-0 border-l border-surface-700'
   if (slot === 'bottom') return 'absolute left-0 right-0 bottom-0 border-t border-surface-700'
-  if (slot === 'statusbar') return 'absolute left-0 right-0 bottom-0 border-t border-surface-700'
-  return 'absolute right-4 top-14 max-w-[calc(100vw-2rem)] max-h-[calc(100vh-5rem)] border border-surface-700 shadow-2xl'
+  return 'absolute left-0 right-0 bottom-0 border-t border-surface-700'
 }
 
 // Direction-aware padding leaves room for the DrawerResizeHandle so the last line
 // of content is not clipped behind the handle's hover background.
-function getScrollPadding(slot: DrawerSlotName): string {
-  if (slot === 'right') return 'flex-1 overflow-y-auto p-3 pl-5'
-  if (slot === 'bottom' || slot === 'statusbar') return 'flex-1 overflow-y-auto p-3 pt-5'
-  return 'flex-1 overflow-y-auto p-3 pb-5'
+function getContentClassName(slot: ActiveDrawerSlot, contentId: string | null): string {
+  if (contentId === BUILTIN_DRAWER_CONTENTS.BOTTOM_TERMINAL) {
+    if (slot === 'bottom') return 'min-h-0 flex-1 overflow-hidden pt-2'
+  }
+  if (slot === 'right') return 'min-h-0 flex-1 overflow-y-auto p-3 pl-5'
+  if (slot === 'bottom') return 'min-h-0 flex-1 overflow-y-auto p-3 pt-5'
+  if (slot === 'statusbar') return 'min-h-0 flex-1 overflow-hidden px-2'
+  return 'min-h-0 flex-1 overflow-y-auto p-3 pb-5'
 }
 
-export function DrawerSlot({ slot }: DrawerSlotProps) {
+export function DrawerSlot({ slot, presentation }: DrawerSlotProps) {
   const { state } = useDrawer(slot)
+  const pending = useDrawerStore(store => store.handoff)
+  const handoff = pending?.handoffState.kind === 'drawer' && pending.handoffState.state.slot === slot
+    && pending.handoffState.state.contentId === state.contentId ? pending : null
+  const onReady = useCallback(() => {
+    if (handoff && useDrawerStore.getState().handoff === handoff) useDrawerStore.setState({ handoffReady: true })
+  }, [handoff])
   if (!state.open) return null
 
   // Floor against the per-slot minimum (drawer-model DRAWER_LIMITS) so a bad
@@ -50,22 +52,31 @@ export function DrawerSlot({ slot }: DrawerSlotProps) {
   // unrecoverable state, while thin slots (statusbar/top) keep their design size.
   const limits = DRAWER_LIMITS[slot]
   const rawSize = state.size ?? state.width ?? state.height ?? limits.defaultSize
-  const size = Math.max(limits.min, rawSize)
-  const zIndex = state.zIndex ?? (slot === 'floating' ? 4000 : slot === 'statusbar' ? 1500 : 2000)
+  const size = presentation?.size ?? Math.max(limits.min, rawSize)
+  const zIndex = state.zIndex ?? limits.zIndex
 
   return (
     <aside
       data-testid={`drawer-${slot}`}
       data-r8b-drawer-slot={slot}
       data-r8b-drawer-z-index={zIndex}
+      data-r8b-drawer-chrome={slot === 'statusbar' ? 'compact' : 'standard'}
+      data-drawer-presentation={presentation?.mode ?? 'docked'}
+      aria-hidden={presentation?.interactive === false ? true : undefined}
+      {...(presentation?.interactive === false ? { inert: '' } : {})}
       className={`${getSlotClassName(slot)} flex flex-col overflow-hidden bg-surface-900 text-text-primary radius-sm`}
-      style={getSlotStyle(slot, size, zIndex)}
+      style={{
+        ...getSlotStyle(slot, size, presentation?.zIndex ?? zIndex),
+        top: presentation?.top,
+        bottom: presentation?.bottom,
+        visibility: presentation?.interactive === false && presentation.mode === 'overlay' ? 'hidden' : undefined
+      }}
     >
-      <DrawerHeader slot={slot} />
-      <div className={getScrollPadding(slot)}>
-        <DrawerContentRegistry slot={slot} contentId={state.contentId} />
+      {slot !== 'statusbar' && <DrawerHeader slot={slot} />}
+      <div className={getContentClassName(slot, state.contentId)} data-testid={`drawer-${slot}-content`}>
+        <DrawerContentRegistry slot={slot} contentId={state.contentId} handoffState={handoff?.handoffState} onReady={handoff ? onReady : undefined} />
       </div>
-      <DrawerResizeHandle slot={slot} />
+      <DrawerResizeHandle slot={slot} displayedSize={size} />
     </aside>
   )
 }

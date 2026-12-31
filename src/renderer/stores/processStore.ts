@@ -1,9 +1,50 @@
 import { create } from 'zustand'
 import { ProcessInfo, ProcessGroup, SortConfig, SortColumn, ProcessStatusType, ProcessType } from '@shared/types-extended'
+import type { PopoutTarget } from '@shared/schemas/r8-runtime'
+
+type ProcessTarget = Extract<PopoutTarget, { kind: 'process' }>
+
+export type ProcessDetailNavigation = {
+  target: ProcessTarget
+  selectionRevision: number
+  tab: 'overview' | 'relations' | 'relation-view'
+}
 
 interface ProcessParentFields {
   ppid?: unknown
   parentPid?: unknown
+}
+
+// source: 02-spec §3.1/§3.4 — the additive deep/rate field subset merged into base rows by PID via
+// mergeDeepFields. Only optional deep/rate fields; base identity/metric fields are never overwritten.
+export type ProcessDeepFields = Pick<
+  ProcessInfo,
+  | 'threadCount'
+  | 'handleCount'
+  | 'priority'
+  | 'userName'
+  | 'startTimeReal'
+  | 'diskReadRate'
+  | 'diskWriteRate'
+  | 'netRate'
+  | 'gpuPercent'
+  | 'isSuspended'
+  | 'elevatedFieldsAvailable'
+>
+
+// Merge only DEFINED deep/rate fields onto a base row. An undefined field never clobbers an existing
+// value (so a row keeps its last-known deep value between polls) and never fabricates a value.
+function mergeDeepFieldsIntoProcess(base: ProcessInfo, deep: ProcessDeepFields): ProcessInfo {
+  const merged: ProcessInfo = { ...base }
+  let changed = false
+  for (const key of Object.keys(deep) as Array<keyof ProcessDeepFields>) {
+    const value = deep[key]
+    if (value !== undefined && merged[key] !== value) {
+      ;(merged as Record<keyof ProcessDeepFields, unknown>)[key] = value
+      changed = true
+    }
+  }
+  return changed ? merged : base
 }
 
 interface ProcessIndexes {
@@ -20,6 +61,10 @@ interface ProcessState {
   isScanning: boolean
   lastScanTime: Date | null
   selectedPid: number | null
+  selectedProcessTarget: ProcessTarget | null
+  selectedProcessSnapshot: ProcessInfo | null
+  selectionRevision: number
+  detailNavigation: ProcessDetailNavigation | null
 
   // Sort state (multi-level, max 3)
   sortConfigs: SortConfig[]
@@ -35,7 +80,13 @@ interface ProcessState {
   setZombies: (zombies: ProcessInfo[]) => void
   setScanning: (scanning: boolean) => void
   selectProcess: (pid: number | null) => void
-  removeProcess: (pid: number) => void
+  applySelectionSnapshot: (target: ProcessTarget, revision: number) => boolean
+  navigateToDetail: (process: ProcessInfo, tab: ProcessDetailNavigation['tab'], expectedRevision: number) => boolean
+  clearDetailNavigation: (intent: ProcessDetailNavigation) => void
+  removeProcess: (pid: number, processStartedAt?: number) => void
+  // source: 02-spec §3.4/§5.4 — additive merge of deep/rate fields by PID. Does NOT replace the base
+  // scan path: only PIDs present in `byPid` AND in the current store are patched, base fields stay.
+  mergeDeepFields: (byPid: Map<number, ProcessDeepFields>) => void
 
   // Sort/Filter Actions
   toggleSort: (column: SortColumn, append: boolean) => void
@@ -95,9 +146,52 @@ function compareProcesses(a: ProcessInfo, b: ProcessInfo, config: SortConfig): n
       return dir * ((STATUS_PRIORITY[a.status] || 0) - (STATUS_PRIORITY[b.status] || 0))
     case 'type':
       return dir * ((TYPE_PRIORITY[a.type] || 0) - (TYPE_PRIORITY[b.type] || 0))
+    // source: 02-spec §3.4 — new deep-field / metric sort columns. Missing values sink to the bottom
+    // (UI shows "unavailable", not 0) regardless of sort direction.
+    case 'threads':
+      return compareOptionalNumber(a.threadCount, b.threadCount, dir)
+    case 'handles':
+      return compareOptionalNumber(a.handleCount, b.handleCount, dir)
+    case 'priority':
+      return compareOptionalNumber(a.priority, b.priority, dir)
+    case 'user':
+      return compareOptionalString(a.userName, b.userName, dir)
+    case 'startTimeReal':
+      return compareOptionalNumber(a.startTimeReal, b.startTimeReal, dir)
+    case 'disk':
+      return compareOptionalNumber(diskRateOf(a), diskRateOf(b), dir)
+    case 'network':
+      return compareOptionalNumber(a.netRate, b.netRate, dir)
+    case 'gpu':
+      return compareOptionalNumber(a.gpuPercent, b.gpuPercent, dir)
     default:
       return 0
   }
+}
+
+// Combined disk rate (read + write) for sort; undefined when neither is available.
+function diskRateOf(p: ProcessInfo): number | undefined {
+  if (p.diskReadRate === undefined && p.diskWriteRate === undefined) return undefined
+  return (p.diskReadRate ?? 0) + (p.diskWriteRate ?? 0)
+}
+
+// Missing values always sort last (sink to bottom) irrespective of direction.
+function compareOptionalNumber(a: number | undefined, b: number | undefined, dir: number): number {
+  const aMissing = a === undefined
+  const bMissing = b === undefined
+  if (aMissing && bMissing) return 0
+  if (aMissing) return 1
+  if (bMissing) return -1
+  return dir * (a - b)
+}
+
+function compareOptionalString(a: string | undefined, b: string | undefined, dir: number): number {
+  const aMissing = a === undefined || a.length === 0
+  const bMissing = b === undefined || b.length === 0
+  if (aMissing && bMissing) return 0
+  if (aMissing) return 1
+  if (bMissing) return -1
+  return dir * a!.localeCompare(b!)
 }
 
 function matchesSearch(process: ProcessInfo, query: string): boolean {
@@ -167,35 +261,136 @@ export const useProcessStore = create<ProcessState>((set, get) => ({
   isScanning: false,
   lastScanTime: null,
   selectedPid: null,
+  selectedProcessTarget: null,
+  selectedProcessSnapshot: null,
+  selectionRevision: 0,
+  detailNavigation: null,
   sortConfigs: [{ column: 'cpu' as SortColumn, direction: 'desc' as const }],
   searchQuery: '',
   statusFilters: new Set<ProcessStatusType>(),
   typeFilters: new Set<ProcessType>(),
 
   setProcesses: (processes) =>
-    set({
-      ...buildProcessIndexes(processes),
-      processes,
-      lastScanTime: new Date()
+    set((state) => {
+      if (state.processes === processes) return state
+      const selectedProcessSnapshot = state.selectedProcessTarget
+        ? processes.find(process =>
+            process.pid === state.selectedProcessTarget?.pid
+            && process.startTimeReal === state.selectedProcessTarget?.processStartedAt
+          ) ?? state.selectedProcessSnapshot
+        : state.selectedProcessSnapshot
+      const detailNavigation = state.detailNavigation && processes.some(process =>
+        process.pid === state.detailNavigation?.target.pid
+        && process.startTimeReal === state.detailNavigation.target.processStartedAt
+      ) ? state.detailNavigation : null
+      return {
+        ...buildProcessIndexes(processes),
+        processes,
+        lastScanTime: new Date(),
+        selectedProcessSnapshot,
+        detailNavigation,
+        selectionRevision: state.selectionRevision + (state.detailNavigation && !detailNavigation ? 1 : 0)
+      }
     }),
 
-  setGroups: (groups) => set({ groups }),
+  setGroups: (groups) => set((state) => state.groups === groups ? state : { groups }),
 
   setZombies: (zombies) => set({ zombies }),
 
   setScanning: (isScanning) => set({ isScanning }),
 
-  selectProcess: (selectedPid) => set({ selectedPid }),
+  selectProcess: (selectedPid) => set((state) => {
+    if (selectedPid === null) {
+      return { selectedPid: null, selectedProcessTarget: null, selectedProcessSnapshot: null, selectionRevision: state.selectionRevision + 1, detailNavigation: null }
+    }
+    const selectedProcessSnapshot = state.processByPid.get(selectedPid) ?? null
+    const processStartedAt = selectedProcessSnapshot?.startTimeReal
+    const selectedProcessTarget = Number.isSafeInteger(processStartedAt) && Number(processStartedAt) > 0
+      ? { kind: 'process' as const, pid: selectedPid, processStartedAt: Number(processStartedAt) }
+      : null
+    return { selectedPid, selectedProcessTarget, selectedProcessSnapshot, selectionRevision: state.selectionRevision + 1, detailNavigation: null }
+  }),
 
-  removeProcess: (pid) =>
+  applySelectionSnapshot: (target, selectionRevision) => {
+    const current = get()
+    const sameTarget = current.selectedProcessTarget?.pid === target.pid
+      && current.selectedProcessTarget.processStartedAt === target.processStartedAt
+    if (current.selectionRevision > selectionRevision || (current.selectionRevision === selectionRevision && !sameTarget)) return false
+    if (current.selectionRevision === selectionRevision && sameTarget) return true
+    const row = current.processByPid.get(target.pid)
+    const selectedProcessSnapshot = row?.startTimeReal === target.processStartedAt ? row
+      : sameTarget ? current.selectedProcessSnapshot : null
+    set({ selectedPid: target.pid, selectedProcessTarget: target, selectedProcessSnapshot, selectionRevision, detailNavigation: null })
+    return true
+  },
+
+  navigateToDetail: (process, tab, expectedRevision) => {
+    const current = get()
+    const processStartedAt = process.startTimeReal
+    const row = current.processByPid.get(process.pid)
+    if (
+      current.selectionRevision !== expectedRevision
+      || !Number.isSafeInteger(process.pid) || process.pid <= 0
+      || !Number.isSafeInteger(processStartedAt) || Number(processStartedAt) <= 0
+      || (row && row.startTimeReal !== processStartedAt)
+    ) return false
+    const target: ProcessTarget = { kind: 'process', pid: process.pid, processStartedAt: Number(processStartedAt) }
+    const selectionRevision = current.selectionRevision + 1
+    set({
+      selectedPid: process.pid, selectedProcessTarget: target, selectedProcessSnapshot: row ?? process, selectionRevision,
+      detailNavigation: { target, selectionRevision, tab }
+    })
+    return true
+  },
+
+  clearDetailNavigation: (intent) => set(state => state.detailNavigation === intent
+    ? { detailNavigation: null, selectionRevision: state.selectionRevision + 1 } : state),
+
+  removeProcess: (pid, processStartedAt) =>
     set((state) => {
+      const current = state.processByPid.get(pid)
+      if (processStartedAt !== undefined && current?.startTimeReal !== processStartedAt) return state
       const processes = state.processes.filter((p) => p.pid !== pid)
+      const clearsSelection = state.selectedPid === pid
       return {
         ...buildProcessIndexes(processes),
         processes,
         zombies: state.zombies.filter((p) => p.pid !== pid),
-        selectedPid: state.selectedPid === pid ? null : state.selectedPid
+        selectedPid: clearsSelection ? null : state.selectedPid,
+        selectedProcessTarget: clearsSelection ? null : state.selectedProcessTarget,
+        selectedProcessSnapshot: clearsSelection ? null : state.selectedProcessSnapshot,
+        selectionRevision: state.selectionRevision + (clearsSelection ? 1 : 0),
+        detailNavigation: clearsSelection ? null : state.detailNavigation
       }
+    }),
+
+  // source: 02-spec §3.4/§5.4 — additive deep/rate merge for the visible/virtualized rows. Patches
+  // only matching PIDs; base scan fields are preserved. No-op when nothing actually changes (keeps
+  // the reference stable so the virtualized list does not re-render needlessly).
+  mergeDeepFields: (byPid) =>
+    set((state) => {
+      if (byPid.size === 0) return state
+      let mutated = false
+      const processes = state.processes.map((process) => {
+        const deep = byPid.get(process.pid)
+        if (
+          !deep
+          || process.startTimeReal === undefined
+          || deep.startTimeReal === undefined
+          || process.startTimeReal !== deep.startTimeReal
+        ) return process
+        const merged = mergeDeepFieldsIntoProcess(process, deep)
+        if (merged !== process) mutated = true
+        return merged
+      })
+      if (!mutated) return state
+      const selectedProcessSnapshot = state.selectedProcessTarget
+        ? processes.find(process =>
+            process.pid === state.selectedProcessTarget?.pid
+            && process.startTimeReal === state.selectedProcessTarget?.processStartedAt
+          ) ?? state.selectedProcessSnapshot
+        : state.selectedProcessSnapshot
+      return { ...buildProcessIndexes(processes), processes, selectedProcessSnapshot }
     }),
 
   // Sort: click toggles asc/desc/clear. Shift+click appends (max 3 levels).

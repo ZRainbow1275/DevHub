@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import type { PortInfo } from '@shared/types-extended'
 import type { BlocklistEntry, SecurityTierClassification } from '@shared/port-security'
 import { classifyPortSecurity, isPortBlocklisted } from '@shared/port-security'
+import { useT } from '../../../hooks/useT'
 import { AlertIcon, CloseIcon, GlobeIcon } from '../../icons'
 import { SecurityTierBadge } from './SecurityTierBadge'
 
@@ -26,6 +27,7 @@ function classifyPorts(ports: readonly PortInfo[], blocklistEntries: readonly Bl
 }
 
 export function PublicPortBanner({ ports, blocklistEntries, onReview }: PublicPortBannerProps) {
+  const { t } = useT()
   const [dismissedKey, setDismissedKey] = useState<string | null>(null)
   const summary = useMemo(() => {
     const classifications = classifyPorts(ports, blocklistEntries)
@@ -48,18 +50,18 @@ export function PublicPortBanner({ ports, blocklistEntries, onReview }: PublicPo
           {summary.suspicious.length > 0 ? <AlertIcon size={16} /> : <GlobeIcon size={16} />}
         </div>
         <div className="min-w-0">
-          <div className="font-bold text-warning">检测到公网可达或可疑监听端口</div>
+          <div className="font-bold text-warning">{t('monitor.port.publicBanner.title')}</div>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-text-secondary">
             {summary.wan.length > 0 && (
               <span className="inline-flex items-center gap-1">
                 <SecurityTierBadge tier="WAN-Capable" showLabel={false} />
-                公网可达 {summary.wan.length} 个
+                {t('monitor.port.publicBanner.wanCount').replace('{{count}}', String(summary.wan.length))}
               </span>
             )}
             {summary.suspicious.length > 0 && (
               <span className="inline-flex items-center gap-1">
                 <SecurityTierBadge tier="Suspicious" showLabel={false} />
-                可疑端口 {summary.suspicious.length} 个
+                {t('monitor.port.publicBanner.suspiciousCount').replace('{{count}}', String(summary.suspicious.length))}
               </span>
             )}
           </div>
@@ -72,12 +74,12 @@ export function PublicPortBanner({ ports, blocklistEntries, onReview }: PublicPo
             onClick={onReview}
             className="btn-secondary px-3 py-1.5 text-xs"
           >
-            查看端口
+            {t('monitor.port.publicBanner.review')}
           </button>
         )}
         <button
           type="button"
-          aria-label="关闭端口安全提示"
+          aria-label={t('monitor.port.publicBanner.close')}
           onClick={() => setDismissedKey(summary.key)}
           className="btn-icon-sm text-text-muted hover:text-text-primary"
         >

@@ -18,6 +18,7 @@ import type {
 import type { ScannerBackpressureRow } from '@shared/observability'
 import type { PortInfo } from '@shared/types-extended'
 import { BroadcastBatcher } from '../ipc/BroadcastBatcher'
+import type { ProcessScanRetryCommit } from './ProcessScanModeCoordinator'
 
 // ============ Scanner Intervals (ms) ============
 
@@ -25,7 +26,7 @@ const SCANNER_INTERVALS: Record<ScannerType, number> = {
   processes: 2000,
   ports: 5000,
   windows: 3000,
-  aiTasks: 1000
+  aiTasks: 2000
 }
 
 // ============ Retry Config ============
@@ -39,6 +40,16 @@ const RENDERER_ACK_TIMEOUT_MS = 10_000
 type ProgressCallback = (stage: string, percent: number, text: string) => void
 type ScannerEnvelopePayload = ScannerDiff<unknown> | ScannerDiff<unknown>[]
 type QueuedScannerEnvelope = IPCEnvelope<ScannerEnvelopePayload>
+
+export interface ScannerRetryOptions {
+  processScan?: ProcessScanRetryCommit
+}
+
+interface ScanHandoff {
+  markDrained: () => void
+  released: Promise<void>
+  release: () => void
+}
 
 interface ChannelAckState {
   consecutiveTimeouts: number
@@ -87,6 +98,11 @@ export class BackgroundScannerManager {
   private timers = new Map<ScannerType, NodeJS.Timeout>()
   private retryTimers = new Map<ScannerType, NodeJS.Timeout>()
   private scanningGuards = new Set<ScannerType>()
+  private backgroundScanQueue: Promise<void> = Promise.resolve()
+  private manualRetryInFlight = new Map<string, Promise<{ success: boolean; error?: string }>>()
+  private scansInFlight = 0
+  private scanRun: { ready: boolean } | null = null
+  private scanHandoff: ScanHandoff | null = null
   private cache: ScannerCache
   private cacheForwardingInitialized = false
   private isRunning = false
@@ -102,6 +118,9 @@ export class BackgroundScannerManager {
   private portScanner: PortScanner | null = null
   private windowManager: WindowManager | null = null
   private aiTaskTracker: AITaskTracker | null = null
+  private latestProcessInventory: ProcessInfo[] = []
+  private latestProcessInventoryAvailable = false
+  private latestProcessInventoryObservedAt = 0
 
   // Reference to main window for IPC push
   private getMainWindow: (() => BrowserWindow | null) | null = null
@@ -120,7 +139,11 @@ export class BackgroundScannerManager {
     windowManager?: WindowManager
     aiTaskTracker?: AITaskTracker
   }): void {
-    if (options.processScanner) this.processScanner = options.processScanner
+    if (options.processScanner) {
+      this.processScanner = options.processScanner
+      this.latestProcessInventoryAvailable = false
+      this.latestProcessInventoryObservedAt = 0
+    }
     if (options.portScanner) this.portScanner = options.portScanner
     if (options.windowManager) this.windowManager = options.windowManager
     if (options.aiTaskTracker) this.aiTaskTracker = options.aiTaskTracker
@@ -148,6 +171,8 @@ export class BackgroundScannerManager {
   async startAll(): Promise<void> {
     if (this.isRunning) return
     this.isRunning = true
+    const run = { ready: false }
+    this.scanRun = run
 
     // Wire cache events to IPC push
     this.setupCacheEventForwarding()
@@ -159,6 +184,7 @@ export class BackgroundScannerManager {
     if (processResult[0].status === 'rejected') {
       console.error('BackgroundScannerManager: process scan failed:', processResult[0].reason)
     }
+    if (this.scanRun !== run) return
     this.emitProgress('processes-done', 60, 'Scanning system processes... done')
 
     // Port scan (Stage 5)
@@ -167,20 +193,23 @@ export class BackgroundScannerManager {
     if (portResult[0].status === 'rejected') {
       console.error('BackgroundScannerManager: port scan failed:', portResult[0].reason)
     }
+    if (this.scanRun !== run) return
     this.emitProgress('ports-done', 75, 'Scanning ports... done')
 
-    // Window and AI scans (Stage 6)
+    // Window scan must hydrate the cache before AI identity reconciliation reads it.
     this.emitProgress('windows', 80, 'Scanning windows...')
-    const remaining = await Promise.allSettled([
-      this.startScanner('windows'),
-      this.startScanner('aiTasks')
-    ])
-    for (const result of remaining) {
-      if (result.status === 'rejected') {
-        console.error('BackgroundScannerManager: scan failed:', result.reason)
-      }
+    const windowResult = await Promise.allSettled([this.startScanner('windows')])
+    if (windowResult[0].status === 'rejected') {
+      console.error('BackgroundScannerManager: window scan failed:', windowResult[0].reason)
     }
+    if (this.scanRun !== run) return
     this.emitProgress('windows-done', 90, 'Scanning windows... done')
+
+    const aiResult = await Promise.allSettled([this.startScanner('aiTasks')])
+    if (aiResult[0].status === 'rejected') {
+      console.error('BackgroundScannerManager: AI task scan failed:', aiResult[0].reason)
+    }
+    run.ready = true
   }
 
   /**
@@ -188,6 +217,8 @@ export class BackgroundScannerManager {
    */
   async stopAll(): Promise<void> {
     this.isRunning = false
+    this.scanRun = null
+    this.scanHandoff?.release()
     this.timers.forEach((timer, type) => {
       clearInterval(timer)
       console.warn(`BackgroundScannerManager: stopped ${type} scanner`)
@@ -204,6 +235,8 @@ export class BackgroundScannerManager {
     this.channelAckStates.clear()
     this.channelSeqs.clear()
     this.cacheForwardingInitialized = false
+    this.latestProcessInventory = []
+    this.latestProcessInventoryObservedAt = 0
     // Stop sub-scanner timers
     this.aiTaskTracker?.stopTracking()
     this.processScanner?.cleanup()
@@ -216,6 +249,38 @@ export class BackgroundScannerManager {
 
   isActive(): boolean {
     return this.isRunning
+  }
+
+  async holdDrainedScans(timeoutMs: number): Promise<(() => void) | null> {
+    if (!this.isRunning || !this.scanRun?.ready || this.scanHandoff ||
+        !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) return null
+
+    let finish!: (success: boolean) => void
+    const drained = new Promise<boolean>(resolve => { finish = resolve })
+    let resume!: () => void
+    const released = new Promise<void>(resolve => { resume = resolve })
+    const handoff: ScanHandoff = {
+      markDrained: () => finish(true),
+      released,
+      release: () => {
+        if (this.scanHandoff !== handoff) return
+        this.scanHandoff = null
+        finish(false)
+        resume()
+      }
+    }
+    this.scanHandoff = handoff
+    const deadline = performance.now() + timeoutMs
+    const timer = setTimeout(handoff.release, timeoutMs)
+    if (this.scansInFlight === 0) handoff.markDrained()
+
+    try {
+      if (await drained && this.scanHandoff === handoff && performance.now() < deadline) return handoff.release
+      handoff.release()
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   getChannelSeqSnapshot(): ScannerChannelSeqMap {
@@ -333,15 +398,21 @@ export class BackgroundScannerManager {
   // ---- Private: individual scanner lifecycle ----
 
   private async startScanner(type: ScannerType): Promise<void> {
+    const run = this.scanRun
+    const isCurrent = () => this.isRunning && this.scanRun === run
+    if (!isCurrent()) return
+
     // Mark scanning
     this.cache.setScanning(type, true)
 
     // First full scan
     try {
-      await this.runScan(type)
+      await this.queueForcedScan(type)
+      if (!isCurrent()) return
       // Reset retry count on success
       this.retryCounts.set(type, 0)
     } catch (err) {
+      if (!isCurrent()) return
       const msg = err instanceof Error ? err.message : String(err)
       console.error(`BackgroundScannerManager: first scan for ${type} failed:`, msg)
       this.cache.setError(type, msg)
@@ -349,22 +420,26 @@ export class BackgroundScannerManager {
       this.scheduleRetry(type)
     }
 
+    if (!isCurrent()) return
+
     // Set up interval with overlap guard
     const interval = SCANNER_INTERVALS[type]
     const timer = setInterval(async () => {
-      if (!this.isRunning) return
+      if (!isCurrent() || this.scanHandoff) return
+      if (this.retryTimers.has(type)) return
       if (this.scanningGuards.has(type)) return // prevent overlapping scans
       this.scanningGuards.add(type)
       try {
-        await this.runScan(type)
+        await this.queueBackgroundScan(type)
         // Reset retry count on successful scan
-        this.retryCounts.set(type, 0)
+        if (isCurrent()) this.retryCounts.set(type, 0)
       } catch (err) {
+        if (!isCurrent()) return
         const msg = err instanceof Error ? err.message : String(err)
         this.cache.setError(type, msg)
         this.scheduleRetry(type)
       } finally {
-        this.scanningGuards.delete(type)
+        if (isCurrent()) this.scanningGuards.delete(type)
       }
     }, interval)
 
@@ -375,45 +450,51 @@ export class BackgroundScannerManager {
    * Schedule a retry with exponential backoff for a failed scanner.
    */
   private scheduleRetry(type: ScannerType): void {
-    if (!this.isRunning) return
+    if (!this.isRunning || this.retryTimers.has(type)) return
+    const run = this.scanRun
+    const isCurrent = () => this.isRunning && this.scanRun === run
 
     const currentRetries = this.retryCounts.get(type) || 0
-    if (currentRetries >= MAX_RETRIES) {
-      console.error(`BackgroundScannerManager: ${type} scanner exhausted ${MAX_RETRIES} retries, giving up`)
+    const nextRetry = Math.min(currentRetries + 1, MAX_RETRIES)
+    const exhausted = currentRetries >= MAX_RETRIES
+    const delay = exhausted
+      ? MAX_RETRY_DELAY_MS
+      : Math.min(1000 * Math.pow(2, nextRetry), MAX_RETRY_DELAY_MS)
+    this.retryCounts.set(type, nextRetry)
+
+    if (currentRetries === MAX_RETRIES - 1) {
+      console.error(`BackgroundScannerManager: ${type} scanner exhausted ${MAX_RETRIES} retries; continuing health checks every ${MAX_RETRY_DELAY_MS}ms`)
       this.cache.setError(type, `Scanner failed after ${MAX_RETRIES} retries`)
-      // Stop the interval timer so it doesn't keep firing
-      const timer = this.timers.get(type)
-      if (timer) {
-        clearInterval(timer)
-        this.timers.delete(type)
-      }
-      // Emit to renderer so UI can show retry button
       const win = this.getMainWindow?.()
       if (win && !win.isDestroyed()) {
-        win.webContents.send('scanner:failed', { type, retries: currentRetries })
+        win.webContents.send('scanner:failed', { type, retries: MAX_RETRIES })
       }
-      return
     }
 
-    const nextRetry = currentRetries + 1
-    this.retryCounts.set(type, nextRetry)
-    const delay = Math.min(1000 * Math.pow(2, nextRetry), MAX_RETRY_DELAY_MS)
     console.warn(`BackgroundScannerManager: scheduling retry ${nextRetry}/${MAX_RETRIES} for ${type} in ${delay}ms`)
 
-    // Clear existing retry timer if any
-    const existingTimer = this.retryTimers.get(type)
-    if (existingTimer) clearTimeout(existingTimer)
-
     const retryTimer = setTimeout(async () => {
-      if (!this.isRunning) return
+      // Keep the due retry in its slot so periodic polling cannot replace it.
+      while (this.scanHandoff && this.retryTimers.get(type) === retryTimer) await this.scanHandoff.released
+      if (!isCurrent() || this.retryTimers.get(type) !== retryTimer) return
+      this.retryTimers.delete(type)
+      if (this.scanningGuards.has(type)) {
+        this.scheduleRetry(type)
+        return
+      }
+      this.scanningGuards.add(type)
       try {
-        await this.runScan(type)
+        await this.queueBackgroundScan(type)
+        if (!isCurrent()) return
         this.retryCounts.set(type, 0)
         console.warn(`BackgroundScannerManager: ${type} scanner recovered after retry ${nextRetry}`)
       } catch (err) {
+        if (!isCurrent()) return
         const msg = err instanceof Error ? err.message : String(err)
         this.cache.setError(type, msg)
         this.scheduleRetry(type)
+      } finally {
+        if (isCurrent()) this.scanningGuards.delete(type)
       }
     }, delay)
 
@@ -423,79 +504,224 @@ export class BackgroundScannerManager {
   /**
    * Manual retry for a specific scanner (called from renderer via IPC).
    */
-  async retryScanner(type: ScannerType): Promise<{ success: boolean; error?: string }> {
+  retryScanner(
+    type: ScannerType,
+    options?: ScannerRetryOptions
+  ): Promise<{ success: boolean; error?: string }> {
+    const processIntent = options?.processScan
+    const intentKey = processIntent
+      ? `${type}:${processIntent.inventoryMode}:${processIntent.scanRevision}`
+      : type
+    const existing = this.manualRetryInFlight.get(intentKey)
+    if (existing) return existing
+    if (this.scanHandoff) return Promise.resolve({ success: false, error: 'E_WORKBENCH_RESIDENT_HANDOFF' })
+
+    const request = this.trackScan(() => this.runManualRetry(type, options))
+    this.manualRetryInFlight.set(intentKey, request)
+    const clear = (): void => {
+      if (this.manualRetryInFlight.get(intentKey) === request) {
+        this.manualRetryInFlight.delete(intentKey)
+      }
+    }
+    void request.then(clear, clear)
+    return request
+  }
+
+  private async runManualRetry(
+    type: ScannerType,
+    options?: ScannerRetryOptions
+  ): Promise<{ success: boolean; error?: string }> {
+    const retryTimer = this.retryTimers.get(type)
+    if (retryTimer) clearTimeout(retryTimer)
+    this.retryTimers.delete(type)
     this.retryCounts.set(type, 0)
     this.cache.setScanning(type, true)
     try {
-      await this.runScan(type)
+      await this.queueForcedScan(type, options, true)
       return { success: true }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      if (msg === 'E_STALE_INTENT') {
+        this.cache.setScanning(type, false)
+        return { success: false, error: msg }
+      }
       this.cache.setError(type, msg)
+      this.scheduleRetry(type)
       return { success: false, error: msg }
     }
   }
 
-  private async runScan(type: ScannerType): Promise<void> {
+  private queueForcedScan(
+    type: ScannerType,
+    options?: ScannerRetryOptions,
+    propagateSoftFailure = false
+  ): Promise<void> {
+    return this.trackScan(() => {
+      // AI reconciliation consumes cached inventories and must not wait behind OS scans.
+      if (type === 'aiTasks') return this.runScan(type, options, propagateSoftFailure)
+      const queued = this.backgroundScanQueue.then(() => this.runScan(type, options, propagateSoftFailure))
+      this.backgroundScanQueue = queued.catch(() => undefined)
+      return queued
+    })
+  }
+
+  private queueBackgroundScan(type: ScannerType): Promise<void> {
+    if (!this.isRunning || this.scanHandoff) return Promise.resolve()
+    return this.queueForcedScan(type)
+  }
+
+  private trackScan<T>(start: () => Promise<T>): Promise<T> {
+    this.scansInFlight += 1
+    const work = start()
+    const settle = () => {
+      this.scansInFlight -= 1
+      if (this.scansInFlight === 0) this.scanHandoff?.markDrained()
+    }
+    void work.then(settle, settle)
+    return work
+  }
+
+  private async runScan(
+    type: ScannerType,
+    options?: ScannerRetryOptions,
+    propagateSoftFailure = false
+  ): Promise<void> {
     switch (type) {
       case 'processes':
-        await this.scanProcesses()
+        await this.scanProcesses(options?.processScan, propagateSoftFailure)
         break
       case 'ports':
-        await this.scanPorts()
+        await this.scanPorts(propagateSoftFailure)
         break
       case 'windows':
-        await this.scanWindows()
+        await this.scanWindows(propagateSoftFailure)
         break
       case 'aiTasks':
-        await this.scanAITasks()
+        await this.scanAITasks(propagateSoftFailure)
         break
     }
   }
 
-  private async scanProcesses(): Promise<void> {
-    if (!this.processScanner) return
-    const result = await this.processScanner.scan()
-    if (result.success && result.data) {
-      this.cache.updateProcesses(result.data)
-    } else if (result.error) {
-      this.cache.setError('processes', result.error)
+  private async scanProcesses(
+    explicitCommit?: ProcessScanRetryCommit,
+    propagateSoftFailure = false
+  ): Promise<void> {
+    if (!this.processScanner) {
+      if (propagateSoftFailure) throw new Error('E_NOT_READY')
+      return
     }
+    const stateAtStart = this.cache.getProcessScanState()
+    const inventoryMode = this.processScanner.getScanMode?.() ?? stateAtStart.effectiveMode
+    const commit: ProcessScanRetryCommit = explicitCommit ?? {
+      inventoryMode,
+      scanRevision: stateAtStart.revision,
+      shouldCommit: () => {
+        const current = this.cache.getProcessScanState()
+        return !current.pending
+          && current.revision === stateAtStart.revision
+          && current.scanRevision === stateAtStart.scanRevision
+          && current.effectiveMode === inventoryMode
+      }
+    }
+    const result = await this.processScanner.scan({
+      portSnapshot: this.cache.getPorts()
+    })
+    if (!result.success || !result.data) {
+      this.latestProcessInventoryAvailable = false
+      this.latestProcessInventoryObservedAt = 0
+      const error = result.error ?? 'E_SCAN_FAILED'
+      if (propagateSoftFailure) throw new Error(error)
+      this.cache.setError('processes', error)
+      return
+    }
+    if (!commit.shouldCommit()) {
+      // A manual process:scan is an explicit renderer request.  Do not report
+      // success when a mode transition (or newer cross-window revision) made
+      // the result unsafe to publish; the caller must retry from the central
+      // cache snapshot instead of committing unversioned rows.
+      if (explicitCommit || propagateSoftFailure) throw new Error('E_STALE_INTENT')
+      return
+    }
+
+    // The complete backend lineage and visible rows are committed together. A
+    // lineage read failure must preserve the previous trusted renderer snapshot.
+    let inventory: ProcessInfo[]
+    try {
+      inventory = await this.processScanner.getInventorySnapshot()
+    } catch (error) {
+      this.latestProcessInventoryAvailable = false
+      this.latestProcessInventoryObservedAt = 0
+      if (propagateSoftFailure) throw error
+      this.cache.setError('processes', error instanceof Error ? error.message : 'process inventory unavailable')
+      return
+    }
+    if (!commit.shouldCommit()) {
+      if (explicitCommit || propagateSoftFailure) throw new Error('E_STALE_INTENT')
+      return
+    }
+
+    this.latestProcessInventory = inventory
+    this.latestProcessInventoryAvailable = true
+    this.latestProcessInventoryObservedAt = this.processScanner
+      .getRawProcessEnumerationSnapshot?.()
+      ?.capturedAt ?? 0
+    this.cache.updateProcesses(result.data, commit, inventory)
   }
 
-  private async scanPorts(): Promise<void> {
-    if (!this.portScanner) return
+  private async scanPorts(propagateSoftFailure = false): Promise<void> {
+    if (!this.portScanner) {
+      if (propagateSoftFailure) throw new Error('E_NOT_READY')
+      return
+    }
     const ports = await this.portScanner.scanAll()
     this.cache.updatePorts(ports)
   }
 
-  private async scanWindows(): Promise<void> {
-    if (!this.windowManager) return
-    const result = await this.windowManager.scanWindows()
-    if (result.success && result.data) {
-      this.cache.updateWindows(result.data)
-    } else if (result.error) {
-      this.cache.setError('windows', result.error)
+  private async scanWindows(propagateSoftFailure = false): Promise<void> {
+    if (!this.windowManager) {
+      if (propagateSoftFailure) throw new Error('E_NOT_READY')
+      return
     }
+    const result = await this.windowManager.scanWindows()
+    if (result.success && Array.isArray(result.data)) {
+      this.cache.updateWindows(result.data)
+      return
+    }
+    const error = result.error ?? 'E_INVALID_RESPONSE'
+    if (propagateSoftFailure) throw new Error(error)
+    this.cache.setError('windows', error)
   }
 
-  private async scanAITasks(): Promise<void> {
-    if (!this.aiTaskTracker) return
-
-    // AI completion detection must observe the current process table. The
-    // process scanner cache can lag behind this 1s AI scan loop and miss short
-    // Claude Code runs, so refresh here and keep the shared cache in sync.
-    const processes = this.processScanner
-      ? await this.processScanner.getAll({ refresh: true })
-      : this.cache.getProcesses()
-    if (this.processScanner) {
-      this.cache.updateProcesses(processes)
+  private async scanAITasks(propagateSoftFailure = false): Promise<void> {
+    if (!this.aiTaskTracker) {
+      if (propagateSoftFailure) throw new Error('E_NOT_READY')
+      return
     }
 
+    if (this.processScanner && !this.latestProcessInventoryAvailable) {
+      const error = 'Process inventory unavailable; preserving last trusted AI snapshot'
+      if (propagateSoftFailure) throw new Error(error)
+      this.cache.setError('aiTasks', error)
+      return
+    }
+
+    // The process scanner owns OS enumeration. AI reconciliation consumes only its latest
+    // exact-generation backend lineage; an empty identity snapshot must not fall back to UI
+    // firstSeen rows.
+    const processes = this.processScanner
+      ? this.latestProcessInventory
+      : this.cache.getProcesses()
     const windows = this.cache.getWindows()
     await this.aiTaskTracker.scanForAITasks(processes, windows)
-    const tasks = this.aiTaskTracker.getActiveTasks()
+    if (this.processScanner && this.latestProcessInventoryObservedAt > 0) {
+      await this.aiTaskTracker.refreshTaskStatuses(processes, this.latestProcessInventoryObservedAt)
+    } else {
+      await this.aiTaskTracker.refreshTaskStatuses(processes)
+    }
+    const tasks = this.aiTaskTracker.getAllTasks()
+    const hadDependencyError = this.cache.getSnapshot().aiTasks.error !== null
     this.cache.updateAITasks(tasks)
+    if (hadDependencyError) this.pushCacheSnapshotToAllRenderers()
   }
 
   // ---- Private: IPC forwarding ----
@@ -511,6 +737,14 @@ export class BackgroundScannerManager {
       const win = this.getMainWindow?.()
       if (win && !win.isDestroyed()) {
         win.webContents.send(channel, data)
+      }
+    }
+    const sendToAllRenderers = (channel: string, data: unknown): void => {
+      const windows = new Set(BrowserWindow.getAllWindows())
+      const mainWindow = this.getMainWindow?.()
+      if (mainWindow) windows.add(mainWindow)
+      for (const window of windows) {
+        if (!window.isDestroyed()) window.webContents.send(channel, data)
       }
     }
 
@@ -542,10 +776,17 @@ export class BackgroundScannerManager {
         }
 
         this.dispatchDiffEnvelope(channel, envelope as QueuedScannerEnvelope)
+        this.pushCacheSnapshotToSecondaryRenderers()
       })
 
       this.batchers.set(channel, batcher as BroadcastBatcher<unknown>)
       this.cache.on(sourceEvent, (diff: ScannerDiff<T>) => {
+        if ((channel === 'scanner:processes:diff' || channel === 'scanner:windows:diff')
+          && Buffer.byteLength(JSON.stringify(diff), 'utf8') > options.maxBufferBytes) {
+          batcher.flush()
+          this.pushCacheSnapshotToAllRenderers()
+          return
+        }
         batcher.enqueue(diff)
       })
     }
@@ -554,6 +795,15 @@ export class BackgroundScannerManager {
       windowMs: 200,
       maxBatchSize: 50,
       maxBufferBytes: 256 * 1024
+    })
+    this.cache.on('processes:updated', (diff: ScannerDiff<ProcessInfo>) => {
+      if (diff.hasChanges) sendToAllRenderers('process:updated', this.cache.getProcesses())
+    })
+    // Mode-state changes are rare and ordering-sensitive. Publish the cache's
+    // atomic rows+mode snapshot to every BrowserWindow, including recovery by a
+    // later background retry and same-row inventory-mode transitions.
+    this.cache.on('processScanState:updated', () => {
+      this.pushCacheSnapshotToAllRenderers()
     })
 
     registerDiffBatcher<PortInfo>('ports:updated', 'scanner:ports:diff', {
@@ -568,27 +818,13 @@ export class BackgroundScannerManager {
       maxBufferBytes: 256 * 1024
     })
     this.cache.on('windows:updated', () => {
-      sendToRenderer('window:updated', this.cache.getWindows())
+      sendToAllRenderers('window:updated', this.cache.getWindows())
     })
 
     registerDiffBatcher<AITask>('aiTasks:updated', 'scanner:aiTasks:diff', {
       windowMs: 500,
       maxBatchSize: 30,
       maxBufferBytes: 256 * 1024
-    })
-    this.cache.on('aiTasks:updated', (diff: ScannerDiff<AITask>) => {
-      const tasksById = new Map(this.cache.getAITasks().map((task) => [task.id, task]))
-      const changedIds = new Set<string>([
-        ...diff.added.map((task) => task.id),
-        ...diff.updated.map((entry) => entry.id)
-      ])
-
-      for (const taskId of changedIds) {
-        const task = tasksById.get(taskId)
-        if (task) {
-          sendToRenderer('ai-task:updated', task)
-        }
-      }
     })
 
     this.cache.on('summary:updated', (summary: SystemSummary) => {
@@ -598,6 +834,46 @@ export class BackgroundScannerManager {
     this.cache.on('scanning:changed', (status) => {
       sendToRenderer('scanner:scanning:changed', status)
     })
+
+    this.cache.on('scanner:error', () => {
+      for (const batcher of this.batchers.values()) batcher.flush()
+      this.pushCacheSnapshotToAllRenderers()
+    })
+    this.cache.on('scanner:recovered', () => {
+      for (const batcher of this.batchers.values()) batcher.flush()
+      this.pushCacheSnapshotToAllRenderers()
+    })
+  }
+
+  private pushCacheSnapshotToAllRenderers(): void {
+    const mainWindow = this.getMainWindow?.()
+    const channelSeqs = this.getChannelSeqSnapshot()
+    if (mainWindow && !mainWindow.isDestroyed()) this.prepareChannelsForSnapshot(channelSeqs)
+    const payload = { snapshot: this.cache.getSnapshot(), channelSeqs }
+    const windows = new Set(BrowserWindow.getAllWindows())
+    if (mainWindow) windows.add(mainWindow)
+    for (const window of windows) {
+      if (!window.isDestroyed()) {
+        window.webContents.send('scanner:snapshot:push', window === mainWindow
+          ? payload
+          : { ...payload, ackRequired: false })
+      }
+    }
+  }
+
+  private pushCacheSnapshotToSecondaryRenderers(): void {
+    const mainWindow = this.getMainWindow?.()
+    const payload = {
+      snapshot: this.cache.getSnapshot(),
+      channelSeqs: this.getChannelSeqSnapshot(),
+      ackRequired: false
+    }
+    // ponytail: detached windows get atomic snapshots at the existing scanner batch cadence;
+    // add per-sender diff ACK state only if BrowserWindow scale makes this measurable.
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (window === mainWindow || window.isDestroyed()) continue
+      window.webContents.send('scanner:snapshot:push', payload)
+    }
   }
 
   private clearAckTimeout(channel: ScannerDiffChannel): void {

@@ -11,6 +11,9 @@ export interface MonitorStateInput {
   hasPrompt: boolean
   isError: boolean
   isCompilingAction: boolean
+  /** Fresh terminal/parser/content evidence. CPU and window presence never set this by themselves. */
+  hasStrongActiveEvidence?: boolean
+  activePhase?: 'thinking' | 'working' | 'validating'
 }
 
 export interface TaskStateDecision {
@@ -48,16 +51,26 @@ export function calculateVariance(values: number[]): number {
 export function deriveMonitorState(input: MonitorStateInput): AIMonitorState {
   const recentCpu = input.task.metrics.cpuHistory.slice(-5)
   const recentAvg = average(recentCpu)
-  const cpuVariance = calculateVariance(input.task.metrics.cpuHistory.slice(-10))
   const action = input.task.status.currentAction ?? ''
   const elapsedMs = Math.max(0, Date.now() - input.task.startTime)
+  const hasStrongActiveEvidence = input.hasStrongActiveEvidence === true
 
   if (input.isError) return 'error'
-  if (elapsedMs < 10000 && input.task.status.state === 'running') return 'initializing'
-  if (input.isComplete && recentAvg < 5) return 'validating'
-  if (HUMAN_PROMPT_PATTERNS.test(action) && recentAvg < 5) return 'awaiting-human'
+  // Fresh work evidence wins over stale title/prompt text. A completed/prompt marker left on screen
+  // must not turn a still-streaming task into waiting/completed.
+  if (hasStrongActiveEvidence) {
+    if (elapsedMs < 10000 && input.task.status.state === 'running') return 'initializing'
+    if (input.isCompilingAction) return 'compiling'
+    if (input.activePhase === 'validating') return 'validating'
+    if (input.activePhase === 'working') return 'coding'
+    if (input.activePhase === 'thinking') return 'thinking'
+    return 'coding'
+  }
+
+  if (input.isComplete) return 'validating'
+  if (HUMAN_PROMPT_PATTERNS.test(action)) return 'awaiting-human'
   if (input.hasPrompt && RECEIVING_INPUT_PATTERNS.test(action)) return 'receiving-input'
-  if (input.hasPrompt && recentAvg < 5) return 'waiting-input'
+  if (input.hasPrompt) return 'waiting-input'
   if (
     input.task.status.state !== 'idle' &&
     input.task.status.state !== 'completed' &&
@@ -67,24 +80,16 @@ export function deriveMonitorState(input: MonitorStateInput): AIMonitorState {
   ) {
     return 'stuck'
   }
-  if (input.isCompilingAction && recentAvg > 5) return 'compiling'
-  if (recentAvg > 20 && cpuVariance < 5) return 'thinking'
-  if (recentAvg > 5 && cpuVariance > 2) return 'coding'
-  if (recentAvg < 2 && input.task.metrics.idleDuration > 30000) return 'idle'
-  if (recentAvg > 2) return 'thinking'
+  // CPU is deliberately absent from working-state classification. It remains a resource metric and
+  // a conservative stuck/confirmation veto, but background helpers cannot prove an AI request exists.
   return 'idle'
 }
 
 export function deriveTaskState(input: {
   task: AITask
   completionScore: number
-  isCompilingAction: boolean
   config: CompletionStateConfig
 }): TaskStateDecision {
-  const recentCpu = input.task.metrics.cpuHistory.slice(-5)
-  const recentAvg = average(recentCpu)
-  const cpuVariance = calculateVariance(input.task.metrics.cpuHistory.slice(-10))
-
   if (input.completionScore >= input.config.completionThreshold) {
     return {
       state: input.task.status.state === 'idle' || input.task.status.state === 'completed'
@@ -94,15 +99,10 @@ export function deriveTaskState(input: {
     }
   }
 
-  if (input.isCompilingAction && recentAvg > 5) return { state: 'compiling', markActivity: true }
-  if (recentAvg > 20 && cpuVariance < 5) return { state: 'thinking', markActivity: true }
-  if (recentAvg > 5 && cpuVariance > 2) return { state: 'coding', markActivity: true }
-  if (recentAvg > 10) return { state: 'running', markActivity: true }
   if (input.task.metrics.idleDuration > input.config.idleThresholdMs && input.task.metrics.idleDuration < 30000) {
     return { state: 'waiting', markActivity: false }
   }
   if (input.task.metrics.idleDuration > 30000) return { state: 'idle', markActivity: false }
-  if (recentAvg > 2) return { state: 'running', markActivity: false }
   return { state: 'waiting', markActivity: false }
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ProcessInfo } from '@shared/types-extended'
-import { buildProcessTree, computeTreemapLayout } from './treemapLayout'
+import { buildProcessTree, computeTreemapLayout, PROCESS_TREE_LIMITS } from './treemapLayout'
 
 function processRow(overrides: Partial<ProcessInfo> & { ppid?: number; rss?: number } = {}): ProcessInfo & { ppid?: number; rss?: number } {
   return {
@@ -27,6 +27,25 @@ describe('R8.B process treemap layout', () => {
     expect(tree.children[0].children[0]).toMatchObject({ pid: 11, exe: 'child.exe', depth: 2 })
   })
 
+  it('keeps orphaned, self-parented and cyclic process components reachable exactly once', () => {
+    const tree = buildProcessTree([
+      processRow({ pid: 10, ppid: 999, name: 'orphan.exe' }),
+      processRow({ pid: 20, ppid: 20, name: 'self.exe' }),
+      processRow({ pid: 30, ppid: 31, name: 'cycle-a.exe' }),
+      processRow({ pid: 31, ppid: 30, name: 'cycle-b.exe' })
+    ], undefined, PROCESS_TREE_LIMITS.MAX_DEPTH)
+    const pids: number[] = []
+    const visit = (node: typeof tree) => {
+      if (node.pid !== 0) pids.push(node.pid)
+      node.children.forEach(visit)
+    }
+
+    visit(tree)
+
+    expect(pids.sort((left, right) => left - right)).toEqual([10, 20, 30, 31])
+    expect(new Set(pids).size).toBe(pids.length)
+  })
+
   it('keeps treemap tile area proportional to RSS within five percent', () => {
     const layout = computeTreemapLayout([
       processRow({ pid: 1, name: 'a.exe', memory: 1000 }),
@@ -40,6 +59,49 @@ describe('R8.B process treemap layout', () => {
     const ratio = area(1) / area(2)
 
     expect(Math.abs(ratio - 2)).toBeLessThanOrEqual(0.05 * 2)
+  })
+
+  it('builds real group hierarchy instead of only annotating a flat layout', () => {
+    const rows = [
+      processRow({ pid: 11, ppid: 10, name: 'alpha.exe', memory: 900 }),
+      processRow({ pid: 12, ppid: 10, name: 'beta.exe', memory: 700 }),
+      processRow({ pid: 21, ppid: 20, name: 'gamma.exe', memory: 500 }),
+      processRow({ pid: 22, ppid: 20, name: 'delta.exe', memory: 300 })
+    ]
+    const flat = computeTreemapLayout(rows, 900, 500, 'none', 'rss')
+    const grouped = computeTreemapLayout(rows, 900, 500, 'parent', 'rss')
+
+    expect(flat.nodes.every(node => node.depth === 1 && node.parent === undefined)).toBe(true)
+    expect(grouped.nodes.every(node => node.depth === 2)).toBe(true)
+    expect(new Set(grouped.nodes.map(node => node.parent))).toEqual(new Set(['parent:10', 'parent:20']))
+    expect(grouped.nodes.some(node => {
+      const flatNode = flat.nodes.find(candidate => candidate.pid === node.pid)
+      return flatNode && (flatNode.x0 !== node.x0 || flatNode.y0 !== node.y0)
+    })).toBe(true)
+  })
+
+  it('degrades gracefully when a treemap leaf has no backing process row (skips it, no throw)', () => {
+    // source: 0602 P7B-2 — a persisted 'treemap' view-mode can reference a PID whose process row is gone
+    // (process since exited / empty or partial scan). The rowless leaf must be SKIPPED, never throw
+    // E_INVALID_STATE into ProcessView's ErrorBoundary. With zero rows the synthetic root is itself the only
+    // leaf and carries no row, exercising the exact missing-row branch.
+    expect(() => computeTreemapLayout([], 800, 600, 'parent', 'rss')).not.toThrow()
+    const empty = computeTreemapLayout([], 800, 600, 'parent', 'rss')
+    expect(empty.nodes).toHaveLength(0)
+    expect(empty.totalRss).toBe(0)
+
+    // A partial set (one valid row alongside a zero-RSS row that is filtered out) must still produce the
+    // valid leaf without throwing, proving present rows lay out correctly when others are absent.
+    expect(() => computeTreemapLayout([
+      processRow({ pid: 5, name: 'present.exe', memory: 400 }),
+      processRow({ pid: 6, name: 'gone.exe', memory: 0 })
+    ], 800, 600, 'parent', 'rss')).not.toThrow()
+    const partial = computeTreemapLayout([
+      processRow({ pid: 5, name: 'present.exe', memory: 400 }),
+      processRow({ pid: 6, name: 'gone.exe', memory: 0 })
+    ], 800, 600, 'parent', 'rss')
+    expect(partial.nodes).toHaveLength(1)
+    expect(partial.nodes[0]).toMatchObject({ pid: 5, exe: 'present.exe' })
   })
 
   it('uses d3 treemap for top-500 truncation within the render budget', () => {

@@ -1,8 +1,10 @@
+import { useT } from '../../../hooks/useT'
 import { useScannerStore } from '../../../stores/scannerStore'
 import type { DashboardWidgetProps } from '../WidgetRegistry'
 import { dashboardConfigNumber, parseDashboardWidgetConfig } from '../dashboard-widget-config'
 
 export default function TopologyMiniWidget({ item }: DashboardWidgetProps) {
+  const { t } = useT()
   const config = parseDashboardWidgetConfig(item.widgetId, item.config)
   const maxNodes = dashboardConfigNumber(config, 'maxNodes', 8)
   const processes = useScannerStore(state => state.processes)
@@ -19,15 +21,15 @@ export default function TopologyMiniWidget({ item }: DashboardWidgetProps) {
       <div className="grid grid-cols-3 gap-2 text-center text-xs">
         <div className="min-w-0 rounded border border-surface-700 bg-surface-950/60 p-2">
           <div className="truncate text-lg font-bold text-text-primary">{processes.length}</div>
-          <div className="whitespace-nowrap text-text-muted">进程</div>
+          <div className="whitespace-nowrap text-text-muted">{t('dashboard.metrics.processes')}</div>
         </div>
         <div className="min-w-0 rounded border border-surface-700 bg-surface-950/60 p-2">
           <div className="truncate text-lg font-bold text-accent">{ports.length}</div>
-          <div className="whitespace-nowrap text-text-muted">端口</div>
+          <div className="whitespace-nowrap text-text-muted">{t('dashboard.metrics.ports')}</div>
         </div>
         <div className="min-w-0 rounded border border-surface-700 bg-surface-950/60 p-2">
           <div className="truncate text-lg font-bold text-text-primary">{windows.length}</div>
-          <div className="whitespace-nowrap text-text-muted">窗口</div>
+          <div className="whitespace-nowrap text-text-muted">{t('dashboard.metrics.windows')}</div>
         </div>
       </div>
       <svg className="min-h-0 flex-1 rounded border border-surface-700 bg-surface-950/50" viewBox="0 0 320 120" role="img" aria-label="dashboard topology mini graph" data-theme-sync="topology-palette">

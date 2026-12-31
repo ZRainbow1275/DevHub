@@ -27,14 +27,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function usageProgress(event: ClaudeStreamEvent): number | null {
-  const usage = usageFromEvent(event)
-  const input = usage?.input_tokens ?? 0
-  const output = usage?.output_tokens ?? 0
-  if (input + output <= 0) return null
-  return Math.max(0.1, Math.min(0.85, output / Math.max(input + output + 20, 1)))
-}
-
 function usageFromEvent(event: ClaudeStreamEvent): ClaudeUsage | null {
   if (event.type === 'assistant') return event.message.usage ?? null
   if (event.type === 'result') return event.usage
@@ -129,7 +121,7 @@ export class ClaudeParser implements IParser {
         tool: 'claude',
         stream: context.stream,
         line,
-        progress: 0.1,
+        progress: null,
         confidence: 1,
         phase: 'thinking',
         observedAt: context.observedAt,
@@ -144,17 +136,16 @@ export class ClaudeParser implements IParser {
     if (event.type === 'assistant') {
       const toolUse = findToolUse(event.message.content)
       const resultIds = toolResultIds(event.message.content)
-      const progress = usageProgress(event)
       const usage = usageFromEvent(event)
       return cliOutputEventSchema.parse({
         tool: 'claude',
         stream: context.stream,
         line,
-        progress,
+        progress: null,
         confidence: toolUse ? 0.95 : 0.7,
         phase: toolUse || resultIds.length > 0 ? 'working' : 'thinking',
         observedAt: context.observedAt,
-        eventType: toolUse ? 'tool_invocation' : 'progress_pct',
+        eventType: toolUse ? 'tool_invocation' : 'phase_marker',
         rawSource: 'ndjson',
         instanceId: context.session.instanceId,
         sessionId: context.session.sessionId,

@@ -2,6 +2,8 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 
+export const MAX_PROJECT_CONFIG_BYTES = 1_048_576
+
 // Default allowed root directories
 const DEFAULT_ALLOWED_ROOTS = [
   os.homedir(),
@@ -11,6 +13,16 @@ const DEFAULT_ALLOWED_ROOTS = [
   'D:\\Projects',
   'D:\\Desktop'
 ]
+
+function pathForComparison(value: string): string {
+  const resolved = path.resolve(value)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function isPathWithinRoot(candidate: string, root: string): boolean {
+  const relative = path.relative(pathForComparison(root), pathForComparison(candidate))
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
 
 /**
  * Validate that a path is safe and within allowed directories
@@ -58,10 +70,7 @@ export function validatePath(
     const allAllowedPaths = [...DEFAULT_ALLOWED_ROOTS, ...additionalAllowedPaths]
 
     // Check if path is within allowed roots
-    const isAllowed = allAllowedPaths.some((root) => {
-      const resolvedRoot = path.resolve(root)
-      return normalized.toLowerCase().startsWith(resolvedRoot.toLowerCase())
-    })
+    const isAllowed = allAllowedPaths.some((root) => isPathWithinRoot(normalized, root))
 
     if (!isAllowed) {
       return {
@@ -70,19 +79,22 @@ export function validatePath(
       }
     }
 
-    // Detect symlinks pointing outside allowed paths
+    // Detect symlinks pointing outside allowed paths. A path that cannot be
+    // canonicalized is not safe enough to cross the main-process boundary.
     try {
       const realPath = fs.realpathSync(normalized)
-      if (realPath.toLowerCase() !== normalized.toLowerCase()) {
-        const isRealAllowed = allAllowedPaths.some(root =>
-          realPath.toLowerCase().startsWith(path.resolve(root).toLowerCase())
-        )
-        if (!isRealAllowed) {
-          return { valid: false, error: 'Symlink target outside allowed paths' }
+      const isRealAllowed = allAllowedPaths.some((root) => {
+        try {
+          return isPathWithinRoot(realPath, fs.realpathSync(path.resolve(root)))
+        } catch {
+          return false
         }
+      })
+      if (!isRealAllowed) {
+        return { valid: false, error: 'Symlink target outside allowed paths' }
       }
     } catch {
-      // realpathSync may fail for some paths, continue
+      return { valid: false, error: 'Path could not be resolved safely' }
     }
 
     return { valid: true, normalized }
@@ -96,8 +108,51 @@ export function validatePath(
  */
 export function validateScriptName(scriptName: string): boolean {
   // Only allow alphanumeric, dash, underscore, colon
-  const validPattern = /^[a-zA-Z0-9_:-]+$/
+  const validPattern = /^[a-zA-Z0-9_.:-]+$/
   return validPattern.test(scriptName)
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+}
+
+function parsePackageMetadata(value: unknown, fallbackName: string): { name: string; scripts: string[] } | null {
+  if (!isPlainRecord(value)) return null
+  const rawName = value.name
+  const name = rawName === undefined ? fallbackName : typeof rawName === 'string' ? rawName.trim() : ''
+  if (!name || name.length > 200 || name.includes('\0')) return null
+
+  if (value.scripts === undefined) return { name, scripts: [] }
+  if (!isPlainRecord(value.scripts)) return null
+  const entries = Object.entries(value.scripts)
+  if (entries.length > 128 || entries.some(([script, command]) => (
+    script.length > 128
+    || !validateScriptName(script)
+    || typeof command !== 'string'
+    || command.length > 16_384
+    || command.includes('\0')
+  ))) return null
+  return { name, scripts: entries.map(([script]) => script) }
+}
+
+const RESTRICTED_RENDERER_NETWORK_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:'])
+const ALLOWED_RENDERER_NETWORK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+/**
+ * Renderer traffic is local-only. Explicit main-process integrations (for
+ * example webhooks or user-launched CLIs) do not pass through this boundary.
+ */
+export function isAllowedRendererRequestUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl)
+    return !RESTRICTED_RENDERER_NETWORK_PROTOCOLS.has(url.protocol) ||
+      ALLOWED_RENDERER_NETWORK_HOSTS.has(url.hostname.toLowerCase())
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -130,10 +185,12 @@ export function parseProjectConfig(projectPath: string): {
   const pkgPath = path.join(projectPath, 'package.json')
   if (fs.existsSync(pkgPath)) {
     try {
+      if (fs.statSync(pkgPath).size > MAX_PROJECT_CONFIG_BYTES) {
+        return { valid: false, error: 'package.json exceeds the supported size limit' }
+      }
       const content = fs.readFileSync(pkgPath, 'utf-8')
-      const pkg = JSON.parse(content)
-      const name = pkg.name || path.basename(projectPath)
-      const scripts = pkg.scripts ? Object.keys(pkg.scripts) : []
+      const metadata = parsePackageMetadata(JSON.parse(content) as unknown, path.basename(projectPath))
+      if (!metadata) return { valid: false, error: 'Invalid package.json project metadata' }
 
       // Determine specific package manager
       let projectType: import('@shared/types').ProjectType = 'npm'
@@ -143,7 +200,7 @@ export function parseProjectConfig(projectPath: string): {
         projectType = 'yarn'
       }
 
-      return { valid: true, name, scripts, projectType }
+      return { valid: true, ...metadata, projectType }
     } catch {
       return { valid: false, error: 'Failed to parse package.json' }
     }
@@ -163,6 +220,9 @@ export function parseProjectConfig(projectPath: string): {
   const goModPath = path.join(projectPath, 'go.mod')
   if (fs.existsSync(goModPath)) {
     try {
+      if (fs.statSync(goModPath).size > MAX_PROJECT_CONFIG_BYTES) {
+        return { valid: false, error: 'go.mod exceeds the supported size limit' }
+      }
       const content = fs.readFileSync(goModPath, 'utf-8')
       const moduleMatch = content.match(/^module\s+(\S+)/m)
       const moduleName = moduleMatch ? moduleMatch[1] : path.basename(projectPath)

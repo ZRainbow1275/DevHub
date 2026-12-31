@@ -113,6 +113,11 @@ describe('theme language state', () => {
     expect(resolveThemeState({ appearance }, 'dark').palette).toBe('dark')
   })
 
+  it('keeps explicit light and dark design-language palettes distinct from legacy themes', () => {
+    expect(resolveThemeState({ appearance: baseAppearance({ theme: 'light' }) }).palette).toBe('light')
+    expect(resolveThemeState({ appearance: baseAppearance({ theme: 'dark' }) }).palette).toBe('dark')
+  })
+
   it('resolves OS reduced-motion preference as an effective reduced motion level', () => {
     const appearance = baseAppearance({
       motionLevel: 'expressive'

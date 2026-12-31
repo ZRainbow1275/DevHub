@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { flowExportResultSchema, flowSnapshotSchema, type FlowExportResult, type FlowFilter, type FlowNode, type FlowRequest, type FlowSnapshot, type FlowStats } from '@shared/schemas/flow'
+import { createPortTopologyScopeTargetId, parsePortTopologyScopeTargetId } from '@shared/topology/scope'
 import type { AuditEntry } from '../AuditLogger'
 import { FlowEventCollector, type FlowEventCollectorOptions, type FlowRecordingSource, type FlowTaskLike } from './FlowEventCollector'
 import { FlowWindowSelector, type FlowWindowSelection } from './FlowWindowSelector'
@@ -103,7 +104,7 @@ ${messages}
       .filter(node => node.ts >= window.fromTs && node.ts <= window.toTs)
       .filter(node => node.ts <= window.cursorTs)
     const scoped = windowed.filter(node => matchesScope(node, request))
-    const scopeFiltered = scoped.length > 0 ? scoped : windowed
+    const scopeFiltered = hasExplicitScope(request) ? scoped : windowed
     const filtered = scopeFiltered
       .filter(node => matchesFilter(node, request.filter ?? {}))
       .sort((left, right) => left.ts - right.ts || left.id.localeCompare(right.id))
@@ -150,8 +151,27 @@ function matchesFilter(node: FlowNode, filter: FlowFilter): boolean {
 function matchesScope(node: FlowNode, request: FlowRequest): boolean {
   const target = request.targetId === undefined ? request.rootId : String(request.targetId)
   if (!target || request.scope === 'runtime' || request.scope === 'global') return true
+  const exactPortTarget = request.scope === 'port' ? parsePortTopologyScopeTargetId(target) : null
+  if (exactPortTarget) {
+    const candidates = [node.meta, node.meta.target, node.meta.payload, node.meta.event]
+    return candidates.some(candidate => {
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false
+      try {
+        const parsed = parsePortTopologyScopeTargetId(JSON.stringify(candidate))
+        return parsed !== null && createPortTopologyScopeTargetId(parsed) === createPortTopologyScopeTargetId(exactPortTarget)
+      } catch {
+        return false
+      }
+    })
+  }
   const normalizedRoot = request.rootId ?? `${request.scope}-${target}`
   return node.taskId === target || node.sessionId === target || node.instanceId === target || node.id.includes(normalizedRoot) || node.id.includes(target)
+}
+
+function hasExplicitScope(request: FlowRequest): boolean {
+  return request.scope !== 'runtime'
+    && request.scope !== 'global'
+    && (request.targetId !== undefined || request.rootId !== undefined)
 }
 
 function escapeXml(value: string): string {

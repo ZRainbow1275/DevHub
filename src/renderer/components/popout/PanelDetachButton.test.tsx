@@ -1,266 +1,274 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { BrowserPopout } from '@shared/schemas/r8-runtime'
+import { I18nextProvider } from 'react-i18next'
+import { createPopoutPresentationKey, type BrowserPopout, type PopoutTarget } from '@shared/schemas/r8-runtime'
 import { PanelDetachButton } from './PanelDetachButton'
+import i18n from '../../i18n'
 import { __resetPanelPopoutListStoreForTests } from '../../stores/panelPopoutListStore'
 
-const now = 1700000000000
+function renderDetachButton(ui: Parameters<typeof render>[0]) {
+  return render(<I18nextProvider i18n={i18n}>{ui}</I18nextProvider>)
+}
 
-function panelPopoutFixture(overrides: Partial<BrowserPopout> = {}): BrowserPopout {
-  return {
-    windowId: 'popout-panel-process',
-    surface: 'process',
-    targetId: 'r8-panel-process',
-    mode: 'browserwindow',
-    route: '/panel/process',
-    title: 'DevHub process',
-    pinned: false,
-    bounds: null,
-    createdAt: now,
-    lastInteractedAt: now,
-    lastHeartbeatAt: now,
-    bridgeState: 'connected',
-    ...overrides
-  }
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  const promise = new Promise<T>((next) => {
+    resolve = next
+  })
+  return { promise, resolve }
 }
 
 describe('PanelDetachButton', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN')
     __resetPanelPopoutListStoreForTests()
-    delete (window.devhub as { r8?: unknown }).r8
   })
 
   afterEach(() => {
-    __resetPanelPopoutListStoreForTests()
+    act(() => {
+      __resetPanelPopoutListStoreForTests()
+    })
   })
 
-  it('opens a real panel BrowserWindow through the preload bridge', async () => {
-    const openPopout = vi.fn(async () => panelPopoutFixture())
-    const listPopouts = vi.fn(async () => [])
-    const closePopout = vi.fn(async (windowId: string) => ({ success: true, windowId }))
-
+  it('keeps the explicit independent-window action and reuses its strict canonical key', async () => {
+    const identity: PopoutTarget = {
+      kind: 'window',
+      hwnd: 4321,
+      ownerPid: 200,
+      ownerProcessStartedAt: 1_700_000_000_000
+    }
+    const now = 1_700_000_001_000
+    const record: BrowserPopout = {
+      windowId: 'window-detail-4321',
+      surface: 'window-detail',
+      targetId: 'hwnd:4321',
+      target: identity,
+      presentationKey: createPopoutPresentationKey('window-detail', identity),
+      mode: 'browserwindow',
+      route: '/panel/window-detail',
+      title: 'DevHub window detail',
+      pinned: false,
+      bounds: null,
+      createdAt: now,
+      lastInteractedAt: now,
+      lastHeartbeatAt: now,
+      bridgeState: 'connected'
+    }
+    const initialList = deferred<BrowserPopout[]>()
+    const firstRefresh = deferred<BrowserPopout[]>()
+    const secondRefresh = deferred<BrowserPopout[]>()
+    const firstOpen = deferred<BrowserPopout>()
+    const listPopouts = vi.fn()
+      .mockReturnValueOnce(initialList.promise)
+      .mockReturnValueOnce(firstRefresh.promise)
+      .mockReturnValueOnce(secondRefresh.promise)
+    const openPopout = vi.fn()
+      .mockReturnValueOnce(firstOpen.promise)
+    const controlWindow = vi.fn(async (windowId: string, action: 'focus') => ({
+      success: true as const,
+      windowId,
+      action,
+      maximized: false
+    }))
     Object.assign(window.devhub, {
       r8: {
-        panel: {
-          openPopout,
-          listPopouts,
-          closePopout
-        }
+        panel: { openPopout, listPopouts },
+        popout: { controlWindow }
       }
     })
 
-    render(<PanelDetachButton surface="process" />)
-
-    await waitFor(() => expect(listPopouts).toHaveBeenCalled())
+    renderDetachButton(
+      <PanelDetachButton
+        surface="window-detail"
+        target="hwnd:4321"
+        targetIdentity={identity}
+      />
+    )
+    await act(async () => {
+      initialList.resolve([])
+      await initialList.promise
+    })
+    expect(listPopouts).toHaveBeenCalled()
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '悬浮' }))
+      screen.getByRole('button', { name: '独立窗口' }).click()
+      firstOpen.resolve(record)
+      await firstOpen.promise
+      await Promise.resolve()
+      firstRefresh.resolve([record])
+      await firstRefresh.promise
+      await Promise.resolve()
     })
-
-    // Whole-panel surfaces detach without a target (target arg is undefined).
-    await waitFor(() => expect(openPopout).toHaveBeenCalledWith('process', undefined))
-    expect(closePopout).not.toHaveBeenCalled()
-  })
-
-  it('passes a detach target when opening a detail surface popout', async () => {
-    const openPopout = vi.fn(async () => panelPopoutFixture({ surface: 'process-detail', targetId: 'pid:4321' }))
-    const listPopouts = vi.fn(async () => [])
-    const closePopout = vi.fn(async (windowId: string) => ({ success: true, windowId }))
-
-    Object.assign(window.devhub, {
-      r8: {
-        panel: {
-          openPopout,
-          listPopouts,
-          closePopout
-        }
-      }
-    })
-
-    render(<PanelDetachButton surface="process-detail" target="pid:4321" />)
-
-    await waitFor(() => expect(listPopouts).toHaveBeenCalled())
+    expect(openPopout).toHaveBeenCalledWith('window-detail', 'hwnd:4321', identity)
+    expect(screen.getByRole('button', { name: '置前独立窗口' })).toHaveAttribute('data-float-process-model', 'browserwindow')
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '悬浮' }))
+      screen.getByRole('button', { name: '置前独立窗口' }).click()
+      await Promise.resolve()
+      secondRefresh.resolve([record])
+      await secondRefresh.promise
+      await Promise.resolve()
     })
-
-    await waitFor(() => expect(openPopout).toHaveBeenCalledWith('process-detail', 'pid:4321'))
+    expect(controlWindow).toHaveBeenCalledWith(record.windowId, 'focus')
+    expect(openPopout).toHaveBeenCalledTimes(1)
   })
 
-  it('matches the active detail popout by surface and target for recall', async () => {
-    const activePopout = panelPopoutFixture({ surface: 'window-detail', targetId: 'hwnd:99', windowId: 'popout-window-detail' })
-    const listPopouts = vi.fn(async () => [activePopout])
-    const openPopout = vi.fn(async () => activePopout)
-    const closePopout = vi.fn(async (windowId: string) => ({ success: true, windowId }))
-
+  it('opens the canonical targetless whole Port surface with its singleton identity', async () => {
+    const openPopout = vi.fn(async () => ({}) as BrowserPopout)
     Object.assign(window.devhub, {
-      r8: {
-        panel: {
-          openPopout,
-          listPopouts,
-          closePopout
-        }
-      }
+      r8: { panel: { openPopout, listPopouts: vi.fn(async () => []) } }
     })
 
-    render(<PanelDetachButton surface="window-detail" target="hwnd:99" />)
+    renderDetachButton(
+      <PanelDetachButton
+        surface="port-full"
+        testId="port-full-independent-window"
+      />
+    )
 
-    const recallButton = await screen.findByRole('button', { name: '已悬浮，点此召回' })
-    expect(recallButton).toHaveAttribute('data-r8c-panel-detach', 'window-detail')
+    fireEvent.click(await screen.findByTestId('port-full-independent-window'))
+
+    await waitFor(() => expect(openPopout).toHaveBeenCalledWith(
+      'port-full',
+      'r8-panel-port-full',
+      { kind: 'singleton', surface: 'port-full' }
+    ))
   })
 
-  it('recalls any live surface popout when the button has no target (PR3 recall reconciliation)', async () => {
-    // A detail popout was opened with target pid:4321, then the selection was
-    // cleared so this button now renders with no target. It must still recall the
-    // existing window rather than fall back to r8-panel-* and open a duplicate.
-    const targetBound = panelPopoutFixture({ surface: 'process-detail', targetId: 'pid:4321', windowId: 'popout-detail-4321' })
-    let popouts: BrowserPopout[] = [targetBound]
-    const openPopout = vi.fn(async () => targetBound)
-    const listPopouts = vi.fn(async () => popouts)
-    const closePopout = vi.fn(async (windowId: string) => {
-      popouts = [{ ...targetBound, bridgeState: 'closed' }]
-      return { success: true, windowId }
-    })
-
+  it('preserves the source-side independent-window close action with a truthful label', async () => {
+    const identity: PopoutTarget = {
+      kind: 'window',
+      hwnd: 4321,
+      ownerPid: 200,
+      ownerProcessStartedAt: 1_700_000_000_000
+    }
+    const now = 1_700_000_001_000
+    const record: BrowserPopout = {
+      windowId: 'window-detail-4321',
+      surface: 'window-detail',
+      targetId: 'hwnd:4321',
+      target: identity,
+      presentationKey: createPopoutPresentationKey('window-detail', identity),
+      mode: 'browserwindow',
+      route: '/panel/window-detail',
+      title: 'DevHub window detail',
+      pinned: false,
+      bounds: null,
+      createdAt: now,
+      lastInteractedAt: now,
+      lastHeartbeatAt: now,
+      bridgeState: 'connected'
+    }
+    const openPopout = vi.fn()
+    const closePopout = vi.fn(async () => ({ success: true, windowId: record.windowId }))
     Object.assign(window.devhub, {
-      r8: {
-        panel: {
-          openPopout,
-          listPopouts,
-          closePopout
-        }
-      }
+      r8: { panel: { openPopout, closePopout, listPopouts: vi.fn(async () => [record]) } }
     })
 
-    render(<PanelDetachButton surface="process-detail" target={null} />)
+    renderDetachButton(
+      <PanelDetachButton
+        surface="window-detail"
+        target="hwnd:4321"
+        targetIdentity={identity}
+        activeMode="close"
+      />
+    )
 
-    const recallButton = await screen.findByRole('button', { name: '已悬浮，点此召回' })
+    const closeButton = await screen.findByRole('button', { name: '关闭独立窗口' })
+    expect(closeButton).toHaveAttribute('title', '只关闭这个独立窗口，不停止其内容或任务。')
+    expect(closeButton).not.toHaveTextContent('关闭独立窗口')
+    fireEvent.click(closeButton)
 
-    await act(async () => {
-      fireEvent.click(recallButton)
-    })
-
-    await waitFor(() => expect(closePopout).toHaveBeenCalledWith('popout-detail-4321'))
+    await waitFor(() => expect(closePopout).toHaveBeenCalledWith(record.windowId))
     expect(openPopout).not.toHaveBeenCalled()
   })
 
-  it('opens a new popout when a different target is requested and none matches', async () => {
-    // A live popout exists for pid:1, but this button targets pid:2 — it should
-    // open a fresh window for its own target rather than recall the other one.
-    const other = panelPopoutFixture({ surface: 'process-detail', targetId: 'pid:1', windowId: 'popout-detail-1' })
-    const created = panelPopoutFixture({ surface: 'process-detail', targetId: 'pid:2', windowId: 'popout-detail-2' })
-    const openPopout = vi.fn(async () => created)
-    const listPopouts = vi.fn(async () => [other])
-    const closePopout = vi.fn(async (windowId: string) => ({ success: true, windowId }))
-
-    Object.assign(window.devhub, {
-      r8: {
-        panel: {
-          openPopout,
-          listPopouts,
-          closePopout
-        }
-      }
-    })
-
-    render(<PanelDetachButton surface="process-detail" target="pid:2" />)
-
-    await waitFor(() => expect(listPopouts).toHaveBeenCalled())
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '悬浮' }))
-    })
-
-    await waitFor(() => expect(openPopout).toHaveBeenCalledWith('process-detail', 'pid:2'))
-    expect(closePopout).not.toHaveBeenCalled()
-  })
-
-  it('surfaces a notification and logs when opening the popout fails (no silent swallow)', async () => {
-    const failure = new Error('E_RATE_LIMITED:popout browserwindow limit reached')
-    const openPopout = vi.fn(async () => { throw failure })
-    const listPopouts = vi.fn(async () => [])
-    const closePopout = vi.fn(async (windowId: string) => ({ success: true, windowId }))
+  it('reports an unavailable independent-window bridge in the active locale without changing presentation state', async () => {
+    await i18n.changeLanguage('en-US')
     const emit = vi.fn(async () => ({ success: true, id: 'n1', deduped: false, occurrenceCount: 1 }))
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    Object.assign(window.devhub, { r8: { notify: { emit } } })
+    const identity: PopoutTarget = {
+      kind: 'window',
+      hwnd: 4321,
+      ownerPid: 200,
+      ownerProcessStartedAt: 1_700_000_000_000
+    }
 
-    Object.assign(window.devhub, {
-      r8: {
-        panel: { openPopout, listPopouts, closePopout },
-        notify: { emit }
-      }
-    })
+    renderDetachButton(
+      <PanelDetachButton
+        surface="window-detail"
+        target="hwnd:4321"
+        targetIdentity={identity}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Independent window' }))
 
-    render(<PanelDetachButton surface="process" />)
-
-    await waitFor(() => expect(listPopouts).toHaveBeenCalled())
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '悬浮' }))
-    })
-
-    await waitFor(() => expect(emit).toHaveBeenCalledWith(expect.objectContaining({
+    await waitFor(() => expect(emit).toHaveBeenCalledWith({
       level: 'ERROR',
       source: 'system',
-      title: '悬浮窗打开失败'
-    })))
-    expect(consoleError).toHaveBeenCalledWith('[panel-detach] openPopout failed', expect.objectContaining({ surface: 'process' }), failure)
-    // The button recovers to its idle state instead of staying stuck busy.
-    expect(screen.getByRole('button', { name: '悬浮' })).not.toBeDisabled()
-
-    consoleError.mockRestore()
+      title: 'Independent window action failed',
+      body: 'Panel window-detail (hwnd:4321) could not open the independent window: panel popout bridge unavailable'
+    }))
   })
 
-  it('warns when the panel popout bridge is unavailable', async () => {
-    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    // No r8 bridge assigned (beforeEach deletes it): the button must not throw and
-    // must warn that the bridge is missing.
-    render(<PanelDetachButton surface="process" />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '悬浮' }))
-    })
-
-    expect(consoleWarn).toHaveBeenCalledWith(
-      '[panel-detach] panel popout bridge unavailable; window.devhub.r8.panel.openPopout/closePopout missing',
-      expect.objectContaining({ surface: 'process' })
-    )
-    expect(screen.getByRole('button', { name: '悬浮' })).not.toBeDisabled()
-
-    consoleWarn.mockRestore()
-  })
-
-  it('renders an active recall banner and closes the detached panel window', async () => {
-    const activePopout = panelPopoutFixture()
-    let popouts: BrowserPopout[] = [activePopout]
-    const openPopout = vi.fn(async () => activePopout)
-    const listPopouts = vi.fn(async () => popouts)
-    const closePopout = vi.fn(async (windowId: string) => {
-      popouts = [{ ...activePopout, bridgeState: 'closed' }]
-      return { success: true, windowId }
-    })
-
+  it('does not bind a weak legacy PID record to a current generation-safe process target', async () => {
+    const identity: PopoutTarget = {
+      kind: 'process',
+      pid: 4321,
+      processStartedAt: 1_700_000_000_000
+    }
+    const now = 1_700_000_001_000
+    const legacyRecord: BrowserPopout = {
+      windowId: 'legacy-process-4321',
+      surface: 'process',
+      targetId: 'pid:4321',
+      targetState: 'unresolved',
+      mode: 'browserwindow',
+      route: '/monitor',
+      title: 'Legacy process 4321',
+      pinned: false,
+      bounds: null,
+      createdAt: now,
+      lastInteractedAt: now,
+      lastHeartbeatAt: now,
+      bridgeState: 'connected'
+    }
+    const openPopout = vi.fn(async () => legacyRecord)
+    const closePopout = vi.fn(async () => ({ success: true, windowId: legacyRecord.windowId }))
     Object.assign(window.devhub, {
-      r8: {
-        panel: {
-          openPopout,
-          listPopouts,
-          closePopout
-        }
-      }
+      r8: { panel: { openPopout, closePopout, listPopouts: vi.fn(async () => [legacyRecord]) } }
     })
 
-    render(<PanelDetachButton surface="process" />)
+    renderDetachButton(
+      <PanelDetachButton
+        surface="process"
+        target="pid:4321"
+        targetIdentity={identity}
+        activeMode="close"
+      />
+    )
 
-    const recallButton = await screen.findByRole('button', { name: '已悬浮，点此召回' })
-    expect(recallButton).toHaveAttribute('data-r8c-panel-detach-state', 'active')
+    const openButton = await screen.findByRole('button', { name: '独立窗口' })
+    expect(openButton).toHaveAttribute('data-r8c-panel-detach-state', 'idle')
+    fireEvent.click(openButton)
 
-    await act(async () => {
-      fireEvent.click(recallButton)
-    })
+    await waitFor(() => expect(openPopout).toHaveBeenCalledWith('process', 'pid:4321', identity))
+    expect(closePopout).not.toHaveBeenCalled()
+  })
 
-    await waitFor(() => expect(closePopout).toHaveBeenCalledWith(activePopout.windowId))
-    await waitFor(() => expect(screen.getByRole('button', { name: '悬浮' })).toBeInTheDocument())
+  it('keeps a weak independent target on the existing path instead of opening a BrowserWindow', () => {
+    const openPopout = vi.fn()
+    Object.assign(window.devhub, { r8: { panel: { openPopout } } })
+
+    renderDetachButton(
+      <PanelDetachButton
+        surface="window-detail"
+        target="hwnd:4321"
+      />
+    )
+    act(() => fireEvent.click(screen.getByRole('button', { name: '独立窗口' })))
+
     expect(openPopout).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '无法安全识别目标，已保留原路径。' })).toHaveTextContent('身份待确认')
   })
 })

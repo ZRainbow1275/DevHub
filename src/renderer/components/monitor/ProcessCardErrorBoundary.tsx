@@ -1,5 +1,6 @@
 import { Component, ErrorInfo, ReactNode } from 'react'
 import { AlertIcon, RefreshIcon } from '../icons'
+import { useT } from '../../hooks/useT'
 
 // ============ Types ============
 
@@ -33,6 +34,7 @@ function DegradedProcessCard({
   onRetry?: () => void
   onReset: () => void
 }) {
+  const { t } = useT()
   const handleRetry = () => {
     onReset()
     onRetry?.()
@@ -48,10 +50,10 @@ function DegradedProcessCard({
         <AlertIcon size={20} className="text-error/70" />
         <div className="text-center">
           <p className="text-xs font-bold text-text-primary truncate max-w-full">
-            {processName || `PID ${pid}`}
+            {processName || t('monitor.labels.pid', 'PID {{pid}}').replace('{{pid}}', String(pid))}
           </p>
           <p className="text-[10px] text-text-muted mt-0.5">
-            {pid > 0 ? `PID: ${pid} - ` : ''}
+            {pid > 0 ? t('monitor.labels.pidWithSeparator', 'PID: {{pid}} -').replace('{{pid}}', String(pid)) : ''}
             Info incomplete
           </p>
         </div>

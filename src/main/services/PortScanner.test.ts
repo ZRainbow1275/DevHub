@@ -1,9 +1,12 @@
 import { describe, it, expect, vi } from 'vitest'
-import type { PortInfo, PortState } from '@shared/types-extended'
+import { basename } from 'node:path'
+import type { PortInfo, PortState, ProcessRelationship } from '@shared/types-extended'
 import { COMMON_DEV_PORTS } from '@shared/types-extended'
 import { auditLogger } from './AuditLogger'
 import { PortScanner } from './PortScanner'
 import type { PowerShellGateway } from './runtime/PowerShellGateway'
+
+vi.mock('./integrations/Win32ProcessNames', () => ({ readWin32ProcessNames: async () => new Map() }))
 
 const gateway = {
   execute: async () => '"ProcessId","Name"\n"4321","node.exe"'
@@ -14,6 +17,13 @@ const gateway = {
 // 这里测试核心业务逻辑而非实际端口扫描
 
 describe('PortScanner Logic Tests', () => {
+  it.runIf(process.platform === 'win32')('reads only requested names through the actual Windows native adapter', async () => {
+    const { readWin32ProcessNames } = await vi.importActual<typeof import('./integrations/Win32ProcessNames')>('./integrations/Win32ProcessNames')
+    const names = await readWin32ProcessNames(new Set([process.pid, -1]))
+    expect([...names.keys()]).toEqual([process.pid])
+    expect(names.get(process.pid)?.toLowerCase()).toBe(basename(process.execPath).toLowerCase())
+  })
+
   describe('Netstat Output Parsing Logic', () => {
 
     it('应该正确解析端口号', () => {
@@ -229,6 +239,35 @@ describe('PortScanner Logic Tests', () => {
   })
 
   describe('Port Operation Audit Logging', () => {
+    it('resolves exact owner PIDs by protocol, host and port and forwards cancellation', async () => {
+      const execute = vi.fn()
+        .mockResolvedValueOnce('[6848]')
+        .mockResolvedValueOnce('[6848,6849]')
+      const scanner = new PortScanner({ execute } as unknown as PowerShellGateway)
+      const controller = new AbortController()
+
+      await expect(scanner.getExactPortOwnerPids({
+        protocol: 'TCP',
+        localAddress: '127.0.0.1:902',
+        port: 902
+      }, controller.signal)).resolves.toEqual([6848])
+      await expect(scanner.getExactPortOwnerPids({
+        protocol: 'UDP',
+        localAddress: '[::]:5353',
+        port: 5353
+      }, controller.signal)).resolves.toEqual([6848, 6849])
+
+      expect(execute.mock.calls[0]?.[0]).toContain('Get-NetTCPConnection -LocalPort 902')
+      expect(execute.mock.calls[0]?.[0]).toContain("$_.LocalAddress -eq '127.0.0.1'")
+      expect(execute.mock.calls[1]?.[0]).toContain('Get-NetUDPEndpoint -LocalPort 5353')
+      expect(execute.mock.calls[1]?.[0]).toContain("$_.LocalAddress -eq '::'")
+      expect(execute.mock.calls[0]?.[1]).toMatchObject({
+        label: 'port-exact-owner',
+        signal: controller.signal,
+        timeoutMs: 3_000
+      })
+    })
+
     it('uses systeminformation as the primary real network source and preserves netstat fallback', async () => {
       const scanner = new PortScanner(
         gateway,
@@ -245,6 +284,23 @@ describe('PortScanner Logic Tests', () => {
 
       await expect(scanner.scanAll()).resolves.toEqual([
         expect.objectContaining({ port: 5173, pid: 1234, processName: 'node.exe', source: 'systeminformation' })
+      ])
+
+      const unresolvedPrimaryScanner = new PortScanner(
+        gateway,
+        {
+          listNetworkPorts: async () => ({
+            success: true,
+            data: [{ port: 5174, pid: 4321, processName: 'PID:4321', state: 'LISTENING', protocol: 'TCP', localAddress: '127.0.0.1:5174', foreignAddress: '*:*', source: 'systeminformation' }]
+          })
+        },
+        async () => {
+          throw new Error('netstat should not be called')
+        }
+      )
+
+      await expect(unresolvedPrimaryScanner.scanAll()).resolves.toEqual([
+        expect.objectContaining({ port: 5174, pid: 4321, processName: 'node.exe', source: 'systeminformation' })
       ])
 
       const fallbackScanner = new PortScanner(
@@ -296,6 +352,153 @@ describe('PortScanner Logic Tests', () => {
       ])
     })
 
+    it('reports whether the current scan can prove UDP socket absence', async () => {
+      const primaryScanner = new PortScanner(
+        gateway,
+        {
+          listNetworkPorts: async () => ({
+            success: true,
+            data: [{
+              port: 5353,
+              pid: 4321,
+              processName: 'node.exe',
+              state: 'LISTENING',
+              protocol: 'UDP',
+              localAddress: '0.0.0.0:5353',
+              foreignAddress: '*:*',
+              source: 'systeminformation'
+            }]
+          })
+        },
+        async () => {
+          throw new Error('netstat should not be called')
+        }
+      )
+      await expect(primaryScanner.scanAllWithCoverage()).resolves.toMatchObject({
+        coverage: { TCP: true, UDP: true },
+        ports: [expect.objectContaining({ protocol: 'UDP', port: 5353 })]
+      })
+
+      const fallbackScanner = new PortScanner(
+        gateway,
+        { listNetworkPorts: async () => ({ success: false, error: 'SYSTEMINFORMATION_UNAVAILABLE' }) },
+        async () => [
+          'Active Connections',
+          '',
+          '  Proto  Local Address          Foreign Address        State           PID',
+          '',
+          '  TCP    127.0.0.1:4321         0.0.0.0:0              LISTENING       4321'
+        ].join('\n')
+      )
+      await expect(fallbackScanner.scanAllWithCoverage()).resolves.toMatchObject({
+        coverage: { TCP: true, UDP: false },
+        ports: [expect.objectContaining({ protocol: 'TCP', port: 4321 })]
+      })
+    })
+
+    it('coalesces overlapping scans and rejects a transient total failure instead of relabelling stale ports as current', async () => {
+      const port = {
+        port: 5173,
+        pid: 1234,
+        processName: 'node.exe',
+        state: 'LISTENING' as const,
+        protocol: 'TCP' as const,
+        localAddress: '127.0.0.1:5173',
+        foreignAddress: '*:*',
+        source: 'systeminformation' as const
+      }
+      let resolvePrimary!: (result: { success: true; data: PortInfo[] }) => void
+      const primary = vi.fn()
+        .mockImplementationOnce(() => new Promise(resolve => {
+          resolvePrimary = resolve
+        }))
+      const netstat = vi.fn().mockRejectedValue(new Error('netstat temporarily unavailable'))
+      const scanner = new PortScanner(gateway, { listNetworkPorts: primary }, netstat)
+
+      const first = scanner.scanAll()
+      const second = scanner.scanAll()
+      expect(primary).toHaveBeenCalledTimes(1)
+      resolvePrimary({ success: true, data: [port] })
+
+      await expect(Promise.all([first, second])).resolves.toEqual([[port], [port]])
+
+      primary.mockRejectedValueOnce(new Error('systeminformation temporarily unavailable'))
+      await expect(scanner.scanAll()).rejects.toThrow('netstat temporarily unavailable')
+      expect(netstat).toHaveBeenCalledTimes(1)
+    })
+
+    it('enriches a port detail from the resident process snapshot without a full relationship scan', async () => {
+      const execute = vi.fn(async () => '"ProcessId","Name"\n"4321","slow-cim.exe"')
+      const scanner = new PortScanner(
+        { execute } as unknown as PowerShellGateway,
+        { listNetworkPorts: async () => ({ success: true, data: [] }) },
+        async () => [
+          'Active Connections',
+          '',
+          '  Proto  Local Address          Foreign Address        State           PID',
+          '',
+          '  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       4321',
+          '  TCP    127.0.0.1:5173         10.0.0.5:443           ESTABLISHED     4321'
+        ].join('\n')
+      )
+      const relationship: ProcessRelationship = {
+        ancestors: [],
+        self: {
+          pid: 4321,
+          ppid: 0,
+          name: 'node.exe',
+          command: 'node server.js',
+          cpu: 1,
+          memory: 128,
+          status: 'running',
+          startTime: 1,
+          type: 'dev-server',
+          childPids: [],
+          siblingPids: [],
+          threadCount: 4,
+          handleCount: 20,
+          ports: [5173],
+          relatedWindowHwnds: [],
+          cpuHistory: [],
+          memoryHistory: [],
+          commandLine: 'node server.js'
+        },
+        children: [],
+        descendants: [],
+        siblings: [],
+        relatedPorts: [],
+        relatedWindows: []
+      }
+      const getBasicRelationship = vi.fn(() => relationship)
+
+      await expect(scanner.getPortDetailIncremental(5173, { getBasicRelationship }))
+        .resolves.toMatchObject({
+          port: { processName: 'node.exe' },
+          process: { pid: 4321, commandLine: 'node server.js' },
+          connections: [{ state: 'ESTABLISHED', direction: 'inbound' }]
+        })
+      expect(getBasicRelationship).toHaveBeenCalledWith(4321)
+      expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('marks an active client socket without a listener as outbound', async () => {
+      const scanner = new PortScanner(
+        gateway,
+        { listNetworkPorts: async () => ({ success: true, data: [] }) },
+        async () => [
+          'Active Connections',
+          '',
+          '  Proto  Local Address          Foreign Address        State           PID',
+          '',
+          '  TCP    127.0.0.1:5173         10.0.0.5:443           ESTABLISHED     4321'
+        ].join('\n')
+      )
+
+      await expect(scanner.getPortDetailIncremental(5173)).resolves.toMatchObject({
+        connections: [{ state: 'ESTABLISHED', direction: 'outbound' }]
+      })
+    })
+
     it('writes an audit log when releasePort refuses a protected process', async () => {
       const scanner = new PortScanner()
       const auditSpy = vi.spyOn(auditLogger, 'log').mockImplementation(() => undefined)
@@ -322,6 +525,97 @@ describe('PortScanner Logic Tests', () => {
         auditSpy.mockRestore()
         warnSpy.mockRestore()
       }
+    })
+
+    it('releases an exact tuple through one generation-bound process object', async () => {
+      const execute = vi.fn(async (_script: string, options?: { parser?: (stdout: string) => unknown }) => (
+        options?.parser?.('true|node\n') ?? 'true|node\n'
+      ))
+      const scanner = new PortScanner(
+        { execute } as unknown as PowerShellGateway,
+        {
+          listNetworkPorts: async () => ({
+            success: true,
+            data: [
+              {
+                port: 3000,
+                pid: 5000,
+                processName: 'node.exe',
+                state: 'LISTENING',
+                protocol: 'UDP',
+                localAddress: '0.0.0.0:3000',
+                foreignAddress: '*:*'
+              },
+              {
+                port: 3000,
+                pid: 4242,
+                processName: 'node',
+                state: 'LISTENING',
+                protocol: 'TCP',
+                localAddress: '127.0.0.1:3000',
+                foreignAddress: '*:*'
+              }
+            ]
+          })
+        },
+        async () => ''
+      )
+      const killSpy = vi.spyOn(
+        scanner as unknown as { killProcessGracefully: (pid: number) => Promise<boolean> },
+        'killProcessGracefully'
+      ).mockResolvedValue(true)
+      const auditSpy = vi.spyOn(auditLogger, 'log').mockImplementation(() => undefined)
+
+      try {
+        await expect(scanner.releasePortTarget({
+          kind: 'port',
+          protocol: 'TCP',
+          localAddress: '127.0.0.1:3000',
+          port: 3000,
+          owner: { kind: 'process', pid: 4242, processStartedAt: 1_000 }
+        })).resolves.toBe(true)
+        expect(execute).toHaveBeenCalledOnce()
+        const script = execute.mock.calls[0]?.[0] ?? ''
+        expect(script).toContain('[System.Diagnostics.Process]::GetProcessById(4242)')
+        expect(script).toContain('$process.SafeHandle')
+        expect(script).toContain('$process.StartTime')
+        expect(script).toContain('$process.Kill()')
+        expect(script).not.toContain('$process.Kill($true)')
+        expect(killSpy).not.toHaveBeenCalled()
+        expect(execute.mock.invocationCallOrder[0]).toBeLessThan(auditSpy.mock.invocationCallOrder.at(-1) ?? Infinity)
+      } finally {
+        auditSpy.mockRestore()
+        killSpy.mockRestore()
+      }
+    })
+
+    it('uses the generation-bound handle name when cached enrichment is unresolved', async () => {
+      const execute = vi.fn(async (_script: string, options?: { parser?: (stdout: string) => unknown }) => (
+        options?.parser?.('true|node\n') ?? 'true|node\n'
+      ))
+      const scanner = new PortScanner(
+        { execute } as unknown as PowerShellGateway,
+        {
+          listNetworkPorts: async () => ({
+            success: true,
+            data: [{
+              port: 3000,
+              pid: 4242,
+              processName: 'PID:4242',
+              state: 'LISTENING',
+              protocol: 'TCP',
+              localAddress: '127.0.0.1:3000',
+              foreignAddress: '*:*'
+            }]
+          })
+        },
+        async () => ''
+      )
+
+      await expect(scanner.releasePortTarget({
+        kind: 'port', protocol: 'TCP', localAddress: '127.0.0.1:3000', port: 3000,
+        owner: { kind: 'process', pid: 4242, processStartedAt: 1_000 }
+      })).resolves.toBe(true)
     })
   })
 })

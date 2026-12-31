@@ -1,5 +1,8 @@
 import { useCallback, useRef, useState, useEffect, useMemo, type ReactNode } from 'react'
 import { useContainerSize } from '../../hooks/useContainerSize'
+import { useT } from '../../hooks/useT'
+
+export const PANEL_SPLITTER_SIZE_PX = 4
 
 /**
  * PanelSplitter -- a lightweight, dependency-free resizable panel
@@ -31,7 +34,7 @@ function normalizeTwoPaneSizes(
     return candidate
   }
 
-  const availableSize = totalSize - 4
+  const availableSize = totalSize - PANEL_SPLITTER_SIZE_PX
   if (availableSize <= 0) {
     return candidate
   }
@@ -74,6 +77,10 @@ interface PanelSplitterProps {
   minPanelWidth?: number
   /** Stack horizontal panes vertically when the splitter container is narrower than this width. */
   stackBelow?: number
+  /** Temporarily collapse one pane into a fixed focus rail without persisting over regular sizes. */
+  collapsedPane?: number
+  /** Focus rail size in pixels. Defaults to 48. */
+  collapsedSize?: number
   children: ReactNode[]
 }
 
@@ -86,8 +93,11 @@ export function PanelSplitter({
   onResize,
   minPanelWidth = 300,
   stackBelow,
+  collapsedPane,
+  collapsedSize = 48,
   children,
 }: PanelSplitterProps) {
+  const { t } = useT()
   // Enforce minimum panel width: if no minSizes provided, use minPanelWidth for all panes
   const effectiveMinSizes = useMemo(
     () => minSizes ?? Array.from({ length: children.length }, () => minPanelWidth),
@@ -95,7 +105,18 @@ export function PanelSplitter({
   )
   const containerRef = useRef<HTMLDivElement>(null)
   const containerSize = useContainerSize(containerRef)
-  const isStacked = direction === 'horizontal' && stackBelow !== undefined && containerSize.width > 0 && containerSize.width < stackBelow
+  const collapsedPaneIndex = Number.isInteger(collapsedPane)
+    && collapsedPane !== undefined
+    && collapsedPane >= 0
+    && collapsedPane < children.length
+    ? collapsedPane
+    : null
+  const hasCollapsedPane = collapsedPaneIndex !== null
+  const isStacked = !hasCollapsedPane
+    && direction === 'horizontal'
+    && stackBelow !== undefined
+    && containerSize.width > 0
+    && containerSize.width < stackBelow
   const effectiveDirection = isStacked ? 'vertical' : direction
   const [sizes, setSizes] = useState<number[]>(() => {
     if (storageKey) {
@@ -116,7 +137,7 @@ export function PanelSplitter({
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null)
 
   useEffect(() => {
-    if (isStacked) return
+    if (isStacked || hasCollapsedPane) return
 
     const totalSize = effectiveDirection === 'horizontal' ? containerSize.width : containerSize.height
     if (totalSize <= 0) return
@@ -137,7 +158,7 @@ export function PanelSplitter({
       onResize?.(normalizedSizes)
       return normalizedSizes
     })
-  }, [children.length, containerSize.height, containerSize.width, effectiveDirection, effectiveMinSizes, isStacked, maxSizes, onResize])
+  }, [children.length, containerSize.height, containerSize.width, effectiveDirection, effectiveMinSizes, hasCollapsedPane, isStacked, maxSizes, onResize])
 
   // Persist to localStorage
   useEffect(() => {
@@ -160,9 +181,9 @@ export function PanelSplitter({
       const startPos = isHorizontal ? startEvent.clientX : startEvent.clientY
       const startSizes = [...sizes]
 
-      // Number of splitter bars * 4px each
+      // Number of splitter bars * their rendered thickness.
       const splitterCount = children.length - 1
-      const splitterTotal = splitterCount * 4
+      const splitterTotal = splitterCount * PANEL_SPLITTER_SIZE_PX
       const availableSize = totalSize - splitterTotal
 
       const onPointerMove = (e: PointerEvent) => {
@@ -246,6 +267,7 @@ export function PanelSplitter({
   )
 
   const isHorizontal = effectiveDirection === 'horizontal'
+  const splitterTotal = Math.max(0, children.length - 1) * PANEL_SPLITTER_SIZE_PX
 
   return (
     <div
@@ -253,7 +275,8 @@ export function PanelSplitter({
       className={`panel-splitter-root flex ${isHorizontal ? 'flex-row' : 'flex-col'} h-full w-full`}
       data-testid="panel-splitter-root"
       data-splitter-storage-key={storageKey}
-      data-panel-mode={isStacked ? 'stacked' : 'split'}
+      data-panel-mode={hasCollapsedPane ? 'focus' : isStacked ? 'stacked' : 'split'}
+      data-collapsed-pane={collapsedPaneIndex ?? undefined}
       data-panel-breakpoint={containerSize.breakpoint}
       style={{
         // Prevent text selection while dragging
@@ -265,36 +288,52 @@ export function PanelSplitter({
           {/* Pane content */}
           <div
             className="h-full w-full min-w-0 min-h-0 overflow-hidden panel-splitter-pane"
-            style={isStacked
+            data-panel-collapsed={hasCollapsedPane ? String(i === collapsedPaneIndex) : undefined}
+            style={hasCollapsedPane
+              ? {
+                  flexBasis: i === collapsedPaneIndex ? `${Math.max(0, collapsedSize)}px` : '0px',
+                  flexGrow: i === collapsedPaneIndex ? 0 : 1,
+                  flexShrink: 0,
+                  transition: 'flex-basis 180ms ease, flex-grow 180ms ease'
+                }
+              : isStacked
               ? {
                   flexBasis: i === 0 ? 'min(42%, 320px)' : 'auto',
                   flexGrow: i === children.length - 1 ? 1 : 0,
                   flexShrink: i === 0 ? 0 : 1,
                   minHeight: 0
                 }
-              : { flexBasis: `${sizes[i]}%`, flexGrow: 0, flexShrink: 0 }}
+              : {
+                  // Percentages describe the pane-only area. Subtract each pane's proportional share of
+                  // the rendered splitter bars so panes + splitters exactly fit the container.
+                  flexBasis: `calc(${sizes[i]}% - ${(splitterTotal * (sizes[i] ?? 0)) / 100}px)`,
+                  flexGrow: 0,
+                  flexShrink: 0
+                }}
           >
             {child}
           </div>
 
           {/* Splitter bar between panes */}
-          {i < children.length - 1 && (
+          {!hasCollapsedPane && i < children.length - 1 && (
             <div
               className={`panel-splitter panel-splitter--${isHorizontal ? 'horizontal' : 'vertical'} ${
                 draggingIndex === i ? 'panel-splitter--dragging' : ''
               }`}
               data-testid={`panel-splitter-handle-${i}`}
               role="separator"
-              aria-label={`调整面板分隔条 ${i + 1}`}
+              aria-label={t('a11y.panelSplitter').replace('{{index}}', String(i + 1))}
               aria-orientation={isHorizontal ? 'vertical' : 'horizontal'}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={Math.round(sizes[i] ?? 0)}
-              aria-valuetext={`面板 ${i + 1} 占比 ${Math.round(sizes[i] ?? 0)}%`}
+              aria-valuetext={t('a11y.panelRatio')
+                .replace('{{index}}', String(i + 1))
+                .replace('{{ratio}}', String(Math.round(sizes[i] ?? 0)))}
               tabIndex={0}
               onPointerDown={(e) => handleDragStart(i, e)}
               onDoubleClick={handleDoubleClick}
-              title="双击重置面板比例"
+              title={t('a11y.panelReset')}
             />
           )}
         </PanelPane>

@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { useToast } from '../ui/Toast'
 import { CloseIcon, PlusIcon, TagIcon, CheckIcon } from '../icons'
+import { useT } from '../../hooks/useT'
+import i18n from '../../i18n'
 
 interface TagManagerDialogProps {
   isOpen: boolean
@@ -20,6 +22,7 @@ export function TagManagerDialog({
   currentTags,
   onSave
 }: TagManagerDialogProps) {
+  const { t, locale } = useT()
   const { showToast } = useToast()
   const [allTags, setAllTags] = useState<string[]>([])
   const [selectedTags, setSelectedTags] = useState<string[]>(currentTags)
@@ -43,7 +46,7 @@ export function TagManagerDialog({
         await window.devhub.tags.add(tag)
         setAllTags(prev => [...prev, tag])
       } catch (error) {
-        showToast('error', error instanceof Error ? error.message : '添加标签失败')
+        showToast('error', error instanceof Error ? error.message : t('project.tagManager.addFailed'))
       }
     }
     setNewTag('')
@@ -56,7 +59,7 @@ export function TagManagerDialog({
         setAllTags(prev => prev.filter(t => t !== tag))
         setSelectedTags(prev => prev.filter(t => t !== tag))
       } catch (error) {
-        showToast('error', error instanceof Error ? error.message : '删除标签失败')
+        showToast('error', error instanceof Error ? error.message : t('project.tagManager.deleteFailed'))
       }
     }
     setShowDeleteConfirm(null)
@@ -76,7 +79,7 @@ export function TagManagerDialog({
       await onSave(selectedTags)
       onClose()
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '保存标签失败')
+      showToast('error', error instanceof Error ? error.message : t('project.tagManager.saveFailed'))
     } finally {
       setIsSaving(false)
     }
@@ -124,7 +127,7 @@ export function TagManagerDialog({
                     transformOrigin: 'left center'
                   }}
                 >
-                  管理标签
+                  {t('project.tagManager.title')}
                 </h2>
                 <p className="text-xs text-text-muted truncate max-w-[200px]">{projectName}</p>
               </div>
@@ -132,6 +135,7 @@ export function TagManagerDialog({
             <button
               onClick={onClose}
               className="btn-icon-sm text-text-muted hover:text-text-primary"
+              aria-label={t('project.tagManager.close')}
             >
               <CloseIcon size={20} />
             </button>
@@ -141,9 +145,9 @@ export function TagManagerDialog({
           <div className="p-6 space-y-5 relative z-10">
             {/* Existing Tags */}
             <div>
-              <h3 className="text-sm font-semibold text-text-secondary mb-3 uppercase tracking-wide">选择标签</h3>
+              <h3 className="text-sm font-semibold text-text-secondary mb-3 uppercase tracking-wide">{t('project.tagManager.select')}</h3>
               {allTags.length === 0 ? (
-                <p className="text-text-muted text-sm italic">暂无标签，请先创建</p>
+                <p className="text-text-muted text-sm italic">{t('project.tagManager.empty')}</p>
               ) : (
                 <div className="flex flex-wrap gap-2">
                   {allTags.map(tag => (
@@ -162,7 +166,7 @@ export function TagManagerDialog({
                       <button
                         onClick={() => setShowDeleteConfirm(tag)}
                         className="p-1 text-text-muted hover:text-error opacity-0 group-hover:opacity-100 transition-opacity"
-                        title="删除标签"
+                        title={t('project.tagManager.delete')}
                       >
                         <CloseIcon size={12} />
                       </button>
@@ -174,14 +178,14 @@ export function TagManagerDialog({
 
             {/* Add New Tag */}
             <div>
-              <h3 className="text-sm font-semibold text-text-secondary mb-3 uppercase tracking-wide">创建新标签</h3>
+              <h3 className="text-sm font-semibold text-text-secondary mb-3 uppercase tracking-wide">{t('project.tagManager.create')}</h3>
               <div className="flex gap-2">
                 <input
                   type="text"
                   value={newTag}
                   onChange={e => setNewTag(e.target.value)}
                   onKeyDown={e => e.key === 'Enter' && handleAddTag()}
-                  placeholder="输入标签名..."
+                  placeholder={t('project.tagManager.placeholder')}
                   className="flex-1 px-4 py-2 bg-surface-800 border-2 border-surface-600 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent radius-sm"
                   maxLength={20}
                 />
@@ -202,14 +206,14 @@ export function TagManagerDialog({
               onClick={onClose}
               className="px-4 py-2.5 text-text-secondary hover:bg-surface-800 transition-colors radius-sm"
             >
-              取消
+              {t('project.tagManager.cancel')}
             </button>
             <button
               onClick={handleSave}
               disabled={isSaving}
               className="px-4 py-2.5 bg-accent text-white font-medium hover:bg-accent-600 disabled:opacity-50 transition-all border-l-2 border-accent radius-sm"
             >
-              {isSaving ? '保存中...' : '保存'}
+              {isSaving ? t('project.tagManager.saving') : t('project.tagManager.save')}
             </button>
           </div>
         </div>
@@ -218,9 +222,12 @@ export function TagManagerDialog({
       {/* Delete Tag Confirmation */}
       <ConfirmDialog
         isOpen={!!showDeleteConfirm}
-        title="删除标签"
-        message={`确定要删除标签 "${showDeleteConfirm}" 吗？这将从所有项目中移除该标签。`}
-        confirmText="删除"
+        title={t('project.tagManager.delete')}
+        message={String(i18n.t('project.tagManager.deleteMessage', {
+          lng: locale,
+          tag: showDeleteConfirm ?? '',
+        }))}
+        confirmText={t('project.tagManager.delete')}
         variant="danger"
         onConfirm={() => showDeleteConfirm && handleRemoveTag(showDeleteConfirm)}
         onCancel={() => setShowDeleteConfirm(null)}

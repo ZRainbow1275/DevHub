@@ -1,77 +1,80 @@
 import { createElement, type ComponentType, type CSSProperties, type ReactElement, type SVGProps } from 'react'
-import {
-  AlertTriangle,
-  AppWindow,
-  ArrowUpDown,
-  BarChart3,
-  Bell,
-  Bolt,
-  Bot,
-  Brain,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Clock,
-  Code,
-  Copy,
-  Cpu,
-  Download,
-  Edit2,
-  ExternalLink,
-  Eye,
-  FileText,
-  Filter,
-  Flame,
-  Folder,
-  GitBranch,
-  Globe,
-  Grid2X2,
-  HelpCircle,
-  Info,
-  LayoutDashboard,
-  List,
-  Lock,
-  Maximize2,
-  Menu,
-  Minus,
-  Monitor,
-  Network,
-  Package,
-  Palette,
-  Pause,
-  Pencil,
-  PictureInPicture2,
-  Pin,
-  Play,
-  Plus,
-  RefreshCw,
-  ScanLine,
-  Search,
-  Settings,
-  Skull,
-  Square,
-  Tag,
-  Terminal,
-  Trash2,
-  Upload,
-  Wrench,
-  X,
-  XCircle,
-  Zap,
-} from 'lucide-react'
-import {
-  IconAdjustments,
-  IconBox,
-  IconCpu,
-  IconDatabase,
-  IconForms,
-  IconLayoutDashboard,
-  IconPalette,
-  IconSettings,
-} from '@tabler/icons-react'
+import AlertTriangle from 'lucide-react/dist/esm/icons/triangle-alert.mjs'
+import AppWindow from 'lucide-react/dist/esm/icons/app-window.mjs'
+import ArrowUpDown from 'lucide-react/dist/esm/icons/arrow-up-down.mjs'
+import BarChart3 from 'lucide-react/dist/esm/icons/chart-column.mjs'
+import Bell from 'lucide-react/dist/esm/icons/bell.mjs'
+import Bolt from 'lucide-react/dist/esm/icons/bolt.mjs'
+import Bookmark from 'lucide-react/dist/esm/icons/bookmark.mjs'
+import Bot from 'lucide-react/dist/esm/icons/bot.mjs'
+import Brain from 'lucide-react/dist/esm/icons/brain.mjs'
+import Check from 'lucide-react/dist/esm/icons/check.mjs'
+import CheckCircle2 from 'lucide-react/dist/esm/icons/circle-check.mjs'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
+import ChevronLeft from 'lucide-react/dist/esm/icons/chevron-left.mjs'
+import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
+import ChevronUp from 'lucide-react/dist/esm/icons/chevron-up.mjs'
+import Clock from 'lucide-react/dist/esm/icons/clock.mjs'
+import Code from 'lucide-react/dist/esm/icons/code.mjs'
+import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
+import Cpu from 'lucide-react/dist/esm/icons/cpu.mjs'
+import Download from 'lucide-react/dist/esm/icons/download.mjs'
+import Edit2 from 'lucide-react/dist/esm/icons/pen.mjs'
+import Ellipsis from 'lucide-react/dist/esm/icons/ellipsis.mjs'
+import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
+import Eye from 'lucide-react/dist/esm/icons/eye.mjs'
+import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
+import Filter from 'lucide-react/dist/esm/icons/funnel.mjs'
+import Flame from 'lucide-react/dist/esm/icons/flame.mjs'
+import Folder from 'lucide-react/dist/esm/icons/folder.mjs'
+import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
+import Globe from 'lucide-react/dist/esm/icons/globe.mjs'
+import Grid2X2 from 'lucide-react/dist/esm/icons/grid-2x2.mjs'
+import HelpCircle from 'lucide-react/dist/esm/icons/circle-question-mark.mjs'
+import Info from 'lucide-react/dist/esm/icons/info.mjs'
+import Layers3 from 'lucide-react/dist/esm/icons/layers.mjs'
+import LayoutDashboard from 'lucide-react/dist/esm/icons/layout-dashboard.mjs'
+import List from 'lucide-react/dist/esm/icons/list.mjs'
+import Lock from 'lucide-react/dist/esm/icons/lock.mjs'
+import Maximize2 from 'lucide-react/dist/esm/icons/maximize-2.mjs'
+import MemoryStick from 'lucide-react/dist/esm/icons/memory-stick.mjs'
+import Menu from 'lucide-react/dist/esm/icons/menu.mjs'
+import Minus from 'lucide-react/dist/esm/icons/minus.mjs'
+import Monitor from 'lucide-react/dist/esm/icons/monitor.mjs'
+import Network from 'lucide-react/dist/esm/icons/network.mjs'
+import Package from 'lucide-react/dist/esm/icons/package.mjs'
+import Palette from 'lucide-react/dist/esm/icons/palette.mjs'
+import Pause from 'lucide-react/dist/esm/icons/pause.mjs'
+import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
+import PictureInPicture2 from 'lucide-react/dist/esm/icons/picture-in-picture-2.mjs'
+import Pin from 'lucide-react/dist/esm/icons/pin.mjs'
+import Play from 'lucide-react/dist/esm/icons/play.mjs'
+import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw.mjs'
+import RotateCw from 'lucide-react/dist/esm/icons/rotate-cw.mjs'
+import ScanLine from 'lucide-react/dist/esm/icons/scan-line.mjs'
+import Search from 'lucide-react/dist/esm/icons/search.mjs'
+import Settings from 'lucide-react/dist/esm/icons/settings.mjs'
+import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
+import Skull from 'lucide-react/dist/esm/icons/skull.mjs'
+import Sparkles from 'lucide-react/dist/esm/icons/sparkles.mjs'
+import Square from 'lucide-react/dist/esm/icons/square.mjs'
+import Tag from 'lucide-react/dist/esm/icons/tag.mjs'
+import Terminal from 'lucide-react/dist/esm/icons/terminal.mjs'
+import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
+import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
+import Wrench from 'lucide-react/dist/esm/icons/wrench.mjs'
+import X from 'lucide-react/dist/esm/icons/x.mjs'
+import XCircle from 'lucide-react/dist/esm/icons/circle-x.mjs'
+import Zap from 'lucide-react/dist/esm/icons/zap.mjs'
+import IconAdjustments from '@tabler/icons-react/dist/esm/icons/IconAdjustments.mjs'
+import IconBox from '@tabler/icons-react/dist/esm/icons/IconBox.mjs'
+import IconCpu from '@tabler/icons-react/dist/esm/icons/IconCpu.mjs'
+import IconDatabase from '@tabler/icons-react/dist/esm/icons/IconDatabase.mjs'
+import IconForms from '@tabler/icons-react/dist/esm/icons/IconForms.mjs'
+import IconLayoutDashboard from '@tabler/icons-react/dist/esm/icons/IconLayoutDashboard.mjs'
+import IconPalette from '@tabler/icons-react/dist/esm/icons/IconPalette.mjs'
+import IconSettings from '@tabler/icons-react/dist/esm/icons/IconSettings.mjs'
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -87,18 +90,21 @@ import {
   RocketLaunchIcon,
   SparklesIcon,
 } from '@heroicons/react/24/outline'
-import {
-  SiAnthropic,
-  SiAnthropicHex,
-  SiClaude,
-  SiClaudeHex,
-  SiGithub,
-  SiGithubHex,
-  SiGoogle,
-  SiGoogleHex,
-  SiGooglegemini,
-  SiGooglegeminiHex,
-} from '@icons-pack/react-simple-icons'
+import SiAnthropic, { defaultColor as SiAnthropicHex } from '@icons-pack/react-simple-icons/icons/SiAnthropic.mjs'
+import SiClaude, { defaultColor as SiClaudeHex } from '@icons-pack/react-simple-icons/icons/SiClaude.mjs'
+import SiGithub, { defaultColor as SiGithubHex } from '@icons-pack/react-simple-icons/icons/SiGithub.mjs'
+import SiGoogle, { defaultColor as SiGoogleHex } from '@icons-pack/react-simple-icons/icons/SiGoogle.mjs'
+import SiGooglegemini, { defaultColor as SiGooglegeminiHex } from '@icons-pack/react-simple-icons/icons/SiGooglegemini.mjs'
+import SiNpm, { defaultColor as SiNpmHex } from '@icons-pack/react-simple-icons/icons/SiNpm.mjs'
+import SiPnpm, { defaultColor as SiPnpmHex } from '@icons-pack/react-simple-icons/icons/SiPnpm.mjs'
+import SiYarn, { defaultColor as SiYarnHex } from '@icons-pack/react-simple-icons/icons/SiYarn.mjs'
+import SiPython, { defaultColor as SiPythonHex } from '@icons-pack/react-simple-icons/icons/SiPython.mjs'
+import SiAnaconda, { defaultColor as SiAnacondaHex } from '@icons-pack/react-simple-icons/icons/SiAnaconda.mjs'
+import SiPoetry, { defaultColor as SiPoetryHex } from '@icons-pack/react-simple-icons/icons/SiPoetry.mjs'
+import SiRust, { defaultColor as SiRustHex } from '@icons-pack/react-simple-icons/icons/SiRust.mjs'
+import SiGo, { defaultColor as SiGoHex } from '@icons-pack/react-simple-icons/icons/SiGo.mjs'
+import SiApachemaven, { defaultColor as SiApachemavenHex } from '@icons-pack/react-simple-icons/icons/SiApachemaven.mjs'
+import SiGradle, { defaultColor as SiGradleHex } from '@icons-pack/react-simple-icons/icons/SiGradle.mjs'
 import type { IconLibrary } from '@shared/icon-library'
 import openAILogoUrl from '../icons/brand-logos/openai-symbol.svg'
 
@@ -157,6 +163,7 @@ export const RENDERER_ICON_REGISTRY = {
     BarChart3: svgIcon(BarChart3),
     Bell: svgIcon(Bell),
     Bolt: svgIcon(Bolt),
+    Bookmark: svgIcon(Bookmark),
     Bot: svgIcon(Bot),
     Brain: svgIcon(Brain),
     Check: svgIcon(Check),
@@ -171,6 +178,7 @@ export const RENDERER_ICON_REGISTRY = {
     Cpu: svgIcon(Cpu),
     Download: svgIcon(Download),
     Edit2: svgIcon(Edit2),
+    Ellipsis: svgIcon(Ellipsis),
     ExternalLink: svgIcon(ExternalLink),
     Eye: svgIcon(Eye),
     FileText: svgIcon(FileText),
@@ -182,10 +190,12 @@ export const RENDERER_ICON_REGISTRY = {
     Grid2X2: svgIcon(Grid2X2),
     HelpCircle: svgIcon(HelpCircle),
     Info: svgIcon(Info),
+    Layers3: svgIcon(Layers3),
     LayoutDashboard: svgIcon(LayoutDashboard),
     List: svgIcon(List),
     Lock: svgIcon(Lock),
     Maximize2: svgIcon(Maximize2),
+    MemoryStick: svgIcon(MemoryStick),
     Menu: svgIcon(Menu),
     Minus: svgIcon(Minus),
     Monitor: svgIcon(Monitor),
@@ -199,10 +209,13 @@ export const RENDERER_ICON_REGISTRY = {
     Play: svgIcon(Play),
     Plus: svgIcon(Plus),
     RefreshCw: svgIcon(RefreshCw),
+    RotateCw: svgIcon(RotateCw),
     ScanLine: svgIcon(ScanLine),
     Search: svgIcon(Search),
     Settings: svgIcon(Settings),
+    ShieldAlert: svgIcon(ShieldAlert),
     Skull: svgIcon(Skull),
+    Sparkles: svgIcon(Sparkles),
     Square: svgIcon(Square),
     Tag: svgIcon(Tag),
     Terminal: svgIcon(Terminal),
@@ -244,6 +257,16 @@ export const RENDERER_ICON_REGISTRY = {
     GitHub: svgIcon(SiGithub, SiGithubHex),
     Google: svgIcon(SiGoogle, SiGoogleHex),
     GoogleGemini: svgIcon(SiGooglegemini, SiGooglegeminiHex),
+    Npm: svgIcon(SiNpm, SiNpmHex),
+    Pnpm: svgIcon(SiPnpm, SiPnpmHex),
+    Yarn: svgIcon(SiYarn, SiYarnHex),
+    Python: svgIcon(SiPython, SiPythonHex),
+    Anaconda: svgIcon(SiAnaconda, SiAnacondaHex),
+    Poetry: svgIcon(SiPoetry, SiPoetryHex),
+    Rust: svgIcon(SiRust, SiRustHex),
+    Go: svgIcon(SiGo, SiGoHex),
+    ApacheMaven: svgIcon(SiApachemaven, SiApachemavenHex),
+    Gradle: svgIcon(SiGradle, SiGradleHex),
     OpenAI: assetIcon(openAILogoUrl),
   },
 } satisfies Record<IconLibrary, Record<string, RendererIconEntry>>

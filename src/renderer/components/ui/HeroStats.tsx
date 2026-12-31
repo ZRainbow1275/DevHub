@@ -1,5 +1,6 @@
 import { useProjectStore } from '../../stores/projectStore'
 import { useScannerStore } from '../../stores/scannerStore'
+import { useT } from '../../hooks/useT'
 
 interface HeroStatProps {
   value: number
@@ -12,7 +13,7 @@ interface HeroStatProps {
  * Auto-scale font size based on digit count.
  * 5+ digits get progressively smaller.
  */
-function getValueFontSize(value: number): string {
+export function getValueFontSize(value: number): string {
   const digits = String(value).length
   if (digits >= 6) return '18px'
   if (digits >= 5) return '22px'
@@ -36,22 +37,24 @@ function HeroStat({ value, label, delta, variant = 'default' }: HeroStatProps) {
         background: variant !== 'default' ? `color-mix(in srgb, ${borderColor} 5%, transparent)` : undefined
       }}
     >
-      <span
-        className="hero-stat-value font-bold text-text-primary tabular-nums flex-shrink-0"
-        style={{
-          fontFamily: 'var(--font-display)',
-          fontSize: getValueFontSize(value),
-          lineHeight: 1.1,
-          letterSpacing: 'var(--typo-heading-spacing, 0.05em)'
-        }}
-      >
-        {value.toLocaleString()}
-      </span>
-      {delta !== undefined && delta !== 0 && (
-        <span className={`text-[10px] flex-shrink-0 ${delta > 0 ? 'text-green-400' : 'text-red-400'}`}>
-          ({delta > 0 ? '+' : ''}{delta})
+      <div className="flex min-w-0 items-baseline gap-1">
+        <span
+          className="hero-stat-value font-bold text-text-primary tabular-nums flex-shrink-0"
+          style={{
+            fontFamily: 'var(--font-display)',
+            fontSize: `min(${getValueFontSize(value)}, var(--hero-stat-value-max-size, 32px))`,
+            lineHeight: 1.1,
+            letterSpacing: 'var(--typo-heading-spacing, 0.05em)'
+          }}
+        >
+          {value.toLocaleString()}
         </span>
-      )}
+        {delta !== undefined && delta !== 0 && (
+          <span className={`text-[10px] flex-shrink-0 ${delta > 0 ? 'text-green-400' : 'text-red-400'}`}>
+            ({delta > 0 ? '+' : ''}{delta})
+          </span>
+        )}
+      </div>
       <span
         className="hero-stat-label text-xs text-text-muted whitespace-nowrap flex-shrink-0"
         style={{
@@ -66,6 +69,7 @@ function HeroStat({ value, label, delta, variant = 'default' }: HeroStatProps) {
 }
 
 export function HeroStats() {
+  const { t } = useT()
   const projects = useProjectStore(s => s.projects)
   const summary = useScannerStore(s => s.summary)
   const summaryDelta = useScannerStore(s => s.summaryDelta)
@@ -90,32 +94,30 @@ export function HeroStats() {
       >
         <HeroStat
           value={runningCount}
-          label="运行中"
+          label={t('heroStats.running')}
           variant={runningCount > 0 ? 'success' : 'default'}
         />
         <HeroStat
           value={processCount}
-          label="进程"
+          label={t('heroStats.processes')}
           delta={summaryDelta.processCount}
           variant={processCount > 0 ? 'accent' : 'default'}
         />
         <HeroStat
           value={portCount}
-          label="端口"
+          label={t('heroStats.ports')}
           delta={summaryDelta.activePortCount}
           variant={portCount > 0 ? 'accent' : 'default'}
         />
-        {aiToolCount > 0 && (
-          <HeroStat
-            value={aiToolCount}
-            label="AI 工具"
-            delta={summaryDelta.aiToolCount}
-            variant="success"
-          />
-        )}
+        <HeroStat
+          value={aiToolCount}
+          label={t('heroStats.aiTools')}
+          delta={summaryDelta.aiToolCount}
+          variant="success"
+        />
         <HeroStat
           value={errorCount}
-          label="错误"
+          label={t('heroStats.errors')}
           variant={errorCount > 0 ? 'error' : 'default'}
         />
       </div>

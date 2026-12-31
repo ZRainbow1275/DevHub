@@ -38,6 +38,8 @@ describe('navigateMonitorTab', () => {
 
     expect(openMonitor).toHaveBeenCalledTimes(1)
     expect(navigate).toHaveBeenCalledTimes(1)
+    const openEvent = openMonitor.mock.calls[0][0] as CustomEvent<{ tab?: string; pid?: number }>
+    expect(openEvent.detail).toEqual({ tab: 'process', pid: 4242 })
     const event = navigate.mock.calls[0][0] as CustomEvent<{ tab?: string; pid?: number }>
     expect(event.detail?.tab).toBe('process')
     expect(event.detail?.pid).toBe(4242)
@@ -65,7 +67,7 @@ describe('navigateMonitorTab', () => {
 
     navigateMonitorTab('process', { detail: { pid: 99 } })
 
-    expect(invoke).toHaveBeenCalledWith('monitor.process')
+    expect(invoke).toHaveBeenCalledWith('monitor.process', { pid: 99 })
     // The local event would be trapped inside the popout and never reach the main
     // window, so it must NOT be used on the happy path.
     expect(localListener).not.toHaveBeenCalled()
@@ -96,7 +98,7 @@ describe('navigateMonitorTab', () => {
 
     navigateMonitorTab('process', { detail: { pid: 7 } })
 
-    expect(invoke).toHaveBeenCalledWith('monitor.process')
+    expect(invoke).toHaveBeenCalledWith('monitor.process', { pid: 7 })
     // The catch() degrades to the local event so the action never silently dies.
     await vi.waitFor(() => expect(localListener).toHaveBeenCalledTimes(1))
     const event = localListener.mock.calls[0][0] as CustomEvent<{ tab?: string; pid?: number }>

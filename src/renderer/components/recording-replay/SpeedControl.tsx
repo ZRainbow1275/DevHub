@@ -15,7 +15,7 @@ export function SpeedControl({ onPause, onPlay, onSpeedChange, paused, speed }: 
   return (
     <div className="flex flex-wrap items-center gap-2">
       <button className="btn-secondary" data-testid="replay-play-toggle" onClick={paused ? onPlay : onPause} type="button">
-        {paused ? '播放' : '暂停'}
+        {paused ? t('replay.play', 'Play') : t('replay.pause', 'Pause')}
       </button>
       <div className="flex flex-wrap gap-1" role="group" aria-label={t('replay.speed', 'Replay speed')}>
         {SPEEDS.map(value => (

@@ -40,14 +40,14 @@ describe('Cursor/Copilot title detection', () => {
     const parser = new CursorTitleParser()
     const events = parser.parseChunk('Cursor - Editing main.ts', context('cursor'))
 
-    expect(events[0]).toMatchObject({ tool: 'cursor', stream: 'title', rawSource: 'window-title', phase: 'working', confidence: 0.6, payload: { titlePhase: 'editing' } })
+    expect(events[0]).toMatchObject({ tool: 'cursor', stream: 'title', rawSource: 'window-title', phase: 'working', eventType: 'phase_marker', progress: null, confidence: 0.6, payload: { titlePhase: 'editing' } })
   })
 
   it('parses Copilot suggesting titles as thinking', () => {
     const parser = new CopilotTitleParser()
     const events = parser.parseChunk('Visual Studio Code - main.ts (Copilot suggesting)', context('copilot'))
 
-    expect(events[0]).toMatchObject({ tool: 'copilot', rawSource: 'window-title', phase: 'thinking', confidence: 0.5, payload: { titlePhase: 'thinking' } })
+    expect(events[0]).toMatchObject({ tool: 'copilot', rawSource: 'window-title', phase: 'thinking', eventType: 'phase_marker', progress: null, confidence: 0.5, payload: { titlePhase: 'thinking' } })
   })
 
   it('marks title spoofing as unknown when process whitelist fails', () => {

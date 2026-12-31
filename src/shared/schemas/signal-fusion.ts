@@ -6,11 +6,24 @@ export const SIGNAL_SOURCES = [
   'process_cpu_io',
   'task_queue',
   'watchdog',
-  'user_feedback'
+  'user_feedback',
+  // source: 01-spec §3.4 — new content/state sources (kept additive; existing sources preserved).
+  'console_content', // ConsoleBridge read-screen parsed into real phase/progress
+  'spinner_present', // braille spinner present -> BUSY veto signal (never counts toward completion)
+  'ever_active'      // ever-active completion gate (non-weighted gate, see 01-spec §3.2)
 ] as const
 
 export const signalSourceSchema = z.enum(SIGNAL_SOURCES)
 export type SignalSource = z.infer<typeof signalSourceSchema>
+
+// source: 01-spec §3.4 — default weight rebalance (0503-15-B: real CLI signals weighted highest;
+// heuristics demoted to assist). spinner_present/ever_active are veto/gate signals (weight 0, not
+// part of the weighted completion sum). The authoritative runtime default lives in a single
+// source: RAW_DEFAULT_SIGNAL_WEIGHTS (main/services/detection/WeightProfile.ts), normalized via
+// normalizeWeights() before it is validated by signalWeightMapSchema. A prior divergent
+// DEFAULT_SIGNAL_WEIGHTS constant here was removed (finding #25): it summed to 1.2 (would fail
+// signalWeightMapSchema), had zero consumers, and diverged from the runtime defaults, undermining
+// ZOD-SINGLE-SOURCE. Do not reintroduce a second default-weight table in this file.
 
 export const weightProfileIdSchema = z.enum(['default', 'cli-heavy', 'window-heavy', 'user-custom'])
 export type WeightProfileId = z.infer<typeof weightProfileIdSchema>

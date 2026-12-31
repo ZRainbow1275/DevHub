@@ -3,7 +3,6 @@ import { APP_SETTINGS_CHANGE_EVENT, type AppSettings, type InformationDensity, t
 import { popoutThemeSyncPayloadSchema } from '@shared/schemas/r8-runtime'
 import {
   DEFAULT_THEME_STATE,
-  applyThemeDecorationToDocument,
   applyThemeStateToDocument,
   getPaletteDesignState,
   getPresetState,
@@ -93,9 +92,19 @@ function applySystemMotionPreference(state: ThemeState): ThemeState {
 }
 
 export function useTheme() {
+  // Keep the chosen motion level in state; the system override is only for the document.
   const [themeState, setThemeState] = useState<ThemeState>(DEFAULT_THEME_STATE)
   const [fontStatus, setFontStatus] = useState<FontStatus>('idle')
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const applySettings = useCallback((settings: AppSettings | null) => {
+    const resolved = resolveThemeState(settings, readSystemThemePreference())
+    setThemeState(current =>
+      current.palette === resolved.palette && current.density === resolved.density &&
+      current.radiusFamily === resolved.radiusFamily && current.motionLevel === resolved.motionLevel ? current : resolved
+    )
+    applyThemeStateToDocument(applySystemMotionPreference(resolved), document, resolveEffectiveThemeDecoration(settings))
+    applyHolidayThemeToDocument(resolveHolidayTheme(settings?.appearance))
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -103,34 +112,18 @@ export function useTheme() {
     window.devhub?.settings?.get?.()
       .then((settings: AppSettings | null) => {
         if (cancelled) return
-        const resolved = resolveThemeState(settings, readSystemThemePreference(), readSystemMotionPreference())
-        const holiday = resolveHolidayTheme(settings?.appearance)
-        const decoration = resolveEffectiveThemeDecoration(settings)
-        setThemeState(resolved)
-        applyThemeStateToDocument(resolved)
-        applyHolidayThemeToDocument(holiday)
-        applyThemeDecorationToDocument(decoration)
+        applySettings(settings)
       })
       .catch(() => {
-        if (!cancelled) applyThemeStateToDocument(DEFAULT_THEME_STATE)
+        if (!cancelled) applyThemeStateToDocument(applySystemMotionPreference(DEFAULT_THEME_STATE))
       })
 
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [applySettings])
 
   useEffect(() => {
-    const applySettings = (settings: AppSettings) => {
-      const resolved = resolveThemeState(settings, readSystemThemePreference(), readSystemMotionPreference())
-      const holiday = resolveHolidayTheme(settings.appearance)
-      const decoration = resolveEffectiveThemeDecoration(settings)
-      setThemeState(resolved)
-      applyThemeStateToDocument(resolved)
-      applyHolidayThemeToDocument(holiday)
-      applyThemeDecorationToDocument(decoration)
-    }
-
     const handleSettingsChange = (event: Event) => {
       const settings = (event as CustomEvent<AppSettings>).detail
       if (settings?.appearance) applySettings(settings)
@@ -164,7 +157,7 @@ export function useTheme() {
       darkQuery?.removeEventListener?.('change', handleSystemThemeChange)
       motionQuery?.removeEventListener?.('change', handleSystemMotionChange)
     }
-  }, [])
+  }, [applySettings])
 
   useEffect(() => {
     return window.devhub?.r8?.popout?.onBridgeMessage?.((message) => {
@@ -172,16 +165,10 @@ export function useTheme() {
       const parsed = popoutThemeSyncPayloadSchema.safeParse(message.value)
       if (!parsed.success) return
       const syncedSettings = parsed.data.settings as unknown as AppSettings
-      const resolved = resolveThemeState(syncedSettings, readSystemThemePreference(), readSystemMotionPreference())
-      const holiday = resolveHolidayTheme(syncedSettings.appearance)
-      const decoration = resolveEffectiveThemeDecoration(syncedSettings)
-      setThemeState(resolved)
-      applyThemeStateToDocument(resolved)
-      applyHolidayThemeToDocument(holiday)
-      applyThemeDecorationToDocument(decoration)
+      applySettings(syncedSettings)
       window.dispatchEvent(new CustomEvent<AppSettings>(APP_SETTINGS_CHANGE_EVENT, { detail: syncedSettings }))
     })
-  }, [])
+  }, [applySettings])
 
   useEffect(() => {
     return () => {
@@ -196,12 +183,11 @@ export function useTheme() {
 
     if (transitionTimerRef.current) clearTimeout(transitionTimerRef.current)
 
-    const effectiveState = applySystemMotionPreference(nextState)
-    setThemeState(effectiveState)
-    applyThemeStateToDocument(effectiveState)
+    setThemeState(nextState)
+    applyThemeStateToDocument(applySystemMotionPreference(nextState))
 
     const fontsLoaded = await Promise.race([
-      preloadFontsForTheme(effectiveState.palette),
+      preloadFontsForTheme(nextState.palette),
       new Promise<boolean>(resolve => setTimeout(() => resolve(false), FONT_TIMEOUT_MS))
     ])
     setFontStatus(fontsLoaded ? 'loaded' : 'failed')
@@ -212,9 +198,11 @@ export function useTheme() {
     }, getTransitionMs(root))
 
     if (persist) {
-      await window.devhub?.settings?.update?.(toAppearanceUpdate(effectiveState))
+      await window.devhub?.settings?.update?.(toAppearanceUpdate(nextState))
     }
   }, [])
+
+  const previewThemeState = useCallback((state: ThemeState) => applyThemeState(state, false), [applyThemeState])
 
   const setTheme = useCallback(async (name: ThemeName) => {
     const palette = normalizePalette(name)
@@ -243,6 +231,7 @@ export function useTheme() {
   return {
     theme: themeState.palette,
     themeState,
+    previewThemeState,
     setTheme,
     setDensity,
     setRadiusFamily,

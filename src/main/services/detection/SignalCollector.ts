@@ -29,7 +29,7 @@ export interface SignalCollectionInput {
   config: DetectionWeightConfig
   toolConfig?: AIToolDetectionConfig
   cliParse?: {
-    progress: number
+    progress: number | null
     confidence: number
     observedAt: number
     line: string
@@ -85,7 +85,10 @@ export function collectDetectionSignals(input: SignalCollectionInput): Collected
   if (cliParse) {
     const normalizedProgress = cliParse.phase === 'completed' || cliParse.eventType === 'completion'
       ? 1
-      : cliParse.progress
+      : cliParse.progress ?? 0
+    const progressEvidence = cliParse.progress === null
+      ? 'without explicit progress'
+      : `${Math.round(normalizedProgress * 100)}%`
     signalResults.push(signal({
       name: 'cli_parse',
       kind: 'event',
@@ -93,7 +96,7 @@ export function collectDetectionSignals(input: SignalCollectionInput): Collected
       normalized: normalizedProgress,
       confidence: cliParse.confidence,
       triggeredAt: cliParse.observedAt,
-      reason: `CLI parser ${cliParse.phase} ${Math.round(normalizedProgress * 100)}% from ${cliParse.rawSource ?? 'unknown'}: ${cliParse.line}`
+      reason: `CLI parser ${cliParse.phase} ${progressEvidence} from ${cliParse.rawSource ?? 'unknown'}: ${cliParse.line}`
     }))
   }
 
@@ -147,9 +150,14 @@ export function collectDetectionSignals(input: SignalCollectionInput): Collected
 
   const scored = scoreSignals(signalResults, weightsFromConfig(config, cliParse ? cliParse.weight ?? 0.8 : 0))
 
+  const activeIndicators = activeSignalNames(scored.contributions)
+  if (cliParse && ['thinking', 'working', 'validating'].includes(cliParse.phase) && !activeIndicators.includes('cli_parse')) {
+    activeIndicators.unshift('cli_parse')
+  }
+
   return {
     completionScore: scored.totalScore,
-    activeIndicators: activeSignalNames(scored.contributions),
+    activeIndicators,
     signalResults,
     signalContributions: scored.contributions
   }

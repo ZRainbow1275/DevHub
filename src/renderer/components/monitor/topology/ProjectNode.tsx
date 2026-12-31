@@ -3,10 +3,12 @@ import { Handle, Position } from '@xyflow/react'
 import type { Node, NodeProps } from '@xyflow/react'
 import type { ProcessTopologyNodeData } from '@shared/types-extended'
 import { FolderIcon } from '../../icons'
+import { useT } from '../../../hooks/useT'
 
 type ProjectNodeProps = NodeProps<Node<ProcessTopologyNodeData>>
 
 export const ProjectNode = memo(function ProjectNode({ data, selected }: ProjectNodeProps) {
+  const { t } = useT()
   return (
     <div
       className={`
@@ -32,7 +34,7 @@ export const ProjectNode = memo(function ProjectNode({ data, selected }: Project
             {data.projectName ?? data.label}
           </div>
           <div className="text-[10px] text-text-muted uppercase tracking-wider">
-            PROJECT
+            {t('topology.scope.project')}
           </div>
         </div>
       </div>

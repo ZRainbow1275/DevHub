@@ -10,13 +10,19 @@ import {
 
 export type SignalWeightMap = Record<SignalSource, number>
 
+// source: 0602/01-spec §3.4 — new content/state sources added additively. console_content mirrors
+// cli_parse (real CLI signal, weighted highest); spinner_present/ever_active are veto/gate signals
+// (raw weight 0, never participate in the weighted completion sum).
 export const RAW_DEFAULT_SIGNAL_WEIGHTS: SignalWeightMap = {
   cli_parse: 0.8,
   window_title: 0.4,
   process_cpu_io: 0.2,
   task_queue: 0.18,
   watchdog: 0.12,
-  user_feedback: 0.3
+  user_feedback: 0.3,
+  console_content: 0.8,
+  spinner_present: 0,
+  ever_active: 0
 }
 
 export const RAW_CLI_HEAVY_SIGNAL_WEIGHTS: SignalWeightMap = {
@@ -25,7 +31,10 @@ export const RAW_CLI_HEAVY_SIGNAL_WEIGHTS: SignalWeightMap = {
   process_cpu_io: 0.18,
   task_queue: 0.16,
   watchdog: 0.1,
-  user_feedback: 0.24
+  user_feedback: 0.24,
+  console_content: 0.9,
+  spinner_present: 0,
+  ever_active: 0
 }
 
 export const RAW_WINDOW_HEAVY_SIGNAL_WEIGHTS: SignalWeightMap = {
@@ -34,7 +43,10 @@ export const RAW_WINDOW_HEAVY_SIGNAL_WEIGHTS: SignalWeightMap = {
   process_cpu_io: 0.25,
   task_queue: 0.14,
   watchdog: 0.1,
-  user_feedback: 0.21
+  user_feedback: 0.21,
+  console_content: 0.5,
+  spinner_present: 0,
+  ever_active: 0
 }
 
 export interface NormalizedWeightResult {
@@ -51,9 +63,17 @@ export function normalizeWeights(
   overrides: Partial<Record<SignalSource, number>> | undefined,
   fallback: SignalWeightMap = RAW_DEFAULT_SIGNAL_WEIGHTS
 ): NormalizedWeightResult {
+  // source: 0602/01-spec §3.4 regression guard — when a caller supplies an EXPLICIT weight
+  // map (a non-empty override object), the sources it omits must default to 0, NOT to the
+  // named-profile fallback. Otherwise the new heavyweight `console_content` (default 0.8,
+  // added this round) silently dilutes an explicit user map: e.g. {cli_parse:0.5, window_title:0.5}
+  // would normalize cli_parse to 0.5/1.8 instead of the intended 0.5. Empty/undefined overrides
+  // still hydrate from the named-profile fallback (default / cli-heavy / window-heavy).
+  const hasExplicitOverrides = overrides !== undefined
+    && SIGNAL_SOURCES.some(source => finiteWeight(overrides[source]) !== null)
   const raw = SIGNAL_SOURCES.reduce<SignalWeightMap>((weights, source) => {
     const override = finiteWeight(overrides?.[source])
-    weights[source] = override ?? fallback[source]
+    weights[source] = override ?? (hasExplicitOverrides ? 0 : fallback[source])
     return weights
   }, {} as SignalWeightMap)
   const rawSum = Object.values(raw).reduce((total, value) => total + value, 0)

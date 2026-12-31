@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { Database as DatabaseHandle } from 'better-sqlite3'
-import { loadBetterSqlite } from '../sqlite/betterSqliteLoader'
+import { isConfirmedSqliteCorruptionError, loadBetterSqlite } from '../sqlite/betterSqliteLoader'
 import {
   taskRunSchema,
   taskStateTransitionSchema,
@@ -114,20 +114,28 @@ export class SQLiteTaskQueueStore implements TaskQueueStore {
     try {
       const DatabaseConstructor = loadBetterSqlite()
       const db = new DatabaseConstructor(this.options.dbPath, { readonly: true, fileMustExist: true })
+      let integrity: unknown
       try {
-        const integrity = db.pragma('integrity_check', { simple: true }) as unknown
-        if (integrity !== 'ok') throw new Error(`E_INTEGRITY_FAIL:${String(integrity).slice(0, 500)}`)
-        this.integrityReport = {
-          status: 'ok',
-          checkedAt,
-          dbPath: this.options.dbPath,
-          backupPath: null,
-          error: null
-        }
+        integrity = db.pragma('integrity_check', { simple: true }) as unknown
       } finally {
         db.close()
       }
+      if (integrity !== 'ok') {
+        this.backupCorruptDatabase(checkedAt, new Error(`E_INTEGRITY_FAIL:${String(integrity).slice(0, 500)}`))
+        return
+      }
+      this.integrityReport = {
+        status: 'ok',
+        checkedAt,
+        dbPath: this.options.dbPath,
+        backupPath: null,
+        error: null
+      }
     } catch (error) {
+      if (!isConfirmedSqliteCorruptionError(error)) {
+        this.integrityChecked = false
+        throw error
+      }
       this.backupCorruptDatabase(checkedAt, error)
     }
   }

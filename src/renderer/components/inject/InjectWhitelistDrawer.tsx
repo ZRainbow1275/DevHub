@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { InjectWhitelistDuration, InjectWhitelistScope } from '@shared/schemas/inject'
 import { AlertIcon, PlusIcon, RefreshIcon, TerminalIcon, TrashIcon } from '../icons'
 import { dispatchInjectWhitelistChanged, INJECT_WHITELIST_CHANGED_EVENT } from './inject-events'
+import { useT } from '../../hooks/useT'
 
 interface WhitelistEntryLike {
   id: string
@@ -44,6 +45,7 @@ function isExpired(entry: WhitelistEntryLike, now: number): boolean {
 }
 
 export function InjectWhitelistDrawer() {
+  const { t } = useT()
   const [entries, setEntries] = useState<WhitelistEntryLike[]>([])
   const [scope, setScope] = useState<InjectWhitelistScope>('instance')
   const [duration, setDuration] = useState<InjectWhitelistDuration>('24h')
@@ -125,7 +127,7 @@ export function InjectWhitelistDrawer() {
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-sm font-semibold text-text-primary">
           <TerminalIcon size={15} className="text-accent" />
-          注入白名单
+          {t('ops.r8.inject.whitelistTitle')}
         </div>
         <button
           className="flex items-center gap-1 border border-surface-700 px-2 py-1 text-[10px] font-bold uppercase tracking-[0.14em] text-text-secondary hover:border-accent hover:text-accent disabled:opacity-60 radius-sm"
@@ -135,13 +137,13 @@ export function InjectWhitelistDrawer() {
           type="button"
         >
           <RefreshIcon size={12} />
-          Refresh
+          {t('common.refresh')}
         </button>
       </div>
 
       <div className="grid gap-2 border border-surface-800 bg-surface-950 p-3 radius-sm">
         <label className="text-xs text-text-muted">
-          Pattern
+          {t('ops.r8.inject.pattern')}
           <input
             className="mt-1 w-full border border-surface-700 bg-surface-900 px-2 py-1 text-text-primary radius-sm"
             data-testid="inject-whitelist-pattern"
@@ -152,30 +154,30 @@ export function InjectWhitelistDrawer() {
         </label>
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="text-xs text-text-muted">
-            Scope
+            {t('ops.r8.inject.scope')}
             <select
               className="mt-1 w-full border border-surface-700 bg-surface-900 px-2 py-1 text-text-primary radius-sm"
               data-testid="inject-whitelist-scope"
               onChange={event => setScope(event.target.value as InjectWhitelistScope)}
               value={scope}
             >
-              <option value="instance">instance</option>
-              <option value="tool">tool</option>
-              <option value="project-cwd">project-cwd</option>
+              <option value="instance">{t('ops.r8.inject.instance', 'instance')}</option>
+              <option value="tool">{t('ops.r8.inject.tool')}</option>
+              <option value="project-cwd">{t('ops.r8.inject.projectCwd', 'project-cwd')}</option>
             </select>
           </label>
           <label className="text-xs text-text-muted">
-            Duration
+            {t('ops.r8.inject.duration')}
             <select
               className="mt-1 w-full border border-surface-700 bg-surface-900 px-2 py-1 text-text-primary radius-sm"
               data-testid="inject-whitelist-duration"
               onChange={event => setDuration(event.target.value as InjectWhitelistDuration)}
               value={duration}
             >
-              <option value="session">session</option>
+              <option value="session">{t('ops.r8.inject.session', 'session')}</option>
               <option value="24h">24h</option>
               <option value="7d">7d</option>
-              <option value="permanent">permanent</option>
+              <option value="permanent">{t('ops.r8.inject.permanent', 'permanent')}</option>
             </select>
           </label>
         </div>
@@ -187,7 +189,7 @@ export function InjectWhitelistDrawer() {
           type="button"
         >
           <PlusIcon size={14} />
-          添加白名单
+          {t('ops.r8.inject.addAllowlist')}
         </button>
       </div>
 
@@ -195,7 +197,7 @@ export function InjectWhitelistDrawer() {
 
       <div className="grid gap-2">
         {entries.length === 0 ? (
-          <div className="border-l-2 border-surface-700 bg-surface-950 p-3 text-xs text-text-muted radius-sm">当前没有注入白名单记录。</div>
+          <div className="border-l-2 border-surface-700 bg-surface-950 p-3 text-xs text-text-muted radius-sm">{t('ops.r8.inject.emptyAllowlist')}</div>
         ) : entries.map(entry => {
           const expired = isExpired(entry, now)
           const disabled = entry.enabled === false
@@ -207,7 +209,7 @@ export function InjectWhitelistDrawer() {
                   <div className="mt-1 flex flex-wrap gap-2 text-[10px] uppercase tracking-[0.14em] text-text-muted">
                     <span>{entry.scope}</span>
                     <span>{entry.duration}</span>
-                    <span>{entry.scenarios?.join(', ') || 'all'}</span>
+                    <span>{entry.scenarios?.join(', ') || t('ops.r8.inject.allScenarios', 'all')}</span>
                   </div>
                 </div>
                 <button

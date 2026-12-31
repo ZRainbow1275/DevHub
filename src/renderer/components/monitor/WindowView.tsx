@@ -1,14 +1,16 @@
-import { useEffect, memo, useState, useCallback, useMemo, useRef, type MouseEvent } from 'react'
+import { useEffect, useLayoutEffect, memo, useState, useCallback, useMemo, useRef, type MouseEvent, type Ref } from 'react'
 import { PanelDetachButton } from '../popout/PanelDetachButton'
 import type { DetachableViewProps } from '../popout/detachable-registry'
-import { useWindows } from '../../hooks/useWindows'
+import { resolveExactWindowTarget, useWindows } from '../../hooks/useWindows'
 import { useAITasks } from '../../hooks/useAITasks'
 import { useBatchSelection, type WindowSelectionGesture } from '../../hooks/useBatchSelection'
 import { useAliasStore } from '../../stores/aliasStore'
 import { usePortStore } from '../../stores/portStore'
+import { useScannerStore } from '../../stores/scannerStore'
+import { useDrawerStore } from '../../stores/drawerStore'
 import { WindowInfo, WindowGroup, WindowLayout, AITask, AIToolType, AIWindowAlias, AIMonitorState, AI_MONITOR_STATE_INFO, WindowFavoriteRecord, WindowOperationKind } from '@shared/types-extended'
 import { WINDOW_OPERATION_CATALOG } from '@shared/window-operations-catalog'
-import { WINDOW_BATCH_LIMITS, type WindowBatchAction, type WindowBatchProgress, type WindowBatchRequest } from '@shared/schemas/r8-runtime'
+import { WINDOW_BATCH_LIMITS, windowExactOperationSchema, windowExactTargetSchema, type WindowBatchAction, type WindowBatchProgress, type WindowBatchRequest, type WindowExactOperationRequest, type WindowExactTarget, type WindowTargetResolutionResult } from '@shared/schemas/r8-runtime'
 import { AIWindowAliasBadge } from './AIWindowAlias'
 import { ProcessCardErrorBoundary } from './ProcessCardErrorBoundary'
 import { useToast } from '../ui/Toast'
@@ -21,13 +23,21 @@ import { createWindowBatchRequest, runSequentialWindowBatch, summarizeWindowBatc
 import { BatchProgressToast } from './window/BatchProgressToast'
 import { BatchConfirmDialog } from './window/BatchConfirmDialog'
 import { WindowModuleTour, WINDOW_MODULE_TOUR_STORAGE_KEY } from './window/WindowModuleTour'
+import { useModuleTour } from './useModuleTour'
 import { redactWindowTitle } from './window/windowTitleRedaction'
 import { MisreportButton } from '../../views/monitor/MisreportButton'
 import { SignalDiagnosticPanel } from '../../views/monitor/SignalDiagnosticPanel'
 import { CardEdgeGraphBadge } from './CardEdgeGraphBadge'
+import { MonitorPageHeader } from './MonitorPageHeader'
+import { RightSlideDetailHost } from './RightSlideDetailHost'
+import { SideDetailScaffold } from './SideDetailScaffold'
 import { openWindowInGlobalTopology } from '../../utils/globalTopologyNavigation'
 import { isInsidePanelPopout, navigateMonitorTab } from '../../utils/navigateMonitorTab'
 import { useT } from '../../hooks/useT'
+import { motionAwareScrollBehavior } from '../../hooks/usePrefersReducedMotion'
+import { getWindowExactTargetLease, windowInfoMatchesExactTarget } from '../../utils/windowExactTarget'
+import i18n from '../../i18n'
+import type { TranslationKey } from '../../i18n/keys'
 
 import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { StatCard } from '../ui/StatCard'
@@ -61,14 +71,14 @@ import {
   MaximizeIcon,
   LayoutIcon,
   DownloadIcon,
-  GearIcon,
-  NetworkIcon
+  GearIcon
 } from '../icons'
 
 const AI_TOOL_DISPLAY_NAMES: Record<AIToolType, string> = {
   'codex': 'Codex CLI',
   'claude-code': 'Claude Code',
   'gemini-cli': 'Gemini CLI',
+  'antigravity': 'Antigravity',
   'cursor': 'Cursor',
   'opencode': 'OpenCode',
   'aider': 'Aider',
@@ -78,8 +88,28 @@ const AI_TOOL_DISPLAY_NAMES: Record<AIToolType, string> = {
   'other': 'AI Tool',
 }
 
+const EXACT_WINDOW_OPERATION_KINDS = new Set<string>(windowExactOperationSchema.options)
+let sharedWindowHydrationInFlight: Promise<WindowInfo[]> | null = null
+const sharedWindowResolutionInFlight = new Map<string, Promise<WindowTargetResolutionResult>>()
+
 function getAIToolDisplayName(toolType: AIToolType): string {
   return AI_TOOL_DISPLAY_NAMES[toolType] ?? 'AI Tool'
+}
+
+function translateWindowText(
+  locale: string,
+  key: TranslationKey,
+  values: Record<string, string | number> = {},
+): string {
+  return String(i18n.t(key, { lng: locale, ...values }))
+}
+
+function getWindowOperationText(
+  locale: string,
+  kind: WindowOperationKind,
+  field: 'label' | 'description',
+): string {
+  return translateWindowText(locale, `monitor.window.operations.${kind}.${field}` as TranslationKey)
 }
 
 function toWindowSelectionGesture(event: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey'>, toggle = true): WindowSelectionGesture {
@@ -160,10 +190,20 @@ interface WindowOperationContext {
   isFavorite: boolean
 }
 
+interface WindowExactActionUiState {
+  exactTargetAvailable: boolean
+  exactActionUnavailableReason: string
+}
+
 interface WindowOperationPanelProps {
   windowInfo: WindowInfo
   context: WindowOperationContext
   compact?: boolean
+  snapshotOnly?: boolean
+  exactTargetAvailable?: boolean
+  exactActionUnavailableReason?: string
+  testId?: string
+  operationTestIdPrefix?: string
   onRun: (kind: WindowOperationKind, windowInfo: WindowInfo) => void
 }
 
@@ -171,8 +211,14 @@ const WindowOperationPanel = memo(function WindowOperationPanel({
   windowInfo,
   context,
   compact = false,
+  snapshotOnly = false,
+  exactTargetAvailable = false,
+  exactActionUnavailableReason,
+  testId,
+  operationTestIdPrefix = 'window-op',
   onRun
 }: WindowOperationPanelProps) {
+  const { t, locale } = useT()
   const canRun = useCallback((kind: WindowOperationKind): boolean => {
     if (kind === 'jump-port') return context.hasPort
     if (kind === 'jump-ai-task') return context.hasAITask
@@ -184,18 +230,29 @@ const WindowOperationPanel = memo(function WindowOperationPanel({
     <div
       className={`grid gap-1 ${compact ? 'grid-cols-[repeat(auto-fit,minmax(6rem,1fr))]' : 'grid-cols-[repeat(auto-fit,minmax(7rem,1fr))]'}`}
       onClick={(event) => event.stopPropagation()}
-      data-testid={`window-operation-panel-${windowInfo.hwnd}`}
+      data-testid={testId ?? `window-operation-panel-${windowInfo.hwnd}`}
     >
       {WINDOW_OPERATION_CATALOG.map((operation) => {
-        const enabled = canRun(operation.kind)
+        const relationAvailable = canRun(operation.kind)
+        const exactTargetRequired = EXACT_WINDOW_OPERATION_KINDS.has(operation.kind)
+          || (snapshotOnly && operation.kind !== 'copy-title')
+        const exactTargetSatisfied = !exactTargetRequired || exactTargetAvailable
+        const enabled = relationAvailable && exactTargetSatisfied
         const isFavorite = operation.kind === 'toggle-favorite' && context.isFavorite
+        const description = getWindowOperationText(locale, operation.kind, 'description')
+        const label = getWindowOperationText(locale, operation.kind, 'label')
         return (
           <button
             key={operation.kind}
             type="button"
             disabled={!enabled}
-            title={enabled ? operation.description : `${operation.description}，当前窗口缺少必要关联数据`}
-            data-testid={`window-op-${operation.kind}`}
+            title={enabled
+              ? description
+              : exactTargetRequired && !exactTargetSatisfied
+                ? exactActionUnavailableReason ?? t('monitor.window.detail.target.exactActionUnavailable')
+                : translateWindowText(locale, 'monitor.window.operations.missingRelation', { description })}
+            data-testid={`${operationTestIdPrefix}-${operation.kind}`}
+            data-exact-action-state={exactTargetRequired ? (exactTargetSatisfied ? 'available' : 'unavailable') : 'not-required'}
             onClick={() => enabled && onRun(operation.kind, windowInfo)}
             className={`
               flex items-center gap-2 min-w-0 px-2 py-1.5 text-xs font-medium text-left transition-all border-l-2 radius-sm
@@ -209,10 +266,295 @@ const WindowOperationPanel = memo(function WindowOperationPanel({
             `}
           >
             <span className="flex-shrink-0">{getWindowOperationIcon(operation.kind)}</span>
-            <span className="truncate">{isFavorite ? '取消收藏' : operation.label}</span>
+            <span className="truncate">{isFavorite ? t('monitor.window.operations.toggle-favorite.removeLabel') : label}</span>
           </button>
         )
       })}
+    </div>
+  )
+})
+
+type WindowDetailResolutionStatus = WindowTargetResolutionResult['status'] | 'resolving' | 'window-missing'
+type WindowDetailTab = 'basic' | 'operations' | 'relationships'
+
+interface WindowDetailContentProps {
+  windowInfo: WindowInfo
+  targetIdentity?: WindowExactTarget
+  resolutionStatus: WindowDetailResolutionStatus
+  resolutionRetryable: boolean
+  operationContext: WindowOperationContext
+  isTopmost: boolean | null
+  isRefreshing: boolean
+  panelRef: Ref<HTMLDivElement>
+  onRetryResolution: () => void
+  onRefresh: () => void
+  onRunOperation: (kind: WindowOperationKind, windowInfo: WindowInfo) => void
+  onOpenGlobalTopology: () => void
+  onClose: () => void
+}
+
+function getWindowResolutionMessage(status: WindowDetailResolutionStatus, t: ReturnType<typeof useT>['t']): string {
+  switch (status) {
+    case 'resolved': return t('monitor.window.detail.target.resolved')
+    case 'resolving': return t('monitor.window.detail.target.resolving')
+    case 'scanner-not-ready': return t('monitor.window.detail.target.scannerNotReady')
+    case 'permission-denied': return t('monitor.window.detail.target.permissionDenied')
+    case 'owner-exited': return t('monitor.window.detail.target.ownerExited')
+    case 'window-missing': return t('monitor.window.detail.target.windowMissing')
+    case 'pid-reused': return t('monitor.window.detail.target.pidReused')
+    case 'timeout': return t('monitor.window.detail.target.timeout')
+    case 'ambiguous': return t('monitor.window.detail.target.ambiguous')
+  }
+  return t('monitor.window.detail.target.scannerNotReady')
+}
+
+export const WindowDetailContent = memo(function WindowDetailContent({
+  windowInfo,
+  targetIdentity,
+  resolutionStatus,
+  resolutionRetryable,
+  operationContext,
+  isTopmost,
+  isRefreshing,
+  panelRef,
+  onRetryResolution,
+  onRefresh,
+  onRunOperation,
+  onOpenGlobalTopology,
+  onClose
+}: WindowDetailContentProps) {
+  const { t } = useT()
+  const [activeTab, setActiveTab] = useState<WindowDetailTab>('basic')
+  const exactTargetAvailable = resolutionStatus === 'resolved' && targetIdentity !== undefined
+  const snapshotOnly = resolutionStatus === 'window-missing' || resolutionStatus === 'pid-reused' || resolutionStatus === 'owner-exited'
+  const resolutionMessage = getWindowResolutionMessage(resolutionStatus, t)
+  const detachReason = snapshotOnly ? resolutionMessage : windowInfo.isSystemWindow ? t('monitor.window.detail.target.systemLocal') : undefined
+  const tabs = [
+    { key: 'basic', label: t('monitor.window.detail.sections.properties') },
+    { key: 'operations', label: t('monitor.window.detail.sections.operations') },
+    { key: 'relationships', label: t('monitor.window.detail.sections.topology') }
+  ] as const
+
+  const fields = [
+    { key: 'title', label: t('monitor.window.detail.fields.title'), value: redactWindowTitle(windowInfo.title) },
+    { key: 'process', label: t('monitor.window.detail.fields.process'), value: windowInfo.processName },
+    { key: 'pid', label: 'PID', value: String(windowInfo.pid) },
+    { key: 'hwnd', label: 'HWND', value: String(windowInfo.hwnd) },
+    { key: 'class', label: t('monitor.window.detail.fields.className'), value: windowInfo.className },
+    {
+      key: 'rect',
+      label: t('monitor.window.detail.fields.rect'),
+      value: `${windowInfo.rect.x}, ${windowInfo.rect.y} · ${windowInfo.rect.width} × ${windowInfo.rect.height}`
+    },
+    { key: 'visible', label: t('monitor.window.detail.fields.visible'), value: snapshotOnly ? t('monitor.process.common.unavailable') : t(windowInfo.isVisible ? 'common.yes' : 'common.no') },
+    { key: 'minimized', label: t('monitor.window.detail.fields.minimized'), value: snapshotOnly ? t('monitor.process.common.unavailable') : t(windowInfo.isMinimized ? 'common.yes' : 'common.no') },
+    { key: 'system', label: t('monitor.window.detail.fields.system'), value: t(windowInfo.isSystemWindow ? 'common.yes' : 'common.no') },
+    {
+      key: 'topmost',
+      label: t('monitor.window.detail.fields.topmost'),
+      value: snapshotOnly || isTopmost === null
+        ? t('monitor.process.common.unavailable')
+        : t(isTopmost ? 'common.yes' : 'common.no')
+    }
+  ] as const
+
+  return (
+    <div
+      ref={panelRef}
+      data-testid="window-relationship-panel"
+      data-graph-entry="window-detail-panel"
+      data-graph-kind="attached"
+      data-window-detail-active-tab={activeTab}
+      data-window-exact-target-state={exactTargetAvailable ? 'resolved' : 'unresolved'}
+      data-window-target-resolution-status={resolutionStatus}
+      tabIndex={-1}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) setActiveTab('relationships')
+      }}
+      className="flex h-full min-h-0 flex-col bg-surface-950 outline-none"
+    >
+      <div
+        data-testid="window-detail-content"
+        data-window-detail-kind="canonical"
+        data-window-detail-capabilities="identity,properties,operations,attachedGraph,attachedFlow,globalTopology"
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <SideDetailScaffold
+          header={<>
+            <div className="flex min-w-0 flex-1 items-center gap-2 border-l-3 border-l-accent pl-2">
+              <WindowIcon size={14} className="shrink-0 text-accent" />
+              <span className="shrink-0 text-[10px] font-bold uppercase tracking-wider text-accent" style={{ fontFamily: 'var(--font-display)' }}>
+                {t('monitor.window.detail.title')}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-[10px] text-text-muted">
+                {redactWindowTitle(windowInfo.title || windowInfo.processName)} - HWND {windowInfo.hwnd}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid="window-detail-global-topology-button"
+                data-graph-entry="window-detail-global-topology"
+                data-graph-kind="global"
+                disabled={!exactTargetAvailable}
+                title={exactTargetAvailable ? t('monitor.window.actions.viewGlobalTopology') : resolutionMessage}
+                onClick={onOpenGlobalTopology}
+                className="flex items-center gap-1 border border-surface-600 bg-surface-800 px-2 py-1 text-[10px] font-medium text-text-secondary transition-colors hover:bg-surface-700 hover:text-accent disabled:cursor-not-allowed disabled:opacity-45 radius-sm"
+              >
+                <GlobeIcon size={10} />
+                {t('monitor.window.actions.globalTopology')}
+              </button>
+              <button
+                type="button"
+                data-testid="window-detail-refresh"
+                title={t('common.refresh')}
+                aria-label={t('common.refresh')}
+                disabled={isRefreshing || snapshotOnly}
+                onClick={onRefresh}
+                className="btn-icon-sm text-text-muted hover:text-accent disabled:opacity-45"
+              >
+                <RefreshIcon size={14} className={isRefreshing ? 'animate-spin' : ''} />
+              </button>
+              <PanelDetachButton
+                surface="window-detail"
+                target={`hwnd:${windowInfo.hwnd}`}
+                targetIdentity={targetIdentity}
+                testId="window-detail-independent-window"
+                disabled={Boolean(detachReason)}
+                ariaLabel={snapshotOnly ? t('popout.identityRequired') : detachReason}
+                title={detachReason}
+                className="btn-icon-sm text-text-muted hover:text-accent disabled:cursor-not-allowed disabled:opacity-45"
+              />
+              <button
+                type="button"
+                data-testid="window-detail-close"
+                aria-label={t('common.close')}
+                title={t('common.close')}
+                onClick={onClose}
+                className="btn-icon-sm text-text-muted hover:text-text-primary"
+              >
+                <CloseIcon size={14} />
+              </button>
+            </div>
+          </>}
+          tabs={tabs.map(tab => (
+            <button
+              key={tab.key}
+              id={`window-detail-tab-${tab.key}`}
+              type="button"
+              role="tab"
+              aria-controls={`window-detail-panel-${tab.key}`}
+              aria-selected={activeTab === tab.key}
+              data-testid={`window-detail-tab-${tab.key}`}
+              onClick={() => setActiveTab(tab.key)}
+              className={`shrink-0 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+                activeTab === tab.key
+                  ? 'border-accent text-accent'
+                  : 'border-transparent text-text-muted hover:text-text-primary'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+          tabsAriaLabel={t('monitor.window.detail.title')}
+          tabsRole="tablist"
+          scrollClassName="p-4"
+          scrollTestId="window-detail-scroll-body"
+        >
+          <div
+            data-testid="window-detail-resolution-status"
+            data-resolution-status={resolutionStatus}
+            aria-live="polite"
+            className={`mb-3 flex flex-wrap items-center justify-between gap-2 border-l-3 px-3 py-2 text-xs radius-sm ${
+              exactTargetAvailable
+                ? 'border-success bg-success/10 text-success'
+                : 'border-warning bg-warning/10 text-warning'
+            }`}
+          >
+            <span>{resolutionMessage}</span>
+            {!exactTargetAvailable && resolutionRetryable && (
+              <button
+                type="button"
+                data-testid="window-detail-resolution-retry"
+                onClick={onRetryResolution}
+                className="border border-warning/50 bg-surface-900 px-2 py-1 text-warning hover:bg-warning/15 radius-sm"
+              >
+                {t('monitor.window.detail.target.retry')}
+              </button>
+            )}
+          </div>
+
+          {activeTab === 'basic' && (
+          <section
+            id="window-detail-panel-basic"
+            role="tabpanel"
+            aria-labelledby="window-detail-tab-basic"
+            data-testid="window-detail-properties"
+            data-window-detail-section="properties"
+          >
+            <h3 className="mb-2 text-[10px] font-bold uppercase tracking-wider text-text-muted">
+              {t('monitor.window.detail.sections.properties')}
+            </h3>
+            <dl className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+              {fields.map(field => (
+                <div key={field.key} data-testid={`window-detail-field-${field.key}`} className="min-w-0 border-l-2 border-surface-600 bg-surface-900/70 px-3 py-2 radius-sm">
+                  <dt className="text-[10px] uppercase tracking-wide text-text-muted">{field.label}</dt>
+                  <dd className="mt-1 break-words font-mono text-xs text-text-primary">{field.value}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+          )}
+
+          {activeTab === 'operations' && (
+          <section
+            id="window-detail-panel-operations"
+            role="tabpanel"
+            aria-labelledby="window-detail-tab-operations"
+            data-testid="window-detail-operations"
+            data-window-detail-section="operations"
+          >
+            <h3 className="mb-2 text-[10px] font-bold uppercase tracking-wider text-text-muted">
+              {t('monitor.window.detail.sections.operations')}
+            </h3>
+            <WindowOperationPanel
+              windowInfo={windowInfo}
+              context={operationContext}
+              snapshotOnly={snapshotOnly}
+              exactTargetAvailable={exactTargetAvailable}
+              exactActionUnavailableReason={resolutionMessage}
+              testId={`window-detail-operation-panel-${windowInfo.hwnd}`}
+              operationTestIdPrefix="window-detail-op"
+              onRun={onRunOperation}
+            />
+          </section>
+          )}
+
+          {activeTab === 'relationships' && (
+          <section
+            id="window-detail-panel-relationships"
+            role="tabpanel"
+            aria-labelledby="window-detail-tab-relationships"
+            data-testid="window-detail-topology"
+            data-window-detail-section="topology"
+          >
+            <h3 className="mb-2 text-[10px] font-bold uppercase tracking-wider text-text-muted">
+              {t('monitor.window.detail.sections.topology')}
+            </h3>
+            {exactTargetAvailable ? (
+              <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]">
+                <AttachedGraphView key={`window-graph-${windowInfo.hwnd}`} scope={{ kind: 'window', targetId: windowInfo.hwnd, depth: 2 }} minHeight={420} />
+                <AttachedFlowView key={`window-flow-${windowInfo.hwnd}`} scope={{ kind: 'window', targetId: windowInfo.hwnd, depth: 2 }} />
+              </div>
+            ) : (
+              <div data-testid="window-detail-topology-unavailable" className="border-l-2 border-warning bg-warning/10 px-3 py-2 text-xs text-warning radius-sm">
+                {resolutionMessage}
+              </div>
+            )}
+          </section>
+          )}
+        </SideDetailScaffold>
+      </div>
     </div>
   )
 })
@@ -229,7 +571,7 @@ interface ProcessGroupData {
 // ============================================
 // Process Group Card - collapsible group header + child windows
 // ============================================
-interface ProcessGroupCardProps {
+interface ProcessGroupCardProps extends WindowExactActionUiState {
   group: ProcessGroupData
   isExpanded: boolean
   onToggleExpand: () => void
@@ -254,12 +596,15 @@ const ProcessGroupCard = memo(function ProcessGroupCard({
   onFocusWindow,
   onToggleCheck,
   onRunOperation,
+  exactTargetAvailable,
+  exactActionUnavailableReason,
   index
 }: ProcessGroupCardProps) {
+  const { t, locale } = useT()
   return (
     <div
       className="monitor-card relative overflow-hidden animate-card-stagger border-l-info"
-      style={{ animationDelay: `${index * 40}ms` }}
+      style={{ animationDelay: `${Math.min(index * 40, 240)}ms` }}
     >
       {/* Diagonal decoration */}
       <div className="absolute inset-0 deco-diagonal opacity-5 pointer-events-none" />
@@ -300,7 +645,7 @@ const ProcessGroupCard = memo(function ProcessGroupCard({
               <span
                 className="text-xs text-text-muted bg-surface-800 px-2 py-0.5 border-l-2 border-surface-600 radius-sm"
               >
-                {group.windows.length} 个窗口
+                {translateWindowText(locale, 'monitor.window.count.windows', { count: group.windows.length })}
               </span>
             </div>
           </div>
@@ -375,13 +720,13 @@ const ProcessGroupCard = memo(function ProcessGroupCard({
 
                 {w.isMinimized && (
                   <span className="status-badge bg-warning/10 text-warning text-xs flex-shrink-0">
-                    最小化
+                    {t('monitor.window.state.minimized')}
                   </span>
                 )}
 
                 {w.isSystemWindow && (
                   <span className="status-badge bg-surface-600 text-text-muted text-xs flex-shrink-0">
-                    系统
+                    {t('monitor.window.state.system')}
                   </span>
                 )}
 
@@ -392,7 +737,7 @@ const ProcessGroupCard = memo(function ProcessGroupCard({
                     onFocusWindow(w.hwnd)
                   }}
                   className="btn-icon-sm opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0"
-                  title="聚焦窗口"
+                  title={t('monitor.window.actions.focusWindow')}
                 >
                   <EyeIcon size={14} />
                 </button>
@@ -402,6 +747,8 @@ const ProcessGroupCard = memo(function ProcessGroupCard({
                       windowInfo={w}
                       context={getOperationContext(w)}
                       compact
+                      exactTargetAvailable={exactTargetAvailable}
+                      exactActionUnavailableReason={exactActionUnavailableReason}
                       onRun={onRunOperation}
                     />
                   </div>
@@ -438,8 +785,9 @@ const getWindowTypeInfo = (processName: string): { icon: React.ReactNode; border
 // ============================================
 // Window Card - Cards View (Soviet Style)
 // ============================================
-interface WindowCardProps {
+interface WindowCardProps extends WindowExactActionUiState {
   window: WindowInfo
+  graphAriaLabel: string
   isSelected: boolean
   isChecked: boolean
   isTopmost: boolean
@@ -454,6 +802,7 @@ interface WindowCardProps {
 
 const WindowCard = memo(function WindowCard({
   window,
+  graphAriaLabel,
   isSelected,
   isChecked,
   isTopmost,
@@ -463,8 +812,11 @@ const WindowCard = memo(function WindowCard({
   onFocus,
   onToggleCheck,
   onRunOperation,
+  exactTargetAvailable,
+  exactActionUnavailableReason,
   index
 }: WindowCardProps) {
+  const { t } = useT()
   const [isHovered, setIsHovered] = useState(false)
   const typeInfo = getWindowTypeInfo(window.processName)
 
@@ -479,13 +831,13 @@ const WindowCard = memo(function WindowCard({
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
       className={`
-        monitor-card group relative p-4 cursor-pointer animate-card-stagger
+        monitor-card group relative p-4 pr-14 cursor-pointer animate-card-stagger
         ${isSelected
           ? 'ring-1 ring-accent/50 border-l-accent'
           : ''
         }
       `}
-      style={{ animationDelay: `${index * 30}ms`, minHeight: '88px' }}
+      style={{ animationDelay: `${Math.min(index * 30, 240)}ms`, minHeight: '88px' }}
     >
       {/* Diagonal decoration */}
       <div className="absolute inset-0 deco-diagonal opacity-5 pointer-events-none radius-sm" />
@@ -494,7 +846,7 @@ const WindowCard = memo(function WindowCard({
         graphEntry="window-card-attached-topology"
         scopeKind="window"
         targetId={window.hwnd}
-        ariaLabel={`查看窗口 ${window.hwnd} 关系图`}
+        ariaLabel={graphAriaLabel}
         onClick={onShowGraph}
       />
 
@@ -533,7 +885,7 @@ const WindowCard = memo(function WindowCard({
           <div className="flex items-center gap-2 mb-1">
             <span
               className={`w-2 h-2 flex-shrink-0 ${
-                window.isMinimized ? 'bg-warning animate-pulse' : 'bg-success'
+                window.isMinimized ? 'bg-warning' : 'bg-success'
               } radius-sm`}
             />
             <TruncatedText
@@ -565,12 +917,12 @@ const WindowCard = memo(function WindowCard({
             </span>
             {window.isMinimized && (
               <span className="status-badge bg-warning/20 text-warning border-warning/30">
-                最小化
+                {t('monitor.window.state.minimized')}
               </span>
             )}
             {window.isSystemWindow && (
               <span className="status-badge bg-surface-600/50 text-text-muted border-surface-500/30">
-                系统窗口
+                {t('monitor.window.state.systemWindow')}
               </span>
             )}
             <span
@@ -579,7 +931,7 @@ const WindowCard = memo(function WindowCard({
               data-window-topmost={String(isTopmost)}
               className={`status-badge ${isTopmost ? 'bg-warning/20 text-warning border-warning/30' : 'bg-surface-600/40 text-text-muted border-surface-500/30'}`}
             >
-              {isTopmost ? '置顶' : '未置顶'}
+              {isTopmost ? t('monitor.window.state.topmost') : t('monitor.window.state.notTopmost')}
             </span>
           </div>
         </div>
@@ -595,7 +947,7 @@ const WindowCard = memo(function WindowCard({
               onFocus()
             }}
             className="btn-icon-sm bg-accent/20 text-accent hover:bg-accent hover:text-white"
-            title="聚焦窗口"
+            title={t('monitor.window.actions.focusWindow')}
           >
             <EyeIcon size={16} />
           </button>
@@ -607,6 +959,8 @@ const WindowCard = memo(function WindowCard({
           <WindowOperationPanel
             windowInfo={window}
             context={operationContext}
+            exactTargetAvailable={exactTargetAvailable}
+            exactActionUnavailableReason={exactActionUnavailableReason}
             onRun={onRunOperation}
           />
         </div>
@@ -618,7 +972,7 @@ const WindowCard = memo(function WindowCard({
 // ============================================
 // Window Item - List View (Soviet Style)
 // ============================================
-interface WindowItemProps {
+interface WindowItemProps extends WindowExactActionUiState {
   window: WindowInfo
   isSelected: boolean
   isChecked: boolean
@@ -641,8 +995,11 @@ const WindowItem = memo(function WindowItem({
   onFocus,
   onToggleCheck,
   onRunOperation,
+  exactTargetAvailable,
+  exactActionUnavailableReason,
   index
 }: WindowItemProps) {
+  const { t } = useT()
   const typeInfo = getWindowTypeInfo(window.processName)
 
   return (
@@ -661,7 +1018,7 @@ const WindowItem = memo(function WindowItem({
           : 'border-transparent hover:bg-surface-800/50 hover:border-l-surface-600'
         }
       `}
-      style={{ borderRadius: '2px', animationDelay: `${index * 20}ms` }}
+      style={{ borderRadius: '2px', animationDelay: `${Math.min(index * 20, 240)}ms` }}
     >
       {/* Checkbox */}
       <div data-testid={`window-list-checkbox-${window.hwnd}`} onClick={(e) => e.stopPropagation()}>
@@ -715,12 +1072,12 @@ const WindowItem = memo(function WindowItem({
         </span>
         {window.isMinimized && (
           <span className="status-badge bg-warning/10 text-warning text-xs">
-            最小化
+            {t('monitor.window.state.minimized')}
           </span>
         )}
         {window.isSystemWindow && (
           <span className="status-badge bg-surface-600/50 text-text-muted text-xs">
-            系统
+            {t('monitor.window.state.system')}
           </span>
         )}
         <span
@@ -729,7 +1086,7 @@ const WindowItem = memo(function WindowItem({
           data-window-topmost={String(isTopmost)}
           className={`status-badge text-xs ${isTopmost ? 'bg-warning/20 text-warning border-warning/30' : 'bg-surface-600/40 text-text-muted border-surface-500/30'}`}
         >
-          {isTopmost ? '置顶' : '未置顶'}
+          {isTopmost ? t('monitor.window.state.topmost') : t('monitor.window.state.notTopmost')}
         </span>
       </div>
 
@@ -740,7 +1097,7 @@ const WindowItem = memo(function WindowItem({
           onFocus()
         }}
         className="btn-icon-sm opacity-0 group-hover:opacity-100 transition-opacity"
-        title="聚焦窗口"
+        title={t('monitor.window.actions.focusWindow')}
       >
         <EyeIcon size={16} />
       </button>
@@ -751,6 +1108,8 @@ const WindowItem = memo(function WindowItem({
             windowInfo={window}
             context={operationContext}
             compact
+            exactTargetAvailable={exactTargetAvailable}
+            exactActionUnavailableReason={exactActionUnavailableReason}
             onRun={onRunOperation}
           />
         </div>
@@ -785,6 +1144,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
   onRemove,
   index
 }: WindowGroupCardProps) {
+  const { t, locale } = useT()
   const [isExpanded, setIsExpanded] = useState(true)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [isHovered, setIsHovered] = useState(false)
@@ -802,7 +1162,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
           monitor-card relative overflow-hidden animate-card-stagger
           ${isSelected ? 'ring-1 ring-accent/50 border-l-accent' : 'border-l-purple-500'}
         `}
-        style={{ animationDelay: `${index * 50}ms` }}
+        style={{ animationDelay: `${Math.min(index * 50, 240)}ms` }}
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => setIsHovered(false)}
       >
@@ -845,7 +1205,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                   />
                   <button
                     className="btn-icon-sm bg-success/10 text-success hover:bg-success hover:text-white"
-                    title="保存分组名称"
+                    title={t('monitor.window.groups.saveName')}
                     onClick={(e) => {
                       e.stopPropagation()
                       const nextName = renameDraft.trim()
@@ -857,7 +1217,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                   </button>
                   <button
                     className="btn-icon-sm bg-surface-700 text-text-muted hover:bg-surface-600"
-                    title="取消重命名"
+                    title={t('monitor.window.groups.cancelRename')}
                     onClick={(e) => {
                       e.stopPropagation()
                       setRenameDraft(group.name)
@@ -874,7 +1234,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                 <span
                   className="text-xs text-text-muted bg-surface-800 px-2 py-0.5 border-l-2 border-purple-500 radius-sm"
                 >
-                  {group.windows.length} 个窗口
+                  {translateWindowText(locale, 'monitor.window.count.windows', { count: group.windows.length })}
                 </span>
               </div>
             </div>
@@ -891,7 +1251,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                 onFocusGroup()
               }}
               className="btn-icon-sm bg-accent/20 text-accent hover:bg-accent hover:text-white"
-              title="聚焦全部"
+              title={t('monitor.window.groups.focusAll')}
             >
               <GridIcon size={16} />
             </button>
@@ -901,7 +1261,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                 onMinimizeGroup()
               }}
               className="btn-icon-sm bg-warning/10 text-warning/70 hover:bg-warning hover:text-white"
-              title="全部最小化"
+              title={t('monitor.window.groups.minimizeAll')}
             >
               <WindowIcon size={16} />
             </button>
@@ -911,7 +1271,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                 onCloseGroup()
               }}
               className="btn-icon-sm bg-orange-500/10 text-orange-400/70 hover:bg-orange-500 hover:text-white"
-              title="关闭全部窗口"
+              title={t('monitor.window.groups.closeAll')}
             >
               <CloseIcon size={16} />
             </button>
@@ -922,7 +1282,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                 setIsRenaming(true)
               }}
               className="btn-icon-sm bg-info/10 text-info/70 hover:bg-info hover:text-white"
-              title="重命名分组"
+              title={t('monitor.window.groups.rename')}
             >
               <GearIcon size={16} />
             </button>
@@ -932,7 +1292,7 @@ const WindowGroupCard = memo(function WindowGroupCard({
                 setShowDeleteConfirm(true)
               }}
               className="btn-icon-sm bg-error/10 text-error/70 hover:bg-error hover:text-white"
-              title="删除分组"
+              title={t('monitor.window.groups.delete')}
             >
               <TrashIcon size={16} />
             </button>
@@ -965,9 +1325,9 @@ const WindowGroupCard = memo(function WindowGroupCard({
 
       <ConfirmDialog
         isOpen={showDeleteConfirm}
-        title="删除分组"
-        message={`确定要删除窗口分组 "${group.name}" 吗？`}
-        confirmText="删除"
+        title={t('monitor.window.groups.delete')}
+        message={translateWindowText(locale, 'monitor.window.groups.deleteConfirm', { name: group.name })}
+        confirmText={t('common.delete')}
         variant="danger"
         onConfirm={() => {
           setShowDeleteConfirm(false)
@@ -991,6 +1351,7 @@ interface LayoutCardProps {
 }
 
 const LayoutCard = memo(function LayoutCard({ layout, onRestore, onRemove, index, showPreview = true }: LayoutCardProps) {
+  const { t, locale } = useT()
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [isHovered, setIsHovered] = useState(false)
 
@@ -998,7 +1359,7 @@ const LayoutCard = memo(function LayoutCard({ layout, onRestore, onRemove, index
     <>
       <div
         className="monitor-card group p-4 border-l-cyan-500 animate-card-stagger"
-        style={{ animationDelay: `${index * 50}ms` }}
+        style={{ animationDelay: `${Math.min(index * 50, 240)}ms` }}
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => setIsHovered(false)}
       >
@@ -1021,10 +1382,12 @@ const LayoutCard = memo(function LayoutCard({ layout, onRestore, onRemove, index
                 <span
                   className="text-xs bg-surface-800 text-text-tertiary px-2 py-0.5 border-l-2 border-cyan-500 radius-sm"
                 >
-                  {layout.groups.length} 个分组
+                  {translateWindowText(locale, 'monitor.window.count.groups', { count: layout.groups.length })}
                 </span>
                 <span className="text-xs text-text-muted">
-                  创建于 {new Date(layout.createdAt).toLocaleDateString('zh-CN')}
+                  {translateWindowText(locale, 'monitor.window.layouts.createdAt', {
+                    date: new Date(layout.createdAt).toLocaleDateString(locale),
+                  })}
                 </span>
               </div>
             </div>
@@ -1052,7 +1415,7 @@ const LayoutCard = memo(function LayoutCard({ layout, onRestore, onRemove, index
               onClick={onRestore}
               className="px-3 py-1.5 text-xs font-medium bg-success/20 text-success hover:bg-success hover:text-white transition-all duration-200 radius-sm"
             >
-              恢复布局
+              {t('monitor.window.layouts.restore')}
             </button>
             <button
               onClick={() => setShowDeleteConfirm(true)}
@@ -1066,9 +1429,9 @@ const LayoutCard = memo(function LayoutCard({ layout, onRestore, onRemove, index
 
       <ConfirmDialog
         isOpen={showDeleteConfirm}
-        title="删除布局"
-        message={`确定要删除布局 "${layout.name}" 吗？`}
-        confirmText="删除"
+        title={t('monitor.window.layouts.delete')}
+        message={translateWindowText(locale, 'monitor.window.layouts.deleteConfirm', { name: layout.name })}
+        confirmText={t('common.delete')}
         variant="danger"
         onConfirm={() => {
           setShowDeleteConfirm(false)
@@ -1116,8 +1479,9 @@ const EmptyState = memo(function EmptyState({
 // ============================================
 // AI Window Card - Pinned section for AI tools
 // ============================================
-interface AIWindowCardProps {
+interface AIWindowCardProps extends WindowExactActionUiState {
   window: WindowInfo
+  graphAriaLabel: string
   task?: AITask
   displayName: string
   monitorState: AIMonitorState
@@ -1141,6 +1505,7 @@ interface AIWindowCardProps {
 
 const AIWindowCard = memo(function AIWindowCard({
   window: win,
+  graphAriaLabel,
   task,
   displayName,
   monitorState,
@@ -1159,8 +1524,11 @@ const AIWindowCard = memo(function AIWindowCard({
   onSetTopmost,
   onSetOpacity,
   onRunOperation,
+  exactTargetAvailable,
+  exactActionUnavailableReason,
   index
 }: AIWindowCardProps) {
+  const { t, locale } = useT()
   const [isHovered, setIsHovered] = useState(false)
   const [isTopmost, setIsTopmost] = useState(false)
   const [opacity, setOpacity] = useState(100)
@@ -1176,7 +1544,6 @@ const AIWindowCard = memo(function AIWindowCard({
     red: 'bg-red-500',
   }
   const dotColor = stateColorMap[stateInfo.color] || 'bg-gray-500'
-  const isActive = monitorState === 'initializing' || monitorState === 'thinking' || monitorState === 'receiving-input' || monitorState === 'coding' || monitorState === 'compiling' || monitorState === 'validating'
 
   const { aliases } = useAliasStore()
   const hasAlias = aliases.some(a => a.alias === displayName && !a.autoGenerated)
@@ -1209,14 +1576,14 @@ const AIWindowCard = memo(function AIWindowCard({
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => { setIsHovered(false); setShowOpacitySlider(false) }}
       className={`
-        monitor-card group relative p-4 cursor-pointer animate-card-stagger
+        monitor-card group relative p-4 pr-14 cursor-pointer animate-card-stagger
         border-l-3
         ${isSelected
           ? 'ring-1 ring-accent/50 border-l-accent'
           : 'border-l-blue-500'
         }
       `}
-      style={{ animationDelay: `${index * 30}ms` }}
+      style={{ animationDelay: `${Math.min(index * 30, 240)}ms` }}
     >
       <div className="absolute inset-0 deco-diagonal opacity-5 pointer-events-none radius-sm" />
       <CardEdgeGraphBadge
@@ -1224,7 +1591,7 @@ const AIWindowCard = memo(function AIWindowCard({
         graphEntry="window-card-attached-topology"
         scopeKind="window"
         targetId={win.hwnd}
-        ariaLabel={`查看窗口 ${win.hwnd} 关系图`}
+        ariaLabel={graphAriaLabel}
         onClick={onShowGraph}
       />
 
@@ -1245,7 +1612,10 @@ const AIWindowCard = memo(function AIWindowCard({
         </div>
       </div>
 
-      <div className="flex items-start gap-4 relative z-10">
+      <div
+        className="relative z-10 ml-6 flex items-start gap-4"
+        data-testid={`window-card-content-${win.hwnd}`}
+      >
         {/* AI Icon with status indicator */}
         <div className="relative flex-shrink-0">
           <div
@@ -1254,7 +1624,7 @@ const AIWindowCard = memo(function AIWindowCard({
             <AIIcon size={20} className="text-blue-400" />
           </div>
           <span
-            className={`absolute -bottom-1 -right-1 w-3 h-3 ${dotColor} border-2 border-surface-900 ${isActive ? 'animate-pulse' : ''}`}
+            className={`absolute -bottom-1 -right-1 h-3 w-3 ${dotColor} border-2 border-surface-900`}
             style={{ borderRadius: '50%' }}
           />
         </div>
@@ -1287,7 +1657,10 @@ const AIWindowCard = memo(function AIWindowCard({
                 backgroundColor: `${stateColorMap[stateInfo.color]?.replace('bg-', 'rgba(') || 'rgba(128,128,128,'}0.15)`
               }}
             >
-              {stateInfo.label}
+              {translateWindowText(
+                locale,
+                `monitor.window.aiState.${monitorState}` as TranslationKey,
+              )}
             </span>
             {task && (
               <MisreportButton
@@ -1324,7 +1697,7 @@ const AIWindowCard = memo(function AIWindowCard({
               className="flex items-center gap-2 mt-2"
               onClick={(e) => e.stopPropagation()}
             >
-              <span className="text-[10px] text-text-muted w-10 flex-shrink-0">透明度</span>
+              <span className="text-[10px] text-text-muted w-10 flex-shrink-0">{t('monitor.window.opacity.label')}</span>
               <input
                 type="range"
                 min={20}
@@ -1333,7 +1706,7 @@ const AIWindowCard = memo(function AIWindowCard({
                 value={opacity}
                 onChange={handleOpacityChange}
                 className="flex-1 h-1 accent-blue-400"
-                title={`透明度: ${opacity}%`}
+                title={translateWindowText(locale, 'monitor.window.opacity.value', { opacity })}
               />
               <span className="text-[10px] font-mono text-text-muted w-8 text-right">{opacity}%</span>
             </div>
@@ -1349,21 +1722,21 @@ const AIWindowCard = memo(function AIWindowCard({
             <button
               onClick={(e) => { e.stopPropagation(); onFocus() }}
               className="btn-icon-sm bg-accent/20 text-accent hover:bg-accent hover:text-white"
-              title="聚焦"
+              title={t('monitor.window.actions.focus')}
             >
               <EyeIcon size={14} />
             </button>
             <button
               onClick={handleTopmostToggle}
               className={`btn-icon-sm transition-colors ${isTopmost ? 'bg-warning/30 text-warning' : 'bg-surface-700 text-text-muted hover:text-warning'}`}
-              title={isTopmost ? '取消置顶' : '窗口置顶'}
+              title={isTopmost ? t('monitor.window.actions.unpin') : t('monitor.window.actions.pin')}
             >
               <LayoutIcon size={14} />
             </button>
             <button
               onClick={(e) => { e.stopPropagation(); setShowOpacitySlider(v => !v) }}
               className={`btn-icon-sm transition-colors ${showOpacitySlider ? 'bg-info/30 text-info' : 'bg-surface-700 text-text-muted hover:text-info'}`}
-              title="调整透明度"
+              title={t('monitor.window.opacity.adjust')}
             >
               <GearIcon size={14} />
             </button>
@@ -1373,7 +1746,7 @@ const AIWindowCard = memo(function AIWindowCard({
               <button
                 onClick={(e) => { e.stopPropagation(); onRestore() }}
                 className="btn-icon-sm bg-success/10 text-success/70 hover:bg-success hover:text-white"
-                title="恢复"
+                title={t('monitor.window.actions.restore')}
               >
                 <MaximizeIcon size={14} />
               </button>
@@ -1382,14 +1755,14 @@ const AIWindowCard = memo(function AIWindowCard({
                 <button
                   onClick={(e) => { e.stopPropagation(); onMinimize() }}
                   className="btn-icon-sm bg-warning/10 text-warning/70 hover:bg-warning hover:text-white"
-                  title="最小化"
+                  title={t('monitor.window.actions.minimize')}
                 >
                   <MinimizeIcon size={14} />
                 </button>
                 <button
                   onClick={(e) => { e.stopPropagation(); onMaximize() }}
                   className="btn-icon-sm bg-info/10 text-info/70 hover:bg-info hover:text-white"
-                  title="最大化"
+                  title={t('monitor.window.actions.maximize')}
                 >
                   <MaximizeIcon size={14} />
                 </button>
@@ -1397,8 +1770,10 @@ const AIWindowCard = memo(function AIWindowCard({
             )}
             <button
               onClick={(e) => { e.stopPropagation(); onClose() }}
-              className="btn-icon-sm bg-error/10 text-error/70 hover:bg-error hover:text-white"
-              title="关闭"
+              disabled={!exactTargetAvailable}
+              className="btn-icon-sm bg-error/10 text-error/70 hover:bg-error hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+              title={exactTargetAvailable ? t('common.close') : exactActionUnavailableReason}
+              data-exact-action-state={exactTargetAvailable ? 'available' : 'unavailable'}
             >
               <CloseIcon size={14} />
             </button>
@@ -1411,6 +1786,8 @@ const AIWindowCard = memo(function AIWindowCard({
           <WindowOperationPanel
             windowInfo={win}
             context={operationContext}
+            exactTargetAvailable={exactTargetAvailable}
+            exactActionUnavailableReason={exactActionUnavailableReason}
             onRun={onRunOperation}
           />
           {task && <SignalDiagnosticPanel instanceId={task.id} />}
@@ -1479,6 +1856,7 @@ const BatchToolbar = memo(function BatchToolbar({
   onCloseAll,
   onClearSelection
 }: BatchToolbarProps) {
+  const { t, locale } = useT()
   if (selectedCount === 0) return null
 
   return (
@@ -1486,7 +1864,7 @@ const BatchToolbar = memo(function BatchToolbar({
       className="flex flex-wrap items-center gap-2 gap-y-2 px-4 py-2 bg-surface-800 border-b border-surface-700 animate-fade-in"
     >
       <span className="text-xs text-text-muted whitespace-nowrap">
-        已选择 {selectedCount} 个窗口
+        {translateWindowText(locale, 'monitor.window.batch.selected', { count: selectedCount })}
       </span>
       {selectedCount < totalCount && (
       <button
@@ -1494,7 +1872,7 @@ const BatchToolbar = memo(function BatchToolbar({
         data-testid="window-batch-select-all"
         className="text-xs text-accent hover:text-accent/80 transition-colors whitespace-nowrap"
       >
-          全选
+          {t('monitor.window.batch.selectAll')}
         </button>
       )}
       <div className="h-4 w-px bg-surface-600" />
@@ -1502,98 +1880,98 @@ const BatchToolbar = memo(function BatchToolbar({
         onClick={onFocusAll}
         data-testid="window-batch-action-focus"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-accent/10 text-accent hover:bg-accent hover:text-white transition-all radius-sm"
-        title="依次聚焦选中窗口"
+        title={t('monitor.window.batch.focusTitle')}
       >
         <EyeIcon size={12} />
-        批量聚焦
+        {t('monitor.window.batch.focus')}
       </button>
       <button
         onClick={onTile}
         data-testid="window-batch-action-tile"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-info/10 text-info hover:bg-info hover:text-white transition-all radius-sm"
-        title="平铺选中窗口"
+        title={t('monitor.window.batch.tileTitle')}
       >
         <GridIcon size={12} />
-        批量平铺
+        {t('monitor.window.batch.tile')}
       </button>
       <button
         onClick={onCascade}
         data-testid="window-batch-action-cascade"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-info/10 text-info hover:bg-info hover:text-white transition-all radius-sm"
-        title="层叠选中窗口"
+        title={t('monitor.window.batch.cascadeTitle')}
       >
         <LayoutIcon size={12} />
-        批量层叠
+        {t('monitor.window.batch.cascade')}
       </button>
       <button
         onClick={onStack}
         data-testid="window-batch-action-stack"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-purple-500/10 text-purple-400 hover:bg-purple-500 hover:text-white transition-all radius-sm"
-        title="堆叠选中窗口 (相同位置)"
+        title={t('monitor.window.batch.stackTitle')}
       >
         <WindowIcon size={12} />
-        批量堆叠
+        {t('monitor.window.batch.stack')}
       </button>
       <button
         onClick={onRestorePrevious}
         data-testid="window-batch-action-restore-previous"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-success/10 text-success hover:bg-success hover:text-white transition-all radius-sm"
-        title="恢复上次布局前位置"
+        title={t('monitor.window.batch.restorePreviousTitle')}
       >
         <RefreshIcon size={12} />
-        撤销布局
+        {t('monitor.window.batch.restorePrevious')}
       </button>
       <button
         onClick={onToggleTopmostAll}
         data-testid="window-batch-action-topmost"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-accent/10 text-accent hover:bg-accent hover:text-white transition-all radius-sm"
-        title="切换选中窗口置顶"
+        title={t('monitor.window.batch.topmostTitle')}
       >
         <GearIcon size={12} />
-        批量置顶
+        {t('monitor.window.batch.topmost')}
       </button>
       <button
         onClick={onScreenshotAll}
         data-testid="window-batch-action-screenshot"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-info/10 text-info hover:bg-info hover:text-white transition-all radius-sm"
-        title="依次截图选中窗口"
+        title={t('monitor.window.batch.screenshotTitle')}
       >
         <DownloadIcon size={12} />
-        批量截图
+        {t('monitor.window.batch.screenshot')}
       </button>
       <button
         onClick={onMinimizeAll}
         data-testid="window-batch-action-minimize"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-warning/10 text-warning hover:bg-warning hover:text-white transition-all radius-sm"
-        title="最小化选中窗口"
+        title={t('monitor.window.batch.minimizeTitle')}
       >
         <MinimizeIcon size={12} />
-        批量最小化
+        {t('monitor.window.batch.minimize')}
       </button>
       <button
         onClick={onRestoreAll}
         data-testid="window-batch-action-restore"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-success/10 text-success hover:bg-success hover:text-white transition-all radius-sm"
-        title="恢复选中窗口"
+        title={t('monitor.window.batch.restoreTitle')}
       >
         <MaximizeIcon size={12} />
-        批量恢复
+        {t('monitor.window.batch.restore')}
       </button>
       <button
         onClick={onCloseAll}
         data-testid="window-batch-action-close"
         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium whitespace-nowrap bg-error/10 text-error hover:bg-error hover:text-white transition-all radius-sm"
-        title="关闭选中窗口"
+        title={t('monitor.window.batch.closeTitle')}
       >
         <CloseIcon size={12} />
-        批量关闭
+        {t('monitor.window.batch.close')}
       </button>
       <button
         onClick={onClearSelection}
         data-testid="window-batch-clear-selection"
         className="text-xs text-text-muted hover:text-text-primary transition-colors whitespace-nowrap ml-auto"
       >
-        清除选择
+        {t('monitor.window.batch.clearSelection')}
       </button>
     </div>
   )
@@ -1602,62 +1980,118 @@ const BatchToolbar = memo(function BatchToolbar({
 // ============================================
 // Main WindowView Component
 // ============================================
-export function WindowView({ initialTarget }: DetachableViewProps = {}) {
-  const { t } = useT()
+function findAITaskForWindow(
+  tasks: readonly AITask[],
+  windowInfo: Pick<WindowInfo, 'hwnd' | 'pid'>
+): AITask | undefined {
+  return tasks.find(task => task.windowHwnd === windowInfo.hwnd)
+    ?? tasks.find(task => task.pid === windowInfo.pid)
+}
+
+function createWindowInfoIdentity(windowInfo: WindowInfo): string {
+  return [
+    windowInfo.hwnd,
+    windowInfo.pid,
+    windowInfo.ownerProcessStartedAt ?? 'generation-missing',
+    windowInfo.fingerprintHash ?? 'fingerprint-missing',
+    windowInfo.windowLeaseId ?? 'incarnation-missing',
+    windowInfo.className,
+    windowInfo.processName.toLocaleLowerCase()
+  ].join(':')
+}
+
+function isTopmostWindow(topmostWindows: ReadonlyMap<number, number>, windowInfo: WindowInfo | null | undefined): boolean {
+  return Boolean(windowInfo?.windowLeaseId && topmostWindows.get(windowInfo.hwnd) === windowInfo.windowLeaseId)
+}
+
+function updateTopmostWindow(
+  topmostWindows: Map<number, number>,
+  windowInfo: WindowInfo | null | undefined,
+  topmost: boolean
+): void {
+  if (topmost && windowInfo?.windowLeaseId) topmostWindows.set(windowInfo.hwnd, windowInfo.windowLeaseId)
+  else if (windowInfo) topmostWindows.delete(windowInfo.hwnd)
+}
+
+type WindowViewProps = DetachableViewProps & { active?: boolean; detailOnly?: boolean }
+
+export function WindowView({ initialTarget, onContentReady, onRequestClose, active = true, detailOnly = false }: WindowViewProps = {}) {
+  const { t, locale } = useT()
+  const windowDetailDrawerOpen = useDrawerStore(state => (
+    state.states.right.open && state.states.right.contentId === 'monitor.window-detail'
+  ))
+  const rendersOnlyDetail = detailOnly || initialTarget?.kind === 'hwnd'
+  const tx = useCallback(
+    (key: TranslationKey, values: Record<string, string | number> = {}) =>
+      translateWindowText(locale, key, values),
+    [locale],
+  )
   const {
     windows,
     groups,
     layouts,
     isScanning,
+    refreshState,
     selectedHwnd,
+    selectedWindowSnapshot = null,
+    rejectedWindow,
+    rejectWindow,
+    showSystemWindows = false,
+    selectionRevision = 0,
     selectedGroupId,
     scan,
-    focusWindow,
+    loadInitialWindows,
     focusGroup,
     createGroup,
     fetchGroups,
     removeGroup,
     renameGroup,
     minimizeGroup,
-    closeGroup,
     saveLayout,
     saveSnapshot,
     restoreLayout,
     fetchLayouts,
     removeLayout,
     restorePreviousLayout,
-    screenshotWindow,
-    toggleFavoriteWindow,
     getFavoriteWindows,
-    openWorkingDir,
     selectWindow,
     selectGroup,
-    // Advanced operations
-    moveWindow,
-    minimizeWindow,
-    maximizeWindow,
-    restoreWindow,
-    closeWindow,
-    setWindowTopmost,
     listTopmostWindows,
-    setWindowOpacity,
-    setWindowTitle,
-    sendKeysToWindow,
     tileWindows,
     cascadeWindows,
-    stackWindows
+    stackWindows,
+    resolveWindowTarget,
+    executeExactWindowOperation
   } = useWindows()
+  const strictInitialWindowTarget = useMemo(() => {
+    const result = windowExactTargetSchema.safeParse(initialTarget?.targetIdentity)
+    return result.success ? result.data : null
+  }, [initialTarget?.targetIdentity])
+  const strictInitialWindow = useMemo(() => {
+    if (!strictInitialWindowTarget) return null
+    const windowInfo = windows.find(candidate => candidate.hwnd === strictInitialWindowTarget.hwnd)
+    if (!windowInfo || !windowInfoMatchesExactTarget(windowInfo, strictInitialWindowTarget)) return null
+    return windowInfo
+  }, [strictInitialWindowTarget, windows])
+  const [initialHydrated, setInitialHydrated] = useState(false)
+  const scannerWindowsReady = useScannerStore(state => state.scannerStatus.windows.ready)
 
   // Hydrate the focused window from a detach target (window-detail popout / drawer)
-  // once on mount, reusing the existing windowStore selection.
+  // once on mount, reusing the existing windowStore selection. Canonical targets
+  // show the basic current snapshot while main resolves the exact owner generation.
   useEffect(() => {
-    if (initialTarget?.kind !== 'hwnd') return
+    if (initialTarget?.kind !== 'hwnd' || initialTarget.targetIdentity) return
     const hwnd = Number.parseInt(initialTarget.value, 10)
     if (Number.isInteger(hwnd) && hwnd > 0) selectWindow(hwnd)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const { activeTasks, fetchActiveTasks } = useAITasks()
+  useEffect(() => {
+    if (!strictInitialWindowTarget || !strictInitialWindow) return
+    if (selectedHwnd !== strictInitialWindowTarget.hwnd) selectWindow(strictInitialWindowTarget.hwnd)
+  }, [selectWindow, selectedHwnd, strictInitialWindow, strictInitialWindowTarget])
+
+  const { activeTasks } = useAITasks()
   const { aliases, fetchAliases, renameAndApply } = useAliasStore()
   const ports = usePortStore((state) => state.ports)
 
@@ -1678,10 +2112,13 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
       }
       return result
     } catch (err) {
-      showToast('error', `${errorMsg}: ${err instanceof Error ? err.message : '未知错误'}`)
+      showToast('error', tx('monitor.window.messages.operationFailedWithReason', {
+        message: errorMsg,
+        reason: err instanceof Error ? err.message : t('monitor.window.messages.unknownError'),
+      }))
       return null
     }
-  }, [showToast])
+  }, [showToast, t, tx])
 
   const [viewTab, setViewTab] = useState<'windows' | 'groups' | 'layouts'>('windows')
   const [viewMode, setViewMode] = useState<'cards' | 'list' | 'process' | 'wall'>('cards')
@@ -1699,66 +2136,81 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
     selectRectangle: selectWindowRectangle,
     selectWindow: selectBatchWindow
   } = useBatchSelection()
-  const [windowBatchActionLabel, setWindowBatchActionLabel] = useState('批量操作')
+  const [windowBatchActionLabel, setWindowBatchActionLabel] = useState(() => t('monitor.window.batch.generic'))
   const [windowBatchConfirm, setWindowBatchConfirm] = useState<PendingWindowBatchConfirm | null>(null)
   const [windowBatchCancelRequested, setWindowBatchCancelRequested] = useState(false)
   const [windowBatchProgress, setWindowBatchProgress] = useState<WindowBatchProgress | null>(null)
   const windowBatchCancelRequestedRef = useRef(false)
   const windowBatchRetryContextRef = useRef<WindowBatchRetryContext | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
-  const [showSystemWindows, setShowSystemWindows] = useState(false)
   const [expandedPids, setExpandedPids] = useState<Set<number>>(new Set())
   const [favorites, setFavorites] = useState<WindowFavoriteRecord[]>([])
-  const [topmostWindows, setTopmostWindows] = useState<Set<number>>(new Set())
-  const [isWindowTourOpen, setIsWindowTourOpen] = useState(() => window.localStorage.getItem(WINDOW_MODULE_TOUR_STORAGE_KEY) !== 'dismissed')
+  const [topmostWindows, setTopmostWindows] = useState<Map<number, number>>(new Map())
+  const [topmostSnapshotReady, setTopmostSnapshotReady] = useState(false)
+  const scannerProcesses = useScannerStore(state => state.processes)
+  const scannerProcessGenerationByPid = useMemo(() => new Map(
+    scannerProcesses
+      .filter(process => Number.isSafeInteger(process.startTimeReal) && Number(process.startTimeReal) > 0)
+      .map(process => [process.pid, Number(process.startTimeReal)])
+  ), [scannerProcesses])
+  const batchSelectionOwnersRef = useRef(new Map<number, {
+    identity: string
+    processStartedAt?: number
+  }>())
+  const [isWindowTourOpen, dismissWindowTour] = useModuleTour(WINDOW_MODULE_TOUR_STORAGE_KEY, !initialTarget && !detailOnly, active)
   const [windowTourStep, setWindowTourStep] = useState(0)
-  // Race condition guard: tracks the latest scan version so stale results trigger a corrective re-scan
-  const scanVersionRef = useRef(0)
-  // Tracks the latest showSystemWindows value for the corrective re-scan
-  const latestShowSystemRef = useRef(false)
   const windowRelationshipPanelRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    scan(showSystemWindows)
-    fetchGroups()
-    fetchLayouts()
-    fetchActiveTasks()
-    fetchAliases()
-    getFavoriteWindows().then(setFavorites).catch(() => setFavorites([]))
-    listTopmostWindows().then(hwnds => setTopmostWindows(new Set(hwnds))).catch(() => setTopmostWindows(new Set()))
-    // showSystemWindows intentionally excluded — handleToggleSystemWindows drives re-scan on toggle
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scan, fetchGroups, fetchLayouts, fetchActiveTasks, fetchAliases, getFavoriteWindows, listTopmostWindows])
-
-  // Periodically refresh AI tasks to keep status in sync
-  useEffect(() => {
-    const interval = setInterval(() => { fetchActiveTasks() }, 3000)
-    return () => clearInterval(interval)
-  }, [fetchActiveTasks])
-
-  // Rescan when showSystemWindows changes, with race condition protection.
-  // If scan() completes and discovers its version is stale (user toggled again while the
-  // previous scan was in-flight), it re-issues a corrective scan with the latest flag
-  // so the store always converges to fresh data.
-  const handleToggleSystemWindows = useCallback(() => {
-    setShowSystemWindows(prev => {
-      const next = !prev
-      latestShowSystemRef.current = next
-      const version = ++scanVersionRef.current
-      scan(next).then(() => {
-        if (scanVersionRef.current !== version) {
-          // A newer toggle happened — store holds stale data. Issue a corrective scan
-          // with the most recent showSystemWindows value.
-          scan(latestShowSystemRef.current)
+    let disposed = false
+    const existingHydration = sharedWindowHydrationInFlight
+    const hydration = existingHydration ?? loadInitialWindows()
+    if (!existingHydration) {
+      sharedWindowHydrationInFlight = hydration
+      void hydration.then(
+        () => {
+          if (sharedWindowHydrationInFlight === hydration) sharedWindowHydrationInFlight = null
+        },
+        () => {
+          if (sharedWindowHydrationInFlight === hydration) sharedWindowHydrationInFlight = null
         }
+      )
+    }
+    void hydration
+      .then(() => {
+        if (!disposed) setInitialHydrated(true)
       })
-      return next
-    })
-  }, [scan])
+      .catch(() => undefined)
+    if (!rendersOnlyDetail) {
+      void fetchGroups()
+      void fetchLayouts()
+      void fetchAliases()
+      void getFavoriteWindows().then(setFavorites).catch(() => setFavorites([]))
+      void listTopmostWindows().then(windowLeases => {
+        setTopmostWindows(windowLeases)
+        setTopmostSnapshotReady(true)
+      }).catch(() => {
+        setTopmostWindows(new Map())
+        setTopmostSnapshotReady(false)
+      })
+    }
+    return () => { disposed = true }
+  }, [fetchAliases, fetchGroups, fetchLayouts, getFavoriteWindows, listTopmostWindows, loadInitialWindows, rendersOnlyDetail])
+
+  useEffect(() => {
+    if (!initialHydrated) return
+    const legacyHwnd = initialTarget?.kind === 'hwnd' && !initialTarget.targetIdentity
+      ? Number.parseInt(initialTarget.value, 10)
+      : null
+    const targetReady = !initialTarget
+      || Boolean(strictInitialWindow)
+      || (legacyHwnd !== null && windows.some(windowInfo => windowInfo.hwnd === legacyHwnd))
+    if (targetReady) onContentReady?.()
+  }, [initialHydrated, initialTarget, onContentReady, strictInitialWindow, windows])
 
   const handleCreateGroup = useCallback(async () => {
     if (!newGroupName.trim()) {
-      showToast('warning', '请输入分组名称')
+      showToast('warning', t('monitor.window.groups.nameRequired'))
       return
     }
 
@@ -1768,7 +2220,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
     )
 
     if (validHwnds.length === 0) {
-      showToast('error', '所选窗口已关闭，请重新选择')
+      showToast('error', t('monitor.window.groups.selectionStale'))
       clearWindowSelection()
       return
     }
@@ -1776,22 +2228,27 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
     try {
       const result = await createGroup(newGroupName.trim(), validHwnds)
       if (result) {
-        showToast('success', `分组 "${newGroupName.trim()}" 创建成功 (${validHwnds.length} 个窗口)`)
+        showToast('success', tx('monitor.window.groups.created', {
+          name: newGroupName.trim(),
+          count: validHwnds.length,
+        }))
         setNewGroupName('')
         clearWindowSelection()
         setShowCreateGroup(false)
         await fetchGroups()
       } else {
-        showToast('error', '分组创建失败')
+        showToast('error', t('monitor.window.groups.createFailed'))
       }
     } catch (err) {
-      showToast('error', `分组创建失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      showToast('error', tx('monitor.window.groups.createFailedWithReason', {
+        reason: err instanceof Error ? err.message : t('monitor.window.messages.unknownError'),
+      }))
     }
-  }, [newGroupName, selectedWindows, windows, createGroup, fetchGroups, showToast, clearWindowSelection])
+  }, [newGroupName, selectedWindows, windows, createGroup, fetchGroups, showToast, clearWindowSelection, t, tx])
 
   const handleSaveLayout = useCallback(async () => {
     if (!newLayoutName.trim()) {
-      showToast('warning', '请输入布局名称')
+      showToast('warning', t('monitor.window.layouts.nameRequired'))
       return
     }
 
@@ -1801,7 +2258,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
         ? validSelectedHwnds
         : windows.filter(windowInfo => !windowInfo.isSystemWindow).map(windowInfo => windowInfo.hwnd)
       if (snapshotHwnds.length === 0) {
-        showToast('error', '没有可保存的真实窗口')
+        showToast('error', t('monitor.window.layouts.noRealWindows'))
         return
       }
 
@@ -1809,41 +2266,50 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
       const result = await saveLayout(newLayoutName.trim(), newLayoutDesc || undefined)
       if (snapshot && result) {
         const windowCount = result.groups.reduce((sum, g) => sum + g.windows.length, 0)
-        showToast('success', `布局 "${newLayoutName.trim()}" 已保存 (${snapshot.items.length} 个快照窗口, ${windowCount} 个兼容窗口)`)
+        showToast('success', tx('monitor.window.layouts.saved', {
+          name: newLayoutName.trim(),
+          snapshots: snapshot.items.length,
+          compatible: windowCount,
+        }))
         setNewLayoutName('')
         setNewLayoutDesc('')
         setShowSaveLayout(false)
       } else {
-        showToast('error', '布局保存失败')
+        showToast('error', t('monitor.window.layouts.saveFailed'))
       }    } catch (err) {
-      showToast('error', `布局保存失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      showToast('error', tx('monitor.window.layouts.saveFailedWithReason', {
+        reason: err instanceof Error ? err.message : t('monitor.window.messages.unknownError'),
+      }))
     }
-  }, [newLayoutName, newLayoutDesc, selectedWindows, windows, saveLayout, saveSnapshot, showToast])
+  }, [newLayoutName, newLayoutDesc, selectedWindows, windows, saveLayout, saveSnapshot, showToast, t, tx])
 
   // ==================== AI Window Identification ====================
-  // Match windows to AI tasks by PID to identify AI tool windows
-  const aiWindowPids = useMemo(() => {
-    return new Set(activeTasks.map(t => t.pid))
-  }, [activeTasks])
+  // Windows Terminal owns every tab under one host PID. The scanner's HWND
+  // binding is the stable instance identity; PID remains a fallback for tools
+  // whose own process directly owns the window.
+  const getAITaskForWindow = useCallback(
+    (windowInfo: WindowInfo) => findAITaskForWindow(activeTasks, windowInfo),
+    [activeTasks]
+  )
 
   // Split windows into AI windows (pinned) and regular windows
   const { aiWindows, regularWindows } = useMemo(() => {
     const ai: WindowInfo[] = []
     const regular: WindowInfo[] = []
     for (const w of windows) {
-      if (aiWindowPids.has(w.pid)) {
+      if (getAITaskForWindow(w)) {
         ai.push(w)
       } else {
         regular.push(w)
       }
     }
     return { aiWindows: ai, regularWindows: regular }
-  }, [windows, aiWindowPids])
+  }, [windows, getAITaskForWindow])
 
   // Get display name for an AI window (alias > autoName > processName)
   // Multi-level alias lookup: task.alias -> toolType+workingDir -> titlePrefix -> pid fallback
   const getAIWindowDisplayName = useCallback((win: WindowInfo): string => {
-    const task = activeTasks.find(t => t.pid === win.pid)
+    const task = getAITaskForWindow(win)
     if (task?.alias) return task.alias
     if (task?.autoName) return task.autoName
     // Check stored aliases with multi-level fallback strategy
@@ -1860,16 +2326,16 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
     )
     if (byTitle) return byTitle.alias
     // Strategy 3: Match by pid (least reliable - pid changes on restart)
-    const byPid = aliases.find(a => a.matchCriteria.pid === win.pid)
+    const byPid = aliases.find(a => a.matchCriteria.pid === (task?.pid ?? win.pid))
     if (byPid) return byPid.alias
     return win.processName
-  }, [activeTasks, aliases])
+  }, [aliases, getAITaskForWindow])
 
   // Get monitor state for an AI window
   const getAIWindowMonitorState = useCallback((win: WindowInfo): AIMonitorState => {
-    const task = activeTasks.find(t => t.pid === win.pid)
+    const task = getAITaskForWindow(win)
     return task?.monitorState ?? 'idle'
-  }, [activeTasks])
+  }, [getAITaskForWindow])
 
   const favoriteKeySet = useMemo(() => new Set(
     favorites.map(favorite => `${favorite.processName.toLowerCase()}|${favorite.title.toLowerCase()}|${favorite.className ?? ''}`)
@@ -1894,11 +2360,11 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
   const handleAIWindowRename = useCallback(async (win: WindowInfo, newName: string) => {
     const trimmedName = newName.trim()
     if (!trimmedName) {
-      showToast('warning', '别名不能为空')
+      showToast('warning', t('monitor.window.messages.aliasRequired'))
       return
     }
 
-    const task = activeTasks.find(t => t.pid === win.pid)
+    const task = getAITaskForWindow(win)
     const toolType = task?.toolType ?? ('other' as const)
     // Find existing alias with multi-level fallback (same order as getAIWindowDisplayName)
     const existingAlias =
@@ -1910,13 +2376,13 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
       aliases.find(a =>
         a.matchCriteria.titlePrefix && win.title.startsWith(a.matchCriteria.titlePrefix)
       ) ||
-      aliases.find(a => a.matchCriteria.pid === win.pid)
+      aliases.find(a => a.matchCriteria.pid === (task?.pid ?? win.pid))
 
     const alias: AIWindowAlias = existingAlias ?? {
       id: `alias_${Date.now()}`,
       alias: trimmedName,
       matchCriteria: {
-        pid: win.pid,
+        pid: task?.pid ?? win.pid,
         toolType,
         titlePrefix: win.title.substring(0, 30),
         ...(task?.projectId ? { workingDir: task.projectId } : {}),
@@ -1926,6 +2392,11 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
       autoGenerated: false,
     }
 
+    const exactTarget = await resolveExactWindowTarget(win)
+    if (!exactTarget) {
+      showToast('error', getWindowResolutionMessage('scanner-not-ready', t))
+      return
+    }
     const result = await renameAndApply({
       alias,
       newName: trimmedName,
@@ -1934,67 +2405,113 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
       toolType,
       toolDisplayName: getAIToolDisplayName(toolType),
       originalTitle: win.title,
+      target: exactTarget,
+      confirmedBy: 'window-alias-rename',
       applyToExternalWindow: true,
       requestedAt: Date.now(),
     })
 
     if (result.success) {
       showToast('success', result.titleApplied
-        ? `已重命名为 "${trimmedName}"，外部窗口标题已同步`
-        : `已重命名为 "${trimmedName}"`)
+        ? tx('monitor.window.messages.renamedAndApplied', { name: trimmedName })
+        : tx('monitor.window.messages.renamed', { name: trimmedName }))
       await fetchAliases()
       await scan(showSystemWindows)
     } else {
-      showToast('error', result.error ? `重命名失败: ${result.error}` : '重命名失败')
+      showToast(
+        'error',
+        result.error
+          ? tx('monitor.window.messages.renameFailedWithReason', { reason: result.error })
+          : t('monitor.window.messages.renameFailed'),
+      )
     }
-  }, [activeTasks, aliases, fetchAliases, renameAndApply, scan, showSystemWindows, showToast])
+  }, [aliases, fetchAliases, getAITaskForWindow, renameAndApply, scan, showSystemWindows, showToast, t, tx])
 
   // ==================== Batch Operations ====================
   const handleBatchTile = useCallback(async () => {
     const hwnds = selectedHwnds
     if (hwnds.length === 0) return
     const success = await tileWindows(hwnds)
-    if (success) showToast('success', `${hwnds.length} 个窗口已平铺`)
-    else showToast('error', '平铺失败')
-  }, [selectedHwnds, tileWindows, showToast])
+    if (success) showToast('success', tx('monitor.window.messages.tiled', { count: hwnds.length }))
+    else showToast('error', t('monitor.window.messages.tileFailed'))
+  }, [selectedHwnds, tileWindows, showToast, t, tx])
 
   const handleBatchCascade = useCallback(async () => {
     const hwnds = selectedHwnds
     if (hwnds.length === 0) return
     const success = await cascadeWindows(hwnds)
-    if (success) showToast('success', `${hwnds.length} 个窗口已层叠`)
-    else showToast('error', '层叠失败')
-  }, [selectedHwnds, cascadeWindows, showToast])
+    if (success) showToast('success', tx('monitor.window.messages.cascaded', { count: hwnds.length }))
+    else showToast('error', t('monitor.window.messages.cascadeFailed'))
+  }, [selectedHwnds, cascadeWindows, showToast, t, tx])
 
   const handleBatchStack = useCallback(async () => {
     const hwnds = selectedHwnds
     if (hwnds.length === 0) return
     const success = await stackWindows(hwnds)
-    if (success) showToast('success', `${hwnds.length} 个窗口已堆叠`)
-    else showToast('error', '堆叠失败')
-  }, [selectedHwnds, stackWindows, showToast])
+    if (success) showToast('success', tx('monitor.window.messages.stacked', { count: hwnds.length }))
+    else showToast('error', t('monitor.window.messages.stackFailed'))
+  }, [selectedHwnds, stackWindows, showToast, t, tx])
 
   const handleRestorePreviousLayout = useCallback(async () => {
     const success = await restorePreviousLayout()
-    if (success) showToast('success', '已恢复布局前位置')
-    else showToast('error', '暂无可恢复的布局位置')
-  }, [restorePreviousLayout, showToast])
+    if (success) showToast('success', t('monitor.window.messages.previousLayoutRestored'))
+    else showToast('error', t('monitor.window.messages.noPreviousLayout'))
+  }, [restorePreviousLayout, showToast, t])
+
+  const resolveExactTargetForWindow = useCallback(async (
+    windowInfo: WindowInfo
+  ): Promise<WindowExactTarget | null> => {
+    const expectedTarget = strictInitialWindowTarget?.hwnd === windowInfo.hwnd
+      && strictInitialWindowTarget.ownerPid === windowInfo.pid
+      ? strictInitialWindowTarget
+      : undefined
+    try {
+      const target = await resolveExactWindowTarget(windowInfo, expectedTarget)
+      if (target) return target
+      showToast('error', `${getWindowResolutionMessage('scanner-not-ready', t)} (HWND ${windowInfo.hwnd})`)
+    } catch {
+      showToast('error', `${getWindowResolutionMessage('scanner-not-ready', t)} (HWND ${windowInfo.hwnd})`)
+    }
+    return null
+  }, [showToast, strictInitialWindowTarget, t])
+
+  const executeExactForHwnd = useCallback(async (
+    hwnd: number,
+    request: Omit<WindowExactOperationRequest, 'target'>
+  ): Promise<boolean> => {
+    const windowInfo = windows.find(candidate => candidate.hwnd === hwnd)
+    if (!windowInfo) return false
+    const target = await resolveExactTargetForWindow(windowInfo)
+    if (!target) return false
+    return (await executeExactWindowOperation({
+      target,
+      ...request,
+      confirmedBy: request.confirmedBy ?? 'window-ui'
+    })).success
+  }, [executeExactWindowOperation, resolveExactTargetForWindow, windows])
+
   const handleSetWindowTopmost = useCallback(async (hwnd: number, topmost: boolean) => {
-    const ok = await setWindowTopmost(hwnd, topmost)
+    const windowInfo = windows.find(candidate => candidate.hwnd === hwnd)
+    const ok = await executeExactForHwnd(hwnd, { operation: 'toggle-always-on-top', topmost })
     if (ok) {
+      setTopmostSnapshotReady(true)
       setTopmostWindows(prev => {
-        const updated = new Set(prev)
-        if (topmost) updated.add(hwnd)
-        else updated.delete(hwnd)
+        const updated = new Map(prev)
+        updateTopmostWindow(updated, windowInfo, topmost)
         return updated
       })
     }
-    showToast(ok ? 'success' : 'error', ok ? (topmost ? '窗口已置顶' : '已取消置顶') : '置顶切换失败')
-  }, [setWindowTopmost, showToast])
+    showToast(
+      ok ? 'success' : 'error',
+      ok
+        ? (topmost ? t('monitor.window.messages.pinned') : t('monitor.window.messages.unpinned'))
+        : t('monitor.window.messages.topmostFailed'),
+    )
+  }, [executeExactForHwnd, showToast, t, windows])
 
   const handleSetWindowOpacity = useCallback(async (hwnd: number, opacity: number) => {
-    await setWindowOpacity(hwnd, opacity)
-  }, [setWindowOpacity])
+    await executeExactForHwnd(hwnd, { operation: 'set-opacity', opacity })
+  }, [executeExactForHwnd])
 
   const requestWindowBatchConfirmation = useCallback((request: PendingWindowBatchConfirm) => {
     setWindowBatchConfirm(request)
@@ -2014,196 +2531,290 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
     void current.onConfirm()
   }, [windowBatchConfirm])
 
-  const handleWindowOperation = useCallback(async (kind: WindowOperationKind, win: WindowInfo) => {
+  const handleWindowOperation = useCallback(async (
+    kind: WindowOperationKind,
+    win: WindowInfo,
+    exactTarget?: WindowExactTarget
+  ) => {
+    const resolvedTarget = exactTarget
+      ?? (EXACT_WINDOW_OPERATION_KINDS.has(kind) ? await resolveExactTargetForWindow(win) : null)
+    if (EXACT_WINDOW_OPERATION_KINDS.has(kind) && !resolvedTarget) {
+      showToast('error', t('monitor.window.detail.target.exactActionUnavailable'))
+      return
+    }
+    const executeExact = (request: Omit<WindowExactOperationRequest, 'target'>) =>
+      executeExactWindowOperation({
+        target: resolvedTarget!,
+        ...request,
+        confirmedBy: request.confirmedBy ?? 'window-operation-panel'
+      })
     switch (kind) {
       case 'focus': {
-        const ok = await focusWindow(win.hwnd)
-        showToast(ok ? 'success' : 'error', ok ? '窗口已前置' : '窗口前置失败')
+        const ok = (await executeExact({ operation: 'focus' })).success
+        showToast(ok ? 'success' : 'error', ok ? t('monitor.window.messages.focused') : t('monitor.window.messages.focusFailed'))
         return
       }
       case 'minimize': {
-        const ok = await minimizeWindow(win.hwnd)
-        showToast(ok ? 'success' : 'error', ok ? '窗口已最小化' : '最小化失败')
+        const ok = (await executeExact({ operation: 'minimize' })).success
+        showToast(ok ? 'success' : 'error', ok ? t('monitor.window.messages.minimized') : t('monitor.window.messages.minimizeFailed'))
         return
       }
       case 'maximize': {
-        const ok = await maximizeWindow(win.hwnd)
-        showToast(ok ? 'success' : 'error', ok ? '窗口已最大化' : '最大化失败')
+        const ok = (await executeExact({ operation: 'maximize' })).success
+        showToast(ok ? 'success' : 'error', ok ? t('monitor.window.messages.maximized') : t('monitor.window.messages.maximizeFailed'))
         return
       }
       case 'restore': {
-        const ok = await restoreWindow(win.hwnd)
-        showToast(ok ? 'success' : 'error', ok ? '窗口已还原' : '还原失败')
+        const ok = (await executeExact({ operation: 'restore' })).success
+        showToast(ok ? 'success' : 'error', ok ? t('monitor.window.messages.restored') : t('monitor.window.messages.restoreFailed'))
         return
       }
       case 'move-resize': {
         const current = win.rect ?? { x: 0, y: 0, width: 800, height: 600 }
-        const input = window.prompt('输入窗口位置和大小：x,y,width,height', `${current.x},${current.y},${current.width},${current.height}`)?.trim()
+        const input = window.prompt(
+          t('monitor.window.prompts.moveResize'),
+          `${current.x},${current.y},${current.width},${current.height}`,
+        )?.trim()
         if (!input) {
-          showToast('warning', '已取消窗口移动')
+          showToast('warning', t('monitor.window.messages.moveCancelled'))
           return
         }
         const rect = parseWindowRectInput(input)
         if (!rect) {
-          showToast('error', '窗口移动参数无效，请输入 x,y,width,height，宽度至少 100，高度至少 80')
+          showToast('error', t('monitor.window.messages.invalidRect'))
           return
         }
         const target = formatWindowInjectionTarget(win)
-        const confirmed = window.confirm(`将移动窗口 ${target} 到 x=${rect.x}, y=${rect.y}, width=${rect.width}, height=${rect.height}。`)
+        const confirmed = window.confirm(t('monitor.labels.moveWindowConfirm', 'Move window {{target}} to x={{x}}, y={{y}}, width={{width}}, height={{height}}.')
+          .replace('{{target}}', target)
+          .replace('{{x}}', String(rect.x))
+          .replace('{{y}}', String(rect.y))
+          .replace('{{width}}', String(rect.width))
+          .replace('{{height}}', String(rect.height)))
         if (!confirmed) {
-          showToast('warning', `已取消移动窗口 ${target}`)
+          showToast('warning', tx('monitor.window.messages.moveTargetCancelled', { target }))
           return
         }
-        const ok = await moveWindow(win.hwnd, rect.x, rect.y, rect.width, rect.height)
+        const ok = (await executeExact({ operation: 'move-resize', rect, confirmedBy: 'window-detail' })).success
         if (ok) await scan(showSystemWindows)
-        showToast(ok ? 'success' : 'error', ok ? `窗口已移动: ${target}` : `窗口移动失败: ${target}`)
+        showToast(
+          ok ? 'success' : 'error',
+          tx(ok ? 'monitor.window.messages.moved' : 'monitor.window.messages.moveFailed', { target }),
+        )
         return
       }
       case 'toggle-always-on-top': {
-        const next = !topmostWindows.has(win.hwnd)
-        const ok = await setWindowTopmost(win.hwnd, next)
+        const next = !isTopmostWindow(topmostWindows, win)
+        const ok = (await executeExact({ operation: 'toggle-always-on-top', topmost: next })).success
         if (ok) {
+          setTopmostSnapshotReady(true)
           setTopmostWindows(prev => {
-            const updated = new Set(prev)
-            if (next) updated.add(win.hwnd)
-            else updated.delete(win.hwnd)
+            const updated = new Map(prev)
+            updateTopmostWindow(updated, win, next)
             return updated
           })
         }
-        showToast(ok ? 'success' : 'error', ok ? (next ? '窗口已置顶' : '已取消置顶') : '置顶切换失败')
+        showToast(
+          ok ? 'success' : 'error',
+          ok
+            ? (next ? t('monitor.window.messages.pinned') : t('monitor.window.messages.unpinned'))
+            : t('monitor.window.messages.topmostFailed'),
+        )
         return
       }
       case 'set-opacity': {
-        const input = window.prompt('输入窗口透明度 30-100', '100')?.trim()
+        const input = window.prompt(t('monitor.window.prompts.opacity'), '100')?.trim()
         if (!input) {
-          showToast('warning', '已取消透明度调整')
+          showToast('warning', t('monitor.window.messages.opacityCancelled'))
           return
         }
         const opacity = Number.parseInt(input, 10)
         if (!Number.isInteger(opacity) || opacity < 30 || opacity > 100) {
-          showToast('error', '透明度必须是 30-100 的整数')
+          showToast('error', t('monitor.window.messages.opacityInvalid'))
           return
         }
-        const ok = await setWindowOpacity(win.hwnd, opacity)
-        showToast(ok ? 'success' : 'error', ok ? `窗口透明度已设置为 ${opacity}%` : `窗口透明度设置失败: HWND ${win.hwnd}`)
+        const ok = (await executeExact({ operation: 'set-opacity', opacity })).success
+        showToast(
+          ok ? 'success' : 'error',
+          ok
+            ? tx('monitor.window.messages.opacitySet', { opacity })
+            : tx('monitor.window.messages.opacityFailed', { hwnd: win.hwnd }),
+        )
         return
       }
       case 'screenshot': {
-        const result = await screenshotWindow(win.hwnd)
-        showToast(result.success ? 'success' : 'error', result.success ? `窗口截图已保存: ${result.data?.path}` : `窗口截图失败: ${result.error ?? '未知错误'}`)
+        const result = await executeExact({ operation: 'screenshot' })
+        showToast(
+          result.success ? 'success' : 'error',
+          result.success
+            ? tx('monitor.window.messages.screenshotSaved', { path: result.data?.path ?? '-' })
+            : tx('monitor.window.messages.screenshotFailed', {
+                reason: result.error ?? t('monitor.window.messages.unknownError'),
+              }),
+        )
         return
       }
       case 'copy-title': {
         try {
           await navigator.clipboard.writeText(win.title)
-          showToast('success', '窗口标题已复制')
+          showToast('success', t('monitor.window.messages.titleCopied'))
         } catch (error) {
-          showToast('error', `复制失败: ${error instanceof Error ? error.message : '未知错误'}`)
+          showToast('error', tx('monitor.window.messages.copyFailed', {
+            reason: error instanceof Error ? error.message : t('monitor.window.messages.unknownError'),
+          }))
         }
         return
       }
       case 'jump-process':
         navigateMonitorTab('process', { detail: { pid: win.pid } })
-        showToast('success', `已定位进程 PID ${win.pid}`)
+        showToast('success', tx('monitor.window.messages.processLocated', { pid: win.pid }))
         return
       case 'jump-port': {
         const port = ports.find(candidate => candidate.pid === win.pid)
         if (!port) {
-          showToast('warning', '当前窗口未关联端口')
+          showToast('warning', t('monitor.window.messages.noPortRelation'))
           return
         }
         navigateMonitorTab('port', { detail: { port: port.port, pid: win.pid } })
-        showToast('success', `已定位端口 ${port.port}`)
+        showToast('success', tx('monitor.window.messages.portLocated', { port: port.port }))
         return
       }
       case 'jump-ai-task': {
         const task = activeTasks.find(candidate => candidate.pid === win.pid || candidate.windowHwnd === win.hwnd)
         if (!task) {
-          showToast('warning', '当前窗口未关联 AI 任务')
+          showToast('warning', t('monitor.window.messages.noAiTaskRelation'))
           return
         }
         navigateMonitorTab('ai-task', { detail: { taskId: task.id, pid: win.pid } })
-        showToast('success', `已定位 AI 任务 ${task.alias ?? getAIToolDisplayName(task.toolType)}`)
+        showToast('success', tx('monitor.window.messages.aiTaskLocated', {
+          task: task.alias ?? getAIToolDisplayName(task.toolType),
+        }))
         return
       }
       case 'open-working-dir': {
-        const result = await openWorkingDir(win.hwnd)
-        showToast(result.success ? 'success' : 'error', result.success ? `已打开目录: ${result.data?.directory}` : `打开目录失败: ${result.error ?? '未知错误'}`)
+        const result = await executeExact({ operation: 'open-working-dir' })
+        showToast(
+          result.success ? 'success' : 'error',
+          result.success
+            ? tx('monitor.window.messages.directoryOpened', { directory: result.data?.directory ?? '-' })
+            : tx('monitor.window.messages.directoryOpenFailed', {
+                reason: result.error ?? t('monitor.window.messages.unknownError'),
+              }),
+        )
         return
       }
       case 'open-project': {
         const task = activeTasks.find(candidate => candidate.pid === win.pid || candidate.windowHwnd === win.hwnd)
         if (!task?.projectId) {
-          showToast('warning', '当前窗口未关联项目')
+          showToast('warning', t('monitor.window.messages.noProjectRelation'))
           return
         }
         if (isInsidePanelPopout()) {
           // Project navigation is a main-window route; a detached popout cannot
           // host it. Surface an honest notice instead of mutating only the
           // popout's own URL and silently going nowhere.
-          showToast('info', '请在主窗口查看项目详情')
+          showToast('info', t('monitor.window.messages.projectMainWindowOnly'))
           return
         }
         window.location.hash = `project/${encodeURIComponent(task.projectId)}`
-        showToast('success', `已定位项目 ${task.projectId}`)
+        showToast('success', tx('monitor.window.messages.projectLocated', { project: task.projectId }))
         return
       }
       case 'toggle-favorite': {
-        const result = await toggleFavoriteWindow(win.hwnd)
+        const result = await executeExact({ operation: 'toggle-favorite' })
         if (result.success) {
           const refreshed = await getFavoriteWindows()
           setFavorites(refreshed)
         }
-        showToast(result.success ? 'success' : 'error', result.success ? (result.data?.favorite ? '窗口已收藏' : '已取消收藏') : `收藏切换失败: ${result.error ?? '未知错误'}`)
+        showToast(
+          result.success ? 'success' : 'error',
+          result.success
+            ? (result.data?.favorite ? t('monitor.window.messages.favorited') : t('monitor.window.messages.unfavorited'))
+            : tx('monitor.window.messages.favoriteFailed', {
+                reason: result.error ?? t('monitor.window.messages.unknownError'),
+              }),
+        )
         return
       }
       case 'set-title': {
-        const nextTitle = window.prompt('输入新的窗口标题', win.title)?.trim()
+        const nextTitle = window.prompt(t('monitor.window.prompts.title'), win.title)?.trim()
         if (!nextTitle) return
-        const ok = await setWindowTitle(win.hwnd, nextTitle)
+        const ok = (await executeExact({ operation: 'set-title', title: nextTitle })).success
         if (ok) await scan(showSystemWindows)
-        showToast(ok ? 'success' : 'error', ok ? '窗口标题已更新' : '窗口标题更新失败')
+        showToast(ok ? 'success' : 'error', ok ? t('monitor.window.messages.titleUpdated') : t('monitor.window.messages.titleUpdateFailed'))
         return
       }
       case 'send-safe-keys': {
-        const keys = window.prompt('输入要发送的安全按键（Ctrl+C、Ctrl+D、Ctrl+Z、Enter、Escape）', 'Escape')?.trim()
+        const keys = window.prompt(t('monitor.window.prompts.safeKeys'), 'Escape')?.trim()
         if (!keys) {
-          showToast('warning', '已取消键盘事件注入')
+          showToast('warning', t('monitor.window.messages.keyInjectionCancelled'))
           return
         }
         const target = formatWindowInjectionTarget(win)
         requestWindowBatchConfirmation({
-          confirmText: '发送键盘事件',
+          confirmText: t('monitor.window.keyboard.confirm'),
           kind: 'inject',
-          message: '将向目标窗口发送安全键盘事件。请确认目标窗口当前可安全接收该按键。',
+          message: t('monitor.window.keyboard.message'),
           targetSummary: `${target} / ${keys}`,
-          title: '确认键盘注入',
+          title: t('monitor.window.keyboard.title'),
           variant: 'warning',
-          onCancel: () => showToast('warning', `已取消向窗口 ${target} 发送键盘事件`),
+          onCancel: () => showToast('warning', tx('monitor.window.keyboard.cancelled', { target })),
           onConfirm: async () => {
-            showToast('info', `将向窗口 ${target} 发送键盘事件: ${keys}`)
-            const ok = await sendKeysToWindow(win.hwnd, keys)
-            showToast(ok ? 'success' : 'error', ok ? `键盘事件已发送到窗口 ${target}: ${keys}` : `键盘事件注入失败: 窗口 ${target} / ${keys}`)
+            showToast('info', tx('monitor.window.keyboard.sending', { target, keys }))
+            const ok = (await executeExact({
+              operation: 'send-safe-keys',
+              keys,
+              confirmedBy: 'window-operation-confirm-dialog'
+            })).success
+            showToast(
+              ok ? 'success' : 'error',
+              tx(ok ? 'monitor.window.keyboard.sent' : 'monitor.window.keyboard.failed', { target, keys }),
+            )
           }
         })
         return
       }
       case 'close': {
-        const ok = await closeWindow(win.hwnd)
-        showToast(ok ? 'success' : 'error', ok ? '关闭消息已发送' : '窗口关闭失败')
+        requestWindowBatchConfirmation({
+          confirmText: t('monitor.window.detail.danger.confirmClose'),
+          kind: 'close',
+          message: translateWindowText(locale, 'monitor.window.detail.danger.closeConfirmMessage', { hwnd: win.hwnd }),
+          targetSummary: formatWindowInjectionTarget(win),
+          title: t('monitor.window.detail.danger.closeConfirmTitle'),
+          variant: 'danger',
+          onConfirm: async () => {
+            const ok = (await executeExact({
+              operation: 'close',
+              confirmedBy: 'window-operation-confirm-dialog'
+            })).success
+            showToast(ok ? 'success' : 'error', ok ? t('monitor.window.messages.closeSent') : t('monitor.window.messages.closeFailed'))
+          }
+        })
         return
       }
       case 'kill-process': {
-        if (!window.devhub?.systemProcess?.kill) {
-          showToast('error', '进程终止 API 不可用')
-          return
-        }
-        const ok = await window.devhub.systemProcess.kill(win.pid)
-        showToast(ok ? 'success' : 'error', ok ? `已终止进程 PID ${win.pid}` : '终止进程失败')
+        requestWindowBatchConfirmation({
+          confirmText: t('monitor.window.detail.danger.confirmKill'),
+          kind: 'close',
+          message: translateWindowText(locale, 'monitor.window.detail.danger.killConfirmMessage', { pid: win.pid }),
+          targetSummary: formatWindowInjectionTarget(win),
+          title: t('monitor.window.detail.danger.killConfirmTitle'),
+          variant: 'danger',
+          onConfirm: async () => {
+            const ok = (await executeExact({
+              operation: 'kill-process',
+              confirmedBy: 'window-operation-confirm-dialog'
+            })).success
+            showToast(
+              ok ? 'success' : 'error',
+              ok ? tx('monitor.window.messages.processTerminated', { pid: win.pid }) : t('monitor.process.detail.terminateFailed'),
+            )
+          }
+        })
         return
       }
     }
-  }, [activeTasks, closeWindow, focusWindow, getFavoriteWindows, maximizeWindow, minimizeWindow, moveWindow, openWorkingDir, ports, requestWindowBatchConfirmation, restoreWindow, scan, screenshotWindow, sendKeysToWindow, setWindowOpacity, setWindowTitle, setWindowTopmost, showSystemWindows, showToast, toggleFavoriteWindow, topmostWindows])
+  }, [activeTasks, executeExactWindowOperation, getFavoriteWindows, locale, ports, requestWindowBatchConfirmation, resolveExactTargetForWindow, scan, showSystemWindows, showToast, t, topmostWindows, tx])
 
   const runWindowBatchForHwnds = useCallback(async (
     hwnds: number[],
@@ -2215,7 +2826,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
   ) => {
     const currentHwnds = hwnds.filter(hwnd => windows.some(windowInfo => windowInfo.hwnd === hwnd))
     if (currentHwnds.length === 0) {
-      showToast('warning', '没有可操作的选中窗口')
+      showToast('warning', t('monitor.window.batch.noOperableSelection'))
       return null
     }
     const request = createWindowBatchRequest(action, currentHwnds, patch)
@@ -2237,10 +2848,14 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
       ? 'warning'
       : progress.failed === 0 ? 'success' : 'warning'
     showToast(toastType, progress.state === 'cancelled'
-      ? `${actionLabel}已取消：已处理 ${progress.completed}/${progress.total}`
+      ? tx('monitor.window.batch.cancelledProgress', {
+          action: actionLabel,
+          completed: progress.completed,
+          total: progress.total,
+        })
       : summarizeWindowBatchProgress(progress, actionLabel))
     return progress
-  }, [showToast, windows])
+  }, [showToast, t, tx, windows])
 
   const handleCancelWindowBatch = useCallback(() => {
     windowBatchCancelRequestedRef.current = true
@@ -2254,7 +2869,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
   const handleRetryFailedWindowBatch = useCallback(async () => {
     const retryContext = windowBatchRetryContextRef.current
     if (!windowBatchProgress || windowBatchProgress.state === 'running' || !retryContext) {
-      showToast('warning', '没有可重试的失败项')
+      showToast('warning', t('monitor.window.batch.noRetryableFailures'))
       return
     }
     const failedHwnds = Array.from(new Set(
@@ -2263,18 +2878,18 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
         .map(result => result.hwnd)
     ))
     if (failedHwnds.length === 0) {
-      showToast('warning', '没有可重试的失败项')
+      showToast('warning', t('monitor.window.batch.noRetryableFailures'))
       return
     }
     await runWindowBatchForHwnds(
       failedHwnds,
       retryContext.action,
-      `${retryContext.actionLabel} 重试失败项`,
+      tx('monitor.window.batch.retryAction', { action: retryContext.actionLabel }),
       retryContext.handler,
       retryContext.patch,
       retryContext.options
     )
-  }, [runWindowBatchForHwnds, showToast, windowBatchProgress])
+  }, [runWindowBatchForHwnds, showToast, t, tx, windowBatchProgress])
 
   const runSelectedWindowBatch = useCallback((
     action: WindowBatchAction,
@@ -2294,87 +2909,127 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
   const handleBatchFocus = useCallback(async () => {
     await runSelectedWindowBatch(
       'focus',
-      '批量聚焦',
-      (hwnd) => focusWindow(hwnd),
+      t('monitor.window.batch.focus'),
+      (hwnd) => executeExactForHwnd(hwnd, { operation: 'focus' }),
       {},
       { delayMs: WINDOW_BATCH_LIMITS.FOCUS_INTERVAL_MS }
     )
-  }, [focusWindow, runSelectedWindowBatch])
+  }, [executeExactForHwnd, runSelectedWindowBatch, t])
 
   const handleBatchToggleTopmost = useCallback(async () => {
     const currentHwnds = selectedHwnds.filter(hwnd => windows.some(windowInfo => windowInfo.hwnd === hwnd))
-    const shouldPin = currentHwnds.some(hwnd => !topmostWindows.has(hwnd))
+    const shouldPin = currentHwnds.some(hwnd => !isTopmostWindow(
+      topmostWindows,
+      windows.find(windowInfo => windowInfo.hwnd === hwnd)
+    ))
     const progress = await runSelectedWindowBatch(
       'aot-toggle',
-      shouldPin ? '批量置顶' : '批量取消置顶',
-      (hwnd) => setWindowTopmost(hwnd, shouldPin)
+      shouldPin ? t('monitor.window.batch.topmost') : t('monitor.window.batch.unpin'),
+      (hwnd) => executeExactForHwnd(hwnd, { operation: 'toggle-always-on-top', topmost: shouldPin })
     )
     if (!progress) return
     const okHwnds = progress.results.filter(result => result.status === 'ok').map(result => result.hwnd)
+    if (okHwnds.length > 0) setTopmostSnapshotReady(true)
     setTopmostWindows(prev => {
-      const updated = new Set(prev)
+      const updated = new Map(prev)
       for (const hwnd of okHwnds) {
-        if (shouldPin) updated.add(hwnd)
-        else updated.delete(hwnd)
+        updateTopmostWindow(updated, windows.find(windowInfo => windowInfo.hwnd === hwnd), shouldPin)
       }
       return updated
     })
-  }, [runSelectedWindowBatch, selectedHwnds, setWindowTopmost, topmostWindows, windows])
+  }, [executeExactForHwnd, runSelectedWindowBatch, selectedHwnds, t, topmostWindows, windows])
 
   const handleBatchScreenshot = useCallback(async () => {
     await runSelectedWindowBatch(
       'screenshot',
-      '批量截图',
-      (hwnd) => screenshotWindow(hwnd)
+      t('monitor.window.batch.screenshot'),
+      (hwnd) => executeExactForHwnd(hwnd, { operation: 'screenshot' })
     )
-  }, [runSelectedWindowBatch, screenshotWindow])
+  }, [executeExactForHwnd, runSelectedWindowBatch, t])
 
   const handleBatchMinimize = useCallback(async () => {
     await runSelectedWindowBatch(
       'minimize',
-      '批量最小化',
-      (hwnd) => minimizeWindow(hwnd)
+      t('monitor.window.batch.minimize'),
+      (hwnd) => executeExactForHwnd(hwnd, { operation: 'minimize' })
     )
-  }, [minimizeWindow, runSelectedWindowBatch])
+  }, [executeExactForHwnd, runSelectedWindowBatch, t])
 
   const handleBatchRestore = useCallback(async () => {
     await runSelectedWindowBatch(
       'restore',
-      '批量恢复',
-      (hwnd) => restoreWindow(hwnd)
+      t('monitor.window.batch.restore'),
+      (hwnd) => executeExactForHwnd(hwnd, { operation: 'restore' })
     )
-  }, [restoreWindow, runSelectedWindowBatch])
+  }, [executeExactForHwnd, runSelectedWindowBatch, t])
 
-  const executeBatchClose = useCallback(async (hwnds: number[], confirmed: boolean) => {
+  const resolveExactWindowTargets = useCallback(async (hwnds: number[]) => {
+    const currentWindows = hwnds
+      .map(hwnd => windows.find(windowInfo => windowInfo.hwnd === hwnd) ?? null)
+      .filter((windowInfo): windowInfo is WindowInfo => windowInfo !== null)
+    if (currentWindows.length === 0 || currentWindows.length !== new Set(hwnds).size) {
+      showToast('error', t('monitor.window.batch.noOperableSelection'))
+      return null
+    }
+    const resolvedTargets: Array<{
+      windowInfo: WindowInfo
+      target: WindowExactTarget
+    }> = []
+    for (const windowInfo of currentWindows) {
+      const target = await resolveExactTargetForWindow(windowInfo)
+      if (!target) return null
+      resolvedTargets.push({ windowInfo, target })
+    }
+    return resolvedTargets
+  }, [resolveExactTargetForWindow, showToast, t, windows])
+
+  const executeBatchClose = useCallback(async (
+    targets: Array<{ windowInfo: WindowInfo; target: WindowExactTarget }>
+  ) => {
+    const targetByHwnd = new Map(targets.map(entry => [entry.windowInfo.hwnd, entry.target]))
+    const hwnds = targets.map(entry => entry.windowInfo.hwnd)
     const progress = await runWindowBatchForHwnds(
       hwnds,
       'close',
-      '批量关闭',
-      (hwnd) => closeWindow(hwnd),
-      { confirmed }
+      t('monitor.window.batch.close'),
+      async (hwnd) => {
+        const target = targetByHwnd.get(hwnd)
+        if (!target) return false
+        const result = await executeExactWindowOperation({
+          target,
+          operation: 'close',
+          confirmedBy: 'window-batch-confirm-dialog'
+        })
+        return result.success
+      },
+      { confirmed: true }
     )
     if (progress?.failed === 0) {
       removeSelectedWindows(hwnds)
     }
-  }, [closeWindow, runWindowBatchForHwnds, removeSelectedWindows])
+    return progress
+  }, [executeExactWindowOperation, removeSelectedWindows, runWindowBatchForHwnds, t])
+
+  const requestExactBatchClose = useCallback(async (hwnds: number[]) => {
+    const targets = await resolveExactWindowTargets(hwnds)
+    if (!targets) return
+    const currentHwnds = targets.map(entry => entry.windowInfo.hwnd)
+    requestWindowBatchConfirmation({
+      confirmText: t('monitor.window.batch.closeTitle'),
+      kind: 'close',
+      message: tx('monitor.window.batch.closeConfirmMessage', { count: currentHwnds.length }),
+      targetSummary: tx('monitor.window.batch.targetHwnds', { hwnds: currentHwnds.join(', ') }),
+      title: t('monitor.window.batch.closeConfirmTitle'),
+      variant: 'danger',
+      onCancel: () => showToast('info', t('monitor.window.batch.closeCancelled')),
+      onConfirm: async () => { await executeBatchClose(targets) }
+    })
+  }, [executeBatchClose, requestWindowBatchConfirmation, resolveExactWindowTargets, showToast, t, tx])
 
   const handleBatchClose = useCallback(async () => {
     const currentHwnds = selectedHwnds.filter(hwnd => windows.some(windowInfo => windowInfo.hwnd === hwnd))
-    if (currentHwnds.length > WINDOW_BATCH_LIMITS.CONFIRM_THRESHOLD_CLOSE) {
-      requestWindowBatchConfirmation({
-        confirmText: '关闭选中窗口',
-        kind: 'close',
-        message: `你将关闭 ${currentHwnds.length} 个真实窗口。该操作会向每个目标 HWND 发送关闭消息，未开始的项目仍可通过进度 toast 取消。`,
-        targetSummary: `目标 HWND: ${currentHwnds.join(', ')}`,
-        title: '确认批量关闭',
-        variant: 'danger',
-        onCancel: () => showToast('info', '批量关闭已取消'),
-        onConfirm: () => executeBatchClose(currentHwnds, true)
-      })
-      return
-    }
-    await executeBatchClose(currentHwnds, false)
-  }, [executeBatchClose, requestWindowBatchConfirmation, selectedHwnds, showToast, windows])
+    await requestExactBatchClose(currentHwnds)
+  }, [requestExactBatchClose, selectedHwnds, windows])
 
   // Filter windows
   const filteredWindows = windows.filter(w =>
@@ -2399,44 +3054,99 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
 
   const filteredWindowHwnds = filteredWindows.map(windowInfo => windowInfo.hwnd)
 
+  const rememberBatchSelectionOwners = useCallback((hwnds: readonly number[]) => {
+    const requested = new Set(hwnds)
+    for (const windowInfo of windows) {
+      if (!requested.has(windowInfo.hwnd)) continue
+      batchSelectionOwnersRef.current.set(windowInfo.hwnd, {
+        identity: createWindowInfoIdentity(windowInfo),
+        processStartedAt: scannerProcessGenerationByPid.get(windowInfo.pid)
+      })
+    }
+  }, [scannerProcessGenerationByPid, windows])
+
+  useLayoutEffect(() => {
+    const currentByHwnd = new Map(windows.map(windowInfo => [windowInfo.hwnd, windowInfo]))
+    const staleHwnds: number[] = []
+    for (const hwnd of selectedWindows) {
+      const current = currentByHwnd.get(hwnd)
+      const remembered = batchSelectionOwnersRef.current.get(hwnd)
+      if (!current) {
+        staleHwnds.push(hwnd)
+        continue
+      }
+      const currentIdentity = createWindowInfoIdentity(current)
+      const currentProcessStartedAt = scannerProcessGenerationByPid.get(current.pid)
+      if (
+        remembered
+        && (
+          remembered.identity !== currentIdentity
+          || (
+            remembered.processStartedAt !== undefined
+            && remembered.processStartedAt !== currentProcessStartedAt
+          )
+        )
+      ) {
+        staleHwnds.push(hwnd)
+        continue
+      }
+      if (!remembered || (remembered.processStartedAt === undefined && currentProcessStartedAt !== undefined)) {
+        batchSelectionOwnersRef.current.set(hwnd, {
+          identity: currentIdentity,
+          processStartedAt: currentProcessStartedAt
+        })
+      }
+    }
+    for (const hwnd of batchSelectionOwnersRef.current.keys()) {
+      if (!selectedWindows.has(hwnd) || staleHwnds.includes(hwnd)) {
+        batchSelectionOwnersRef.current.delete(hwnd)
+      }
+    }
+    if (staleHwnds.length > 0) removeSelectedWindows(staleHwnds)
+  }, [removeSelectedWindows, scannerProcessGenerationByPid, selectedWindows, windows])
+
   const toggleWindowSelection = useCallback((hwnd: number, gesture: WindowSelectionGesture = { toggle: true }) => {
+    rememberBatchSelectionOwners(filteredWindowHwnds)
     selectBatchWindow(hwnd, filteredWindowHwnds, gesture)
-  }, [filteredWindowHwnds, selectBatchWindow])
+  }, [filteredWindowHwnds, rememberBatchSelectionOwners, selectBatchWindow])
 
   const handleLassoWindowSelection = useCallback((hwnds: number[], gesture: WindowSelectionGesture) => {
+    rememberBatchSelectionOwners(hwnds)
     selectWindowRectangle(hwnds, gesture)
-  }, [selectWindowRectangle])
+  }, [rememberBatchSelectionOwners, selectWindowRectangle])
 
   const handleSelectAll = useCallback(() => {
+    rememberBatchSelectionOwners(filteredWindowHwnds)
     selectAllWindows(filteredWindowHwnds)
-  }, [filteredWindowHwnds, selectAllWindows])
+  }, [filteredWindowHwnds, rememberBatchSelectionOwners, selectAllWindows])
 
   useEffect(() => {
-    if (viewTab !== 'windows') return undefined
+    if (!active || rendersOnlyDetail || viewTab !== 'windows') return undefined
     const handler = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'a') return
       if (isEditableKeyboardTarget(event.target)) return
       event.preventDefault()
-      selectAllWindows(filteredWindowHwnds)
+      handleSelectAll()
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [filteredWindowHwnds, selectAllWindows, viewTab])
+  }, [active, handleSelectAll, rendersOnlyDetail, viewTab])
 
   useEffect(() => {
+    if (!active || rendersOnlyDetail) return
     const handler = () => {
       void runWindowBatchForHwnds(
         filteredWindows.map(windowInfo => windowInfo.hwnd),
         'focus',
-        '命令面板批量聚焦',
-        (hwnd) => focusWindow(hwnd),
+        t('monitor.window.batch.commandPaletteFocus'),
+        (hwnd) => executeExactForHwnd(hwnd, { operation: 'focus' }),
         {},
         { delayMs: WINDOW_BATCH_LIMITS.FOCUS_INTERVAL_MS }
       )
     }
     window.addEventListener('devhub:window-batch-focus-filtered', handler)
     return () => window.removeEventListener('devhub:window-batch-focus-filtered', handler)
-  }, [filteredWindows, focusWindow, runWindowBatchForHwnds])
+  }, [active, executeExactForHwnd, filteredWindows, rendersOnlyDetail, runWindowBatchForHwnds, t])
 
   // Process groups: group filteredWindows by PID
   const processGroups = useMemo((): ProcessGroupData[] => {
@@ -2468,18 +3178,259 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
     })
   }, [])
 
-  // Statistics
-  const selectedWindow = useMemo(() => windows.find(windowInfo => windowInfo.hwnd === selectedHwnd) ?? null, [selectedHwnd, windows])
+  const trustedResolvedWindowTargetRef = useRef<{
+    selectionRevision: number
+    target: WindowExactTarget
+    windowInfo: WindowInfo
+  } | null>(null)
+  // Retain only a confirmed, same-target snapshot. Never treat it as live for
+  // selection, handoff readiness, or operations after the inventory changes.
+  useLayoutEffect(() => {
+    const trusted = trustedResolvedWindowTargetRef.current
+    if (!trusted || !strictInitialWindowTarget) return
+    if (!windowInfoMatchesExactTarget(trusted.windowInfo, strictInitialWindowTarget)) {
+      trustedResolvedWindowTargetRef.current = null
+    } else if (strictInitialWindow) {
+      trusted.windowInfo = strictInitialWindow
+    }
+  }, [strictInitialWindow, strictInitialWindowTarget])
+  const selectedWindowState = useMemo(() => {
+    if (strictInitialWindowTarget) {
+      const previous = trustedResolvedWindowTargetRef.current?.windowInfo
+      const retained = previous && windowInfoMatchesExactTarget(previous, strictInitialWindowTarget) ? previous : null
+      return {
+        windowInfo: strictInitialWindow ?? retained,
+        replacementLocked: !strictInitialWindow && Boolean(retained)
+      }
+    }
+    const currentWindow = windows.find(windowInfo => windowInfo.hwnd === selectedHwnd) ?? null
+    if (selectedWindowSnapshot?.hwnd !== selectedHwnd) {
+      return { windowInfo: currentWindow, replacementLocked: false }
+    }
+    const sameNumericOwner = currentWindow?.pid === selectedWindowSnapshot.pid
+    const trustedTarget = trustedResolvedWindowTargetRef.current
+    const currentOwnerGeneration = sameNumericOwner
+      ? scannerProcessGenerationByPid.get(currentWindow.pid) ?? getWindowExactTargetLease(currentWindow)?.ownerProcessStartedAt
+      : undefined
+    const trustedGenerationChanged = sameNumericOwner
+      && trustedTarget?.selectionRevision === selectionRevision
+      && trustedTarget.target.hwnd === selectedWindowSnapshot.hwnd
+      && trustedTarget.target.ownerPid === selectedWindowSnapshot.pid
+      && currentOwnerGeneration !== trustedTarget.target.ownerProcessStartedAt
+    const ownerIdentityChanged = sameNumericOwner
+      && createWindowInfoIdentity(currentWindow) !== createWindowInfoIdentity(selectedWindowSnapshot)
+    const replacementLocked = !sameNumericOwner || ownerIdentityChanged || trustedGenerationChanged
+    return {
+      windowInfo: replacementLocked ? selectedWindowSnapshot : currentWindow ?? selectedWindowSnapshot,
+      replacementLocked
+    }
+  }, [scannerProcessGenerationByPid, selectedHwnd, selectedWindowSnapshot, selectionRevision, strictInitialWindow, strictInitialWindowTarget, windows])
+  const selectedWindow = selectedWindowState.windowInfo
+  const selectedWindowOwnerGeneration = selectedWindow
+    ? scannerProcessGenerationByPid.get(selectedWindow.pid) ?? getWindowExactTargetLease(selectedWindow)?.ownerProcessStartedAt
+    : undefined
+  const selectedWindowOwnerResolutionKey = Number.isSafeInteger(selectedWindowOwnerGeneration)
+    && Number(selectedWindowOwnerGeneration) > 0
+    ? `generation:${Number(selectedWindowOwnerGeneration)}`
+    : 'generation:missing'
+  const selectedWindowKey = selectedWindow && !(strictInitialWindowTarget && selectedWindowState.replacementLocked)
+    ? `${createWindowInfoIdentity(selectedWindow)}:${selectedWindowOwnerResolutionKey}:selection:${selectionRevision}`
+    : null
+  const activeWindowResolutionKeyRef = useRef(selectedWindowKey)
+  activeWindowResolutionKeyRef.current = selectedWindowKey
+  const selectedWindowPhysicalResolutionKey = selectedWindow
+    ? `${createWindowInfoIdentity(selectedWindow)}:${selectedWindowOwnerResolutionKey}`
+    : null
+  const [resolvedWindowTarget, setResolvedWindowTarget] = useState<{
+    windowKey: string
+    target: WindowExactTarget
+  } | null>(null)
+  const [windowResolutionState, setWindowResolutionState] = useState<{
+    windowKey: string
+    status: WindowDetailResolutionStatus
+    retryable: boolean
+  } | null>(null)
+  const windowResolutionAttemptsRef = useRef(new Map<string, number>())
+  const windowResolutionInFlightRef = useRef(new Set<string>())
+  const windowResolutionPendingRetryRef = useRef(new Set<string>())
+  const windowResolutionRevisionRef = useRef(0)
+  const lastWindowResolutionSelectionRef = useRef<string | null>(null)
+  const [windowResolutionRetryRevision, setWindowResolutionRetryRevision] = useState(0)
+  const rejectedReason = selectedWindow && rejectedWindow && windowInfoMatchesExactTarget(selectedWindow, rejectedWindow.target)
+    ? rejectedWindow.reason : undefined
+  const generationMismatch = selectedWindow?.ownerProcessStartedAt !== undefined && selectedWindowOwnerGeneration !== undefined
+    && selectedWindow.ownerProcessStartedAt !== selectedWindowOwnerGeneration
+  const selectedWindowResolutionStatus: WindowDetailResolutionStatus = selectedWindowState.replacementLocked
+    ? windows.some(row => row.hwnd === selectedWindow?.hwnd) ? 'pid-reused' : 'window-missing'
+    : generationMismatch ? 'pid-reused' : rejectedReason ?? (windowResolutionState?.windowKey === selectedWindowKey ? windowResolutionState.status : 'resolving')
+  const selectedSnapshotOnly = selectedWindowResolutionStatus === 'pid-reused' || selectedWindowResolutionStatus === 'owner-exited'
+    || selectedWindowResolutionStatus === 'window-missing'
+  const selectedWindowTargetIdentity = selectedWindowResolutionStatus === 'resolved' && resolvedWindowTarget?.windowKey === selectedWindowKey
+    ? resolvedWindowTarget.target
+    : undefined
+  const selectedWindowResolutionRetryable = !selectedSnapshotOnly && windowResolutionState?.windowKey === selectedWindowKey
+    ? windowResolutionState.retryable
+    : false
+  useLayoutEffect(() => {
+    if (!selectedWindow || rejectedReason || (selectedWindowResolutionStatus !== 'pid-reused' && selectedWindowResolutionStatus !== 'owner-exited')) return
+    const target = getWindowExactTargetLease(selectedWindow)
+    if (target) rejectWindow(target, selectionRevision, selectedWindowResolutionStatus)
+  }, [rejectWindow, rejectedReason, selectedWindow, selectedWindowResolutionStatus, selectionRevision])
+
+  useEffect(() => {
+    if (!selectedWindow || !selectedWindowKey) {
+      lastWindowResolutionSelectionRef.current = null
+      setResolvedWindowTarget(null)
+      setWindowResolutionState(null)
+      return
+    }
+    if (windowDetailDrawerOpen && !rendersOnlyDetail) return
+    const sourceTarget = getWindowExactTargetLease(selectedWindow)
+    if (!sourceTarget) {
+      setResolvedWindowTarget(current => current?.windowKey === selectedWindowKey ? null : current)
+      setWindowResolutionState({ windowKey: selectedWindowKey, status: 'scanner-not-ready', retryable: true })
+      return
+    }
+    if (lastWindowResolutionSelectionRef.current !== selectedWindowKey) {
+      windowResolutionAttemptsRef.current.delete(selectedWindowKey)
+      lastWindowResolutionSelectionRef.current = selectedWindowKey
+    }
+    if (resolvedWindowTarget?.windowKey === selectedWindowKey) return
+    if (windowResolutionInFlightRef.current.has(selectedWindowKey)) {
+      windowResolutionPendingRetryRef.current.add(selectedWindowKey)
+      return
+    }
+    const attempts = windowResolutionAttemptsRef.current.get(selectedWindowKey) ?? 0
+    if (attempts >= 3) return
+    windowResolutionAttemptsRef.current.set(selectedWindowKey, attempts + 1)
+    windowResolutionInFlightRef.current.add(selectedWindowKey)
+    setWindowResolutionState({ windowKey: selectedWindowKey, status: 'resolving', retryable: false })
+    const revision = ++windowResolutionRevisionRef.current
+    const strictExpectedTarget = strictInitialWindowTarget?.hwnd === selectedWindow.hwnd
+      && strictInitialWindowTarget.ownerPid === selectedWindow.pid
+      ? strictInitialWindowTarget
+      : undefined
+    const trustedTarget = trustedResolvedWindowTargetRef.current
+    const expectedTarget = strictExpectedTarget ?? (
+      trustedTarget?.selectionRevision === selectionRevision
+      && trustedTarget.target.hwnd === selectedWindow.hwnd
+      && trustedTarget.target.ownerPid === selectedWindow.pid
+        ? trustedTarget.target
+        : sourceTarget
+    )
+    const existingResolution = selectedWindowPhysicalResolutionKey
+      ? sharedWindowResolutionInFlight.get(selectedWindowPhysicalResolutionKey)
+      : undefined
+    const resolution = existingResolution ?? resolveWindowTarget(selectedWindow, expectedTarget)
+    if (!existingResolution && selectedWindowPhysicalResolutionKey) {
+      sharedWindowResolutionInFlight.set(selectedWindowPhysicalResolutionKey, resolution)
+      void resolution.then(
+        () => {
+          if (sharedWindowResolutionInFlight.get(selectedWindowPhysicalResolutionKey) === resolution) {
+            sharedWindowResolutionInFlight.delete(selectedWindowPhysicalResolutionKey)
+          }
+        },
+        () => {
+          if (sharedWindowResolutionInFlight.get(selectedWindowPhysicalResolutionKey) === resolution) {
+            sharedWindowResolutionInFlight.delete(selectedWindowPhysicalResolutionKey)
+          }
+        }
+      )
+    }
+    void resolution.then(result => {
+      if (activeWindowResolutionKeyRef.current !== selectedWindowKey || windowResolutionRevisionRef.current !== revision) return
+      const matchesObservedOwnerGeneration = selectedWindowOwnerGeneration === undefined
+        || result.status !== 'resolved'
+        || result.target.ownerProcessStartedAt === selectedWindowOwnerGeneration
+      const matchesExpectedTarget = expectedTarget === undefined
+        || result.status !== 'resolved'
+        || (
+          result.target.hwnd === expectedTarget.hwnd
+          && result.target.ownerPid === expectedTarget.ownerPid
+          && result.target.ownerProcessStartedAt === expectedTarget.ownerProcessStartedAt
+          && result.target.fingerprintHash === expectedTarget.fingerprintHash
+          && result.target.windowLeaseId === expectedTarget.windowLeaseId
+        )
+      if (
+        result.status === 'resolved'
+        && windowInfoMatchesExactTarget(selectedWindow, result.target)
+        && matchesObservedOwnerGeneration
+        && matchesExpectedTarget
+      ) {
+        trustedResolvedWindowTargetRef.current = { selectionRevision, target: result.target, windowInfo: selectedWindow }
+        setResolvedWindowTarget({ windowKey: selectedWindowKey, target: result.target })
+        setWindowResolutionState({ windowKey: selectedWindowKey, status: 'resolved', retryable: false })
+      } else {
+        setResolvedWindowTarget(current => current?.windowKey === selectedWindowKey ? null : current)
+        setWindowResolutionState({
+          windowKey: selectedWindowKey,
+          status: result.status === 'resolved' ? 'pid-reused' : result.status,
+          retryable: result.status === 'resolved' ? false : result.retryable
+        })
+      }
+    }).catch(() => {
+      if (activeWindowResolutionKeyRef.current === selectedWindowKey && windowResolutionRevisionRef.current === revision) {
+        setResolvedWindowTarget(current => current?.windowKey === selectedWindowKey ? null : current)
+        setWindowResolutionState({ windowKey: selectedWindowKey, status: 'scanner-not-ready', retryable: true })
+      }
+    }).finally(() => {
+      windowResolutionInFlightRef.current.delete(selectedWindowKey)
+      if (windowResolutionPendingRetryRef.current.delete(selectedWindowKey)) {
+        setWindowResolutionRetryRevision(current => current + 1)
+      }
+    })
+  }, [rendersOnlyDetail, resolveWindowTarget, resolvedWindowTarget, selectedWindow, selectedWindowKey, selectedWindowOwnerGeneration, selectedWindowPhysicalResolutionKey, selectionRevision, strictInitialWindowTarget, windowDetailDrawerOpen, windowResolutionRetryRevision, windows])
+  const closeSelectedWindow = useCallback(() => {
+    if (initialTarget?.kind === 'hwnd' && onRequestClose) {
+      onRequestClose()
+      return
+    }
+    selectWindow(null)
+  }, [initialTarget?.kind, onRequestClose, selectWindow])
+
+  const retrySelectedWindowResolution = useCallback(() => {
+    if (!selectedWindowKey) return
+    if (windowResolutionInFlightRef.current.has(selectedWindowKey)) return
+    windowResolutionAttemptsRef.current.delete(selectedWindowKey)
+    windowResolutionPendingRetryRef.current.delete(selectedWindowKey)
+    setResolvedWindowTarget(current => current?.windowKey === selectedWindowKey ? null : current)
+    setWindowResolutionState({ windowKey: selectedWindowKey, status: 'resolving', retryable: false })
+    setWindowResolutionRetryRevision(current => current + 1)
+  }, [selectedWindowKey])
+
+  const refreshSelectedWindowDetail = useCallback(() => {
+    retrySelectedWindowResolution()
+  }, [retrySelectedWindowResolution])
+
+  const selectedWindowExactActionAvailable = !selectedWindowState.replacementLocked
+    && selectedWindowResolutionStatus === 'resolved'
+    && selectedWindowTargetIdentity !== undefined
+  const selectedRenderedHwnd = selectedWindowState.replacementLocked
+    ? null
+    : selectedWindowSnapshot
+    ? windows.some(windowInfo => (
+        windowInfo.hwnd === selectedWindowSnapshot.hwnd
+        && windowInfo.pid === selectedWindowSnapshot.pid
+      ))
+      ? selectedHwnd
+      : null
+    : selectedHwnd
+  const selectedWindowExactActionUnavailableReason = getWindowResolutionMessage(selectedWindowResolutionStatus, t)
+  const exactTargetForRenderedWindow = useCallback((windowInfo: WindowInfo) => {
+    const expectedTarget = selectedWindowTargetIdentity
+    return expectedTarget && windowInfoMatchesExactTarget(windowInfo, expectedTarget)
+      ? expectedTarget
+      : undefined
+  }, [selectedWindowTargetIdentity])
+  const handleRenderedWindowOperation = useCallback(async (kind: WindowOperationKind, windowInfo: WindowInfo) => {
+    await handleWindowOperation(kind, windowInfo, exactTargetForRenderedWindow(windowInfo))
+  }, [exactTargetForRenderedWindow, handleWindowOperation])
+  const handleWindowDetailOperation = handleRenderedWindowOperation
 
   const focusWindowRelationshipPanel = useCallback(() => {
-    windowRelationshipPanelRef.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+    windowRelationshipPanelRef.current?.scrollIntoView?.({ block: 'start', behavior: motionAwareScrollBehavior() })
     windowRelationshipPanelRef.current?.focus({ preventScroll: true })
   }, [])
-
-  const openSelectedWindowAttachedTopology = useCallback(() => {
-    if (!selectedWindow) return
-    focusWindowRelationshipPanel()
-  }, [focusWindowRelationshipPanel, selectedWindow])
 
   const openSelectedWindowGlobalTopology = useCallback(() => {
     if (!selectedWindow) return
@@ -2491,17 +3442,9 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
     window.setTimeout(focusWindowRelationshipPanel, 0)
   }, [focusWindowRelationshipPanel, selectWindow])
 
-  const windowTourTarget = useMemo(() => selectedWindow ?? filteredWindows[0] ?? windows[0] ?? null, [filteredWindows, selectedWindow, windows])
-
-  const dismissWindowTour = useCallback(() => {
-    window.localStorage.setItem(WINDOW_MODULE_TOUR_STORAGE_KEY, 'dismissed')
-    setIsWindowTourOpen(false)
-  }, [])
-
-  const openWindowTour = useCallback(() => {
-    setWindowTourStep(0)
-    setIsWindowTourOpen(true)
-  }, [])
+  const windowTourTarget = selectedSnapshotOnly
+    ? null
+    : selectedWindow ?? filteredWindows[0] ?? windows[0] ?? null
 
   const openTourRelationshipView = useCallback(() => {
     if (!windowTourTarget) return
@@ -2518,9 +3461,14 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
 
   const toggleTourTopmost = useCallback(() => {
     if (!windowTourTarget) return
-    void handleSetWindowTopmost(windowTourTarget.hwnd, !topmostWindows.has(windowTourTarget.hwnd))
-  }, [handleSetWindowTopmost, topmostWindows, windowTourTarget])
+    void handleRenderedWindowOperation('toggle-always-on-top', windowTourTarget)
+  }, [handleRenderedWindowOperation, windowTourTarget])
 
+  const scanFailure = refreshState.retryable && !refreshState.pending
+    ? `${refreshState.stale ? t('monitor.window.retainedSnapshot') : tx('initialization.scannerState.failed', { label: t('initialization.scanners.windows') })} (${refreshState.code ?? 'E_SCAN_FAILED'})`
+    : undefined
+  const firstPullPending = !initialHydrated && !scannerWindowsReady && refreshState.revision === 0
+  const inventoryUnavailable = windows.length === 0 && (firstPullPending || refreshState.pending || Boolean(scanFailure))
   const stats = {
     total: windows.length,
     minimized: windows.filter(w => w.isMinimized).length,
@@ -2533,181 +3481,120 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
 
   // Tab items
   const tabItems: { key: 'windows' | 'groups' | 'layouts'; label: string; icon: React.ReactNode; count: number }[] = [
-    { key: 'windows', label: '窗口', icon: <WindowIcon size={16} />, count: windows.length },
-    { key: 'groups', label: '分组', icon: <FolderIcon size={16} />, count: groups.length },
-    { key: 'layouts', label: '布局', icon: <GridIcon size={16} />, count: layouts.length }
+    { key: 'windows', label: t('monitor.tab.window'), icon: <WindowIcon size={16} />, count: windows.length },
+    { key: 'groups', label: t('sidebar.groups'), icon: <FolderIcon size={16} />, count: groups.length },
+    { key: 'layouts', label: t('monitor.window.tabs.layouts'), icon: <GridIcon size={16} />, count: layouts.length }
   ]
 
-  return (
-    <div className="h-full flex flex-col bg-surface-950">
-      {/* Header */}
-      <div className="flex-shrink-0 px-5 py-3 border-b-2 border-surface-700 bg-surface-900 relative">
-        {/* Diagonal decoration */}
-        <div className="absolute inset-0 deco-diagonal opacity-20 pointer-events-none" />
-
-        <div className="flex items-center flex-wrap justify-between gap-y-2 mb-4 relative z-10">
-          <div className="flex items-center gap-3 min-w-0">
-            <div
-              className="w-10 h-10 bg-surface-700 flex items-center justify-center border-l-3 border-accent radius-sm flex-shrink-0"
-            >
-              <WindowIcon size={20} className="text-accent" />
-            </div>
-            <div className="min-w-0">
-              <h2
-                className="text-gold font-bold uppercase tracking-wider whitespace-nowrap"
-                style={{
-                  fontFamily: 'var(--font-display)',
-                  fontSize: '14px',
-                  transform: 'rotate(-2deg)',
-                  transformOrigin: 'left center'
-                }}
-              >
-                {t('monitor.window.title', '窗口管理')}
-              </h2>
-              <p className="text-xs text-text-muted whitespace-nowrap">{t('monitor.window.subtitle', 'WINDOW MANAGER')}</p>
-            </div>
-          </div>
-
-          <div className="flex items-center flex-wrap gap-2 gap-y-2 justify-end">
-            {/* View Mode Toggle */}
-            {viewTab === 'windows' && (
-              <ViewModeToggle
-                modes={[
-                  { key: 'cards', icon: <GridIcon size={16} />, label: '卡片视图' },
-                  { key: 'list', icon: <ListIcon size={16} />, label: '列表视图' },
-                  { key: 'process', icon: <ProcessIcon size={16} />, label: '按进程分组' },
-                  { key: 'wall', icon: <WindowIcon size={16} />, label: '缩略图墙' }
-                ]}
-                current={viewMode}
-                onChange={(mode) => setViewMode(mode as typeof viewMode)}
-              />
-            )}
-
-            {/* Show System Windows Toggle */}
-            {viewTab === 'windows' && (
-              <button
-                onClick={handleToggleSystemWindows}
-                className={`
-                  flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-all duration-200 border-l-2 whitespace-nowrap
-                  ${showSystemWindows
-                    ? 'bg-warning/20 text-warning border-warning'
-                    : 'bg-surface-800 text-text-muted border-surface-600 hover:bg-surface-700 hover:text-text-secondary'
-                  }
-                 radius-sm`}
-                title={showSystemWindows ? '隐藏系统窗口' : '显示系统窗口'}
-              >
-                <EyeIcon size={14} />
-                {showSystemWindows ? '隐藏系统窗口' : '系统窗口'}
-              </button>
-            )}
-
-            {/* Create Group Button */}
-            {viewTab === 'windows' && selectedWindows.size > 0 && (
-              <button
-                onClick={() => setShowCreateGroup(true)}
-                className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium whitespace-nowrap bg-accent/20 text-accent hover:bg-accent hover:text-white transition-all duration-200 border-l-2 border-accent radius-sm"
-              >
-                <PlusIcon size={14} />
-                创建分组 ({selectedWindows.size})
-              </button>
-            )}
-
-            {/* Save Layout Button - available in both windows and groups tabs */}
-            {(viewTab === 'groups' || viewTab === 'windows') && windows.length > 0 && (
-              <button
-                onClick={() => setShowSaveLayout(true)}
-                className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium whitespace-nowrap bg-success/20 text-success hover:bg-success hover:text-white transition-all duration-200 border-l-2 border-success radius-sm"
-              >
-                <FolderIcon size={14} />
-                保存布局
-              </button>
-            )}
-
-            {viewTab === 'windows' && selectedWindow && (
-              <button
-                type="button"
-                data-testid="window-attached-topology-button"
-                data-graph-entry="window-header-attached-topology"
-                data-graph-kind="attached"
-                title="查看关系图"
-                onClick={openSelectedWindowAttachedTopology}
-                className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium whitespace-nowrap bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-accent transition-all duration-200 border-l-2 border-surface-600 hover:border-accent radius-sm"
-              >
-                <NetworkIcon size={14} />
-                查看关系图
-              </button>
-            )}
-
-            {viewTab === 'windows' && selectedWindow && (
-              <button
-                type="button"
-                data-testid="window-global-topology-button"
-                data-graph-entry="window-header-global-topology"
-                data-graph-kind="global"
-                title="在全局拓扑中查看"
-                onClick={openSelectedWindowGlobalTopology}
-                className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium whitespace-nowrap bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-accent transition-all duration-200 border-l-2 border-surface-600 hover:border-accent radius-sm"
-              >
-                <GlobeIcon size={14} />
-                全局拓扑
-              </button>
-            )}
-
-            {viewTab === 'windows' && (
-              <button
-                type="button"
-                data-testid="window-module-tour-open-button"
-                onClick={openWindowTour}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium whitespace-nowrap bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-accent transition-all duration-200 border-l-2 border-surface-600 hover:border-accent radius-sm"
-                aria-label="打开窗口模块导览"
-                title="窗口导览"
-              >
-                <InfoIcon size={14} />
-                导览
-              </button>
-            )}
-
-            {/* Refresh */}
-            <button
-              onClick={() => scan(showSystemWindows)}
-              disabled={isScanning}
-              className={`
-                btn-icon-sm transition-all duration-200
-                ${isScanning
-                  ? 'bg-accent/20 text-accent'
-                  : 'bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-text-primary'
-                }
-              `}
-              title="刷新"
-            >
-              <RefreshIcon size={16} className={isScanning ? 'animate-spin' : ''} />
-            </button>
-
-            <PanelDetachButton surface="window" />
-            <PanelDetachButton
-              surface="window-detail"
-              target={selectedHwnd === null ? null : `hwnd:${selectedHwnd}`}
-              testId="window-detail-detach-popout"
+  if (rendersOnlyDetail) {
+    return (
+      <div className="h-full min-h-0 bg-surface-950" data-testid="window-detail-only-root">
+        {selectedWindow ? (
+          <RightSlideDetailHost
+            embedded
+            label={t('monitor.window.detail.title')}
+            onClose={closeSelectedWindow}
+            resizeLabel={t('drawer.resize', 'Resize {{slot}} drawer').replace('{{slot}}', t('monitor.window.detail.title'))}
+            testId="window-detail"
+          >
+            <WindowDetailContent
+              windowInfo={selectedWindow}
+              targetIdentity={selectedWindowTargetIdentity}
+              resolutionStatus={selectedWindowResolutionStatus}
+              resolutionRetryable={selectedWindowResolutionRetryable}
+              operationContext={getOperationContext(selectedWindow)}
+              isTopmost={topmostSnapshotReady ? isTopmostWindow(topmostWindows, selectedWindow) : null}
+              isRefreshing={isScanning}
+              panelRef={windowRelationshipPanelRef}
+              onRetryResolution={retrySelectedWindowResolution}
+              onRefresh={refreshSelectedWindowDetail}
+              onRunOperation={handleWindowDetailOperation}
+              onOpenGlobalTopology={openSelectedWindowGlobalTopology}
+              onClose={closeSelectedWindow}
             />
+          </RightSlideDetailHost>
+        ) : (
+          <div data-testid="window-detail-empty" className="flex h-full min-h-[12rem] items-center justify-center p-6 text-center text-sm text-text-muted">
+            {initialHydrated ? t('monitor.window.detail.empty') : t('common.loading')}
           </div>
-        </div>
+        )}
+        {windowBatchConfirm && (
+          <BatchConfirmDialog
+            confirmText={windowBatchConfirm.confirmText}
+            isOpen
+            kind={windowBatchConfirm.kind}
+            message={windowBatchConfirm.message}
+            targetSummary={windowBatchConfirm.targetSummary}
+            title={windowBatchConfirm.title}
+            variant={windowBatchConfirm.variant}
+            onCancel={handleCancelWindowBatchConfirmation}
+            onConfirm={handleConfirmWindowBatchConfirmation}
+          />
+        )}
+      </div>
+    )
+  }
 
-        {/* Tabs */}
-        <div className="flex items-center justify-between relative z-10">
-          <div className="flex items-center gap-1">
-            {tabItems.map((tab, index) => (
+  return (
+    <div
+      className="relative h-full min-h-0 overflow-hidden flex flex-col bg-surface-950"
+      data-testid="window-monitor-root"
+      data-window-monitor-capabilities="cards,list,process,wall,groups,layouts,batch,scanner-live"
+      data-window-refresh-revision={refreshState.revision}
+      data-window-refresh-pending={refreshState.pending}
+      data-window-refresh-stale={refreshState.stale}
+      data-window-refresh-retryable={refreshState.retryable}
+      data-window-refresh-code={refreshState.code ?? ''}
+    >
+      {(inventoryUnavailable || refreshState.pending || scanFailure) && (
+        <span className={scanFailure || inventoryUnavailable ? 'shrink-0 px-5 py-2 text-xs text-warning' : 'sr-only'} role="status" aria-live="polite">
+          {scanFailure ?? t('common.loading')}
+        </span>
+      )}
+      <MonitorPageHeader
+        testId="window-view-header"
+        icon={<WindowIcon size={20} className="text-accent" />}
+        title={t('monitor.window.title')}
+        metadata={<div className="flex items-center gap-3 whitespace-nowrap">
+          <span className="font-mono">{tx('monitor.window.count.windows', { count: windows.length })}</span>
+          <span>{isScanning ? t('common.loading') : t('monitor.window.subtitle', 'WINDOW MANAGER')}</span>
+        </div>}
+        actions={<>
+          <button
+            type="button"
+            onClick={() => scan(showSystemWindows)}
+            disabled={isScanning}
+            className={`
+              btn-icon bg-surface-800 border border-surface-700 transition-all duration-200
+              ${isScanning
+                ? 'opacity-50 text-accent'
+                : 'text-text-secondary hover:bg-surface-700 hover:border-surface-600 hover:text-text-primary'
+              }
+            `}
+            title={t('common.refresh')}
+          >
+            <RefreshIcon size={18} className={isScanning ? 'animate-spin' : ''} />
+          </button>
+          <PanelDetachButton surface="window" />
+        </>}
+        tools={<>
+          <div className="window-view-tabs flex items-center gap-1" role="group" aria-label={t('monitor.window.title')}>
+            {tabItems.map((tab) => (
               <button
+                type="button"
                 key={tab.key}
+                data-window-tab={tab.key}
+                aria-pressed={viewTab === tab.key}
                 onClick={() => setViewTab(tab.key)}
                 className={`
-                  flex items-center gap-2 px-4 py-2 text-sm font-medium transition-all duration-200
+                  flex items-center gap-2 px-4 py-2 text-sm font-medium content-tab-transition
                   whitespace-nowrap flex-shrink-0
                   ${viewTab === tab.key
                     ? 'bg-accent/15 text-accent border-l-2 border-accent'
                     : 'text-text-secondary hover:bg-surface-800 hover:text-text-primary border-l-2 border-transparent'
                   }
                 `}
-                style={{ borderRadius: '2px', animationDelay: `${index * 50}ms` }}
+                style={{ borderRadius: '2px' }}
               >
                 {tab.icon}
                 <span>{tab.label}</span>
@@ -2723,24 +3610,83 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
             ))}
           </div>
 
-          {/* Search (only for windows tab) */}
           {viewTab === 'windows' && (
-            <div className="relative">
+            <div className="window-view-search relative">
               <SearchIcon
                 size={16}
                 className="absolute left-3 top-1/2 -translate-y-1/2 text-text-muted"
               />
               <input
                 type="text"
-                placeholder="搜索窗口..."
+                aria-label={t('monitor.window.search')}
+                placeholder={t('monitor.window.search')}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-10 pr-4 py-2 w-56 bg-surface-800 border border-surface-700 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50 radius-sm"
+                className="window-view-search-input pl-10 pr-4 py-2 w-56 max-w-full bg-surface-800 border border-surface-700 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50 radius-sm"
               />
             </div>
           )}
-        </div>
-      </div>
+
+          {viewTab === 'windows' && (
+            <ViewModeToggle
+              modes={[
+                { key: 'cards', icon: <GridIcon size={16} />, label: t('monitor.window.view.cards') },
+                { key: 'list', icon: <ListIcon size={16} />, label: t('monitor.window.view.list') },
+                { key: 'process', icon: <ProcessIcon size={16} />, label: t('monitor.window.view.process') },
+                { key: 'wall', icon: <WindowIcon size={16} />, label: t('monitor.window.view.wall') }
+              ]}
+              current={viewMode}
+              onChange={(mode) => setViewMode(mode as typeof viewMode)}
+            />
+          )}
+
+          {viewTab === 'windows' && (
+            <button
+              type="button"
+              onClick={() => { void scan(!showSystemWindows) }}
+              disabled={isScanning}
+              aria-pressed={showSystemWindows}
+              className={`
+                flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-all duration-200 border-l-2 whitespace-nowrap
+                ${showSystemWindows
+                  ? 'bg-warning/20 text-warning border-warning'
+                  : 'bg-surface-800 text-text-muted border-surface-600 hover:bg-surface-700 hover:text-text-secondary'
+                }
+               radius-sm`}
+              title={showSystemWindows
+                ? t('monitor.window.system.hide')
+                : t('monitor.window.system.show')}
+            >
+              <EyeIcon size={14} />
+              {showSystemWindows
+                ? t('monitor.window.system.hide')
+                : t('monitor.window.system.label')}
+            </button>
+          )}
+
+          {viewTab === 'windows' && selectedWindows.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowCreateGroup(true)}
+              className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium whitespace-nowrap bg-accent/20 text-accent hover:bg-accent hover:text-white transition-all duration-200 border-l-2 border-accent radius-sm"
+            >
+              <PlusIcon size={14} />
+              {t('sidebar.createGroup')} ({selectedWindows.size})
+            </button>
+          )}
+
+          {(viewTab === 'groups' || viewTab === 'windows') && windows.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowSaveLayout(true)}
+              className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium whitespace-nowrap bg-success/20 text-success hover:bg-success hover:text-white transition-all duration-200 border-l-2 border-success radius-sm"
+            >
+              <FolderIcon size={14} />
+              {t('monitor.window.actions.saveLayout')}
+            </button>
+          )}
+        </>}
+      />
 
       {viewTab === 'windows' && (
         <WindowModuleTour
@@ -2749,7 +3695,8 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
           windowCount={windows.length}
           operationCount={WINDOW_OPERATION_CATALOG.length}
           targetWindow={windowTourTarget}
-          isTargetTopmost={windowTourTarget ? topmostWindows.has(windowTourTarget.hwnd) : false}
+          unavailableReason={selectedSnapshotOnly ? selectedWindowExactActionUnavailableReason : !windowTourTarget ? scanFailure : undefined}
+          isTargetTopmost={isTopmostWindow(topmostWindows, windowTourTarget)}
           onStepChange={setWindowTourStep}
           onDismiss={dismissWindowTour}
           onOpenRelationshipView={openTourRelationshipView}
@@ -2765,28 +3712,28 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
             <StatCard
               compact
               icon={<WindowIcon size={16} className="text-info" />}
-              label="总窗口数"
+              label={t('monitor.window.stats.total')}
               value={stats.total}
               color="info"
             />
             <StatCard
               compact
               icon={<CheckIcon size={16} className="text-success" />}
-              label="活动窗口"
+              label={t('monitor.window.stats.active')}
               value={stats.active}
               color="success"
             />
             <StatCard
               compact
               icon={<AlertIcon size={16} className="text-warning" />}
-              label="最小化"
+              label={t('drawer.popoutManager.state.minimized')}
               value={stats.minimized}
               color="warning"
             />
             <StatCard
               compact
               icon={<AIIcon size={16} className="text-blue-400" />}
-              label="AI 工具"
+              label={t('heroStats.aiTools')}
               value={stats.aiToolCount}
               color="info"
             />
@@ -2840,44 +3787,40 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
       )}
 
       {/* Selected Window Relationship */}
-      {viewTab === 'windows' && selectedWindow && (
-        <div
-          ref={windowRelationshipPanelRef}
-          data-testid="window-relationship-panel"
-          data-graph-entry="window-detail-panel"
-          data-graph-kind="attached"
-          tabIndex={-1}
-          className="flex-shrink-0 border-b border-surface-700/50 bg-surface-950 px-5 py-3 outline-none"
+      {viewTab === 'windows' && selectedWindow && !windowDetailDrawerOpen && (
+        <RightSlideDetailHost
+          label={t('monitor.window.detail.title')}
+          onClose={closeSelectedWindow}
+          resizeLabel={t('drawer.resize', 'Resize {{slot}} drawer').replace('{{slot}}', t('monitor.window.detail.title'))}
+          testId="window-detail"
         >
-          <div className="mb-2 flex items-center gap-2">
-            <WindowIcon size={14} className="text-accent" />
-            <span className="text-[10px] font-bold uppercase tracking-wider text-accent" style={{ fontFamily: 'var(--font-display)' }}>
-              关系视图
-            </span>
-            <span className="min-w-0 truncate text-[10px] text-text-muted">
-              {redactWindowTitle(selectedWindow.title || selectedWindow.processName)} - HWND {selectedWindow.hwnd}
-            </span>
-            <button
-              type="button"
-              data-testid="window-detail-global-topology-button"
-              data-graph-entry="window-detail-global-topology"
-              data-graph-kind="global"
-              title="在全局拓扑中查看"
-              onClick={openSelectedWindowGlobalTopology}
-              className="ml-auto flex items-center gap-1 px-2 py-1 text-[10px] font-medium bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-accent border border-surface-600 transition-colors radius-sm"
-            >
-              <GlobeIcon size={10} />
-              全局拓扑
-            </button>
-          </div>
-          <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_360px]">
-            <AttachedGraphView scope={{ kind: 'window', targetId: selectedWindow.hwnd, depth: 2 }} minHeight={320} />
-            <AttachedFlowView scope={{ kind: 'window', targetId: selectedWindow.hwnd, depth: 2 }} />
-          </div>
-        </div>
+          <WindowDetailContent
+            windowInfo={selectedWindow}
+            targetIdentity={selectedWindowTargetIdentity}
+            resolutionStatus={selectedWindowResolutionStatus}
+            resolutionRetryable={selectedWindowResolutionRetryable}
+            operationContext={getOperationContext(selectedWindow)}
+            isTopmost={topmostSnapshotReady ? isTopmostWindow(topmostWindows, selectedWindow) : null}
+            isRefreshing={isScanning}
+            panelRef={windowRelationshipPanelRef}
+            onRetryResolution={retrySelectedWindowResolution}
+            onRefresh={refreshSelectedWindowDetail}
+            onRunOperation={handleWindowDetailOperation}
+            onOpenGlobalTopology={openSelectedWindowGlobalTopology}
+            onClose={closeSelectedWindow}
+          />
+        </RightSlideDetailHost>
       )}
 
       {/* Content */}
+      <div className="relative flex min-h-0 flex-1 flex-col" data-window-content={viewTab}>
+        <div
+          key={viewTab}
+          data-testid="window-view-switch-cue"
+          data-active-view={viewTab}
+          className="resident-switch-cue pointer-events-none"
+          aria-hidden="true"
+        />
       <LassoSelect
         className="flex-1 overflow-y-auto p-5"
         enabled={viewTab === 'windows'}
@@ -2894,7 +3837,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                     className="text-xs font-bold uppercase tracking-wider text-blue-400"
                     style={{ fontFamily: 'var(--font-display)' }}
                   >
-                    AI Tools ({filteredAIWindows.length})
+                    {t('monitor.labels.aiTools', 'AI Tools')} ({filteredAIWindows.length})
                   </span>
                   <div className="flex-1 h-px bg-blue-500/20" />
                 </div>
@@ -2903,24 +3846,27 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                     <ProcessCardErrorBoundary key={win.hwnd} pid={win.pid} processName={win.processName}>
                       <AIWindowCard
                         window={win}
-                        task={activeTasks.find(t => t.pid === win.pid)}
+                        graphAriaLabel={t('monitor.window.actions.relationshipGraphAria').replace('{{hwnd}}', String(win.hwnd))}
+                        task={getAITaskForWindow(win)}
                         displayName={getAIWindowDisplayName(win)}
                         monitorState={getAIWindowMonitorState(win)}
-                        isSelected={selectedHwnd === win.hwnd}
+                        isSelected={selectedRenderedHwnd === win.hwnd}
                         isChecked={selectedWindows.has(win.hwnd)}
                         operationContext={getOperationContext(win)}
+                        exactTargetAvailable={exactTargetForRenderedWindow(win) !== undefined}
+                        exactActionUnavailableReason={selectedWindowExactActionUnavailableReason}
                         onSelect={() => selectWindow(win.hwnd)}
                         onShowGraph={() => openWindowAttachedTopology(win.hwnd)}
-                        onFocus={() => { void handleWindowOperation('focus', win) }}
+                        onFocus={() => { void handleRenderedWindowOperation('focus', win) }}
                         onToggleCheck={(gesture) => toggleWindowSelection(win.hwnd, gesture)}
                         onRename={(name) => handleAIWindowRename(win, name)}
-                        onMinimize={() => { void handleWindowOperation('minimize', win) }}
-                        onMaximize={() => { void handleWindowOperation('maximize', win) }}
-                        onRestore={() => { void handleWindowOperation('restore', win) }}
-                        onClose={() => { void handleWindowOperation('close', win) }}
+                        onMinimize={() => { void handleRenderedWindowOperation('minimize', win) }}
+                        onMaximize={() => { void handleRenderedWindowOperation('maximize', win) }}
+                        onRestore={() => { void handleRenderedWindowOperation('restore', win) }}
+                        onClose={() => { void handleRenderedWindowOperation('close', win) }}
                         onSetTopmost={handleSetWindowTopmost}
                         onSetOpacity={handleSetWindowOpacity}
-                        onRunOperation={handleWindowOperation}
+                        onRunOperation={handleRenderedWindowOperation}
                         index={index}
                       />
                     </ProcessCardErrorBoundary>
@@ -2937,7 +3883,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                   className="text-xs font-bold uppercase tracking-wider text-text-muted"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
-                  其他窗口 ({filteredRegularWindows.length})
+                  {t('monitor.window.otherWindows')} ({filteredRegularWindows.length})
                 </span>
                 <div className="flex-1 h-px bg-surface-700" />
               </div>
@@ -2948,25 +3894,30 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                 <ProcessCardErrorBoundary key={window.hwnd} pid={window.pid} processName={window.processName}>
                     <WindowCard
                       window={window}
-                      isSelected={selectedHwnd === window.hwnd}
+                      graphAriaLabel={t('monitor.window.actions.relationshipGraphAria').replace('{{hwnd}}', String(window.hwnd))}
+                      isSelected={selectedRenderedHwnd === window.hwnd}
                       isChecked={selectedWindows.has(window.hwnd)}
-                      isTopmost={topmostWindows.has(window.hwnd)}
+                      isTopmost={isTopmostWindow(topmostWindows, window)}
                       operationContext={getOperationContext(window)}
+                    exactTargetAvailable={exactTargetForRenderedWindow(window) !== undefined}
+                    exactActionUnavailableReason={selectedWindowExactActionUnavailableReason}
                     onSelect={() => selectWindow(window.hwnd)}
                     onShowGraph={() => openWindowAttachedTopology(window.hwnd)}
-                    onFocus={() => { void handleWindowOperation('focus', window) }}
+                    onFocus={() => { void handleRenderedWindowOperation('focus', window) }}
                     onToggleCheck={(gesture) => toggleWindowSelection(window.hwnd, gesture)}
-                    onRunOperation={handleWindowOperation}
+                    onRunOperation={handleRenderedWindowOperation}
                     index={index}
                   />
                 </ProcessCardErrorBoundary>
               ))}
-              {filteredWindows.length === 0 && (
+              {filteredWindows.length === 0 && !inventoryUnavailable && (
                 <div className="col-span-full">
                   <EmptyState
                     icon={<SearchIcon size={40} className="text-text-muted" />}
-                    title="未找到窗口"
-                    description={searchQuery ? '尝试其他搜索关键词' : '系统中没有可用窗口'}
+                    title={t('monitor.window.empty.title')}
+                    description={searchQuery
+                      ? t('monitor.port.empty.trySearch')
+                      : t('monitor.window.empty.description')}
                   />
                 </div>
               )}
@@ -2982,7 +3933,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                 <div className="flex items-center gap-2 mb-2">
                   <AIIcon size={16} className="text-blue-400" />
                   <span className="text-xs font-bold uppercase tracking-wider text-blue-400" style={{ fontFamily: 'var(--font-display)' }}>
-                    AI Tools ({filteredAIWindows.length})
+                    {t('monitor.labels.aiTools', 'AI Tools')} ({filteredAIWindows.length})
                   </span>
                   <div className="flex-1 h-px bg-blue-500/20" />
                 </div>
@@ -2991,24 +3942,27 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                     <ProcessCardErrorBoundary key={win.hwnd} pid={win.pid} processName={win.processName}>
                       <AIWindowCard
                         window={win}
-                        task={activeTasks.find(t => t.pid === win.pid)}
+                        graphAriaLabel={t('monitor.window.actions.relationshipGraphAria').replace('{{hwnd}}', String(win.hwnd))}
+                        task={getAITaskForWindow(win)}
                         displayName={getAIWindowDisplayName(win)}
                         monitorState={getAIWindowMonitorState(win)}
-                        isSelected={selectedHwnd === win.hwnd}
+                        isSelected={selectedRenderedHwnd === win.hwnd}
                         isChecked={selectedWindows.has(win.hwnd)}
                         operationContext={getOperationContext(win)}
+                        exactTargetAvailable={exactTargetForRenderedWindow(win) !== undefined}
+                        exactActionUnavailableReason={selectedWindowExactActionUnavailableReason}
                         onSelect={() => selectWindow(win.hwnd)}
                         onShowGraph={() => openWindowAttachedTopology(win.hwnd)}
-                        onFocus={() => { void handleWindowOperation('focus', win) }}
+                        onFocus={() => { void handleRenderedWindowOperation('focus', win) }}
                         onToggleCheck={(gesture) => toggleWindowSelection(win.hwnd, gesture)}
                         onRename={(name) => handleAIWindowRename(win, name)}
-                        onMinimize={() => { void handleWindowOperation('minimize', win) }}
-                        onMaximize={() => { void handleWindowOperation('maximize', win) }}
-                        onRestore={() => { void handleWindowOperation('restore', win) }}
-                        onClose={() => { void handleWindowOperation('close', win) }}
+                        onMinimize={() => { void handleRenderedWindowOperation('minimize', win) }}
+                        onMaximize={() => { void handleRenderedWindowOperation('maximize', win) }}
+                        onRestore={() => { void handleRenderedWindowOperation('restore', win) }}
+                        onClose={() => { void handleRenderedWindowOperation('close', win) }}
                         onSetTopmost={handleSetWindowTopmost}
                         onSetOpacity={handleSetWindowOpacity}
-                        onRunOperation={handleWindowOperation}
+                        onRunOperation={handleRenderedWindowOperation}
                         index={index}
                       />
                     </ProcessCardErrorBoundary>
@@ -3022,7 +3976,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
               <div className="flex items-center gap-2 mt-2">
                 <WindowIcon size={16} className="text-text-muted" />
                 <span className="text-xs font-bold uppercase tracking-wider text-text-muted" style={{ fontFamily: 'var(--font-display)' }}>
-                  其他窗口 ({filteredRegularWindows.length})
+                  {t('monitor.window.otherWindows')} ({filteredRegularWindows.length})
                 </span>
                 <div className="flex-1 h-px bg-surface-700" />
               </div>
@@ -3033,23 +3987,27 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                 <ProcessCardErrorBoundary key={window.hwnd} pid={window.pid} processName={window.processName}>
                     <WindowItem
                       window={window}
-                      isSelected={selectedHwnd === window.hwnd}
+                      isSelected={selectedRenderedHwnd === window.hwnd}
                       isChecked={selectedWindows.has(window.hwnd)}
-                      isTopmost={topmostWindows.has(window.hwnd)}
+                      isTopmost={isTopmostWindow(topmostWindows, window)}
                       operationContext={getOperationContext(window)}
+                    exactTargetAvailable={exactTargetForRenderedWindow(window) !== undefined}
+                    exactActionUnavailableReason={selectedWindowExactActionUnavailableReason}
                     onSelect={() => selectWindow(window.hwnd)}
-                    onFocus={() => { void handleWindowOperation('focus', window) }}
+                    onFocus={() => { void handleRenderedWindowOperation('focus', window) }}
                     onToggleCheck={(gesture) => toggleWindowSelection(window.hwnd, gesture)}
-                    onRunOperation={handleWindowOperation}
+                    onRunOperation={handleRenderedWindowOperation}
                     index={index}
                   />
                 </ProcessCardErrorBoundary>
               ))}
-              {filteredWindows.length === 0 && (
+              {filteredWindows.length === 0 && !inventoryUnavailable && (
                 <EmptyState
                   icon={<SearchIcon size={40} className="text-text-muted" />}
-                  title="未找到窗口"
-                  description={searchQuery ? '尝试其他搜索关键词' : '系统中没有可用窗口'}
+                  title={t('monitor.window.empty.title')}
+                  description={searchQuery
+                    ? t('monitor.port.empty.trySearch')
+                    : t('monitor.window.empty.description')}
                 />
               )}
             </div>
@@ -3064,35 +4022,43 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                 group={group}
                 isExpanded={expandedPids.has(group.pid)}
                 onToggleExpand={() => togglePidExpanded(group.pid)}
-                selectedHwnd={selectedHwnd}
+                selectedHwnd={selectedRenderedHwnd}
                 selectedWindows={selectedWindows}
                 getOperationContext={getOperationContext}
+                exactTargetAvailable={selectedWindowExactActionAvailable}
+                exactActionUnavailableReason={selectedWindowExactActionUnavailableReason}
                 onSelectWindow={(hwnd) => selectWindow(hwnd)}
-                onFocusWindow={(hwnd) => focusWindow(hwnd)}
+                onFocusWindow={(hwnd) => executeExactForHwnd(hwnd, { operation: 'focus' })}
                 onToggleCheck={(hwnd, gesture) => toggleWindowSelection(hwnd, gesture)}
-                onRunOperation={handleWindowOperation}
+                onRunOperation={handleRenderedWindowOperation}
                 index={index}
               />
             ))}
-            {processGroups.length === 0 && (
+            {processGroups.length === 0 && !inventoryUnavailable && (
               <EmptyState
                 icon={<SearchIcon size={40} className="text-text-muted" />}
-                title="未找到窗口"
-                description={searchQuery ? '尝试其他搜索关键词' : '系统中没有可用窗口'}
+                title={t('monitor.window.empty.title')}
+                description={searchQuery
+                  ? t('monitor.port.empty.trySearch')
+                  : t('monitor.window.empty.description')}
               />
             )}
           </div>
         )}
 
-        {viewTab === 'windows' && viewMode === 'wall' && (
+        {active && viewTab === 'windows' && viewMode === 'wall' && !inventoryUnavailable && (
           <ThumbnailWall
             windows={filteredWindows}
-            selectedHwnd={selectedHwnd}
+            selectedHwnd={selectedRenderedHwnd}
             selectedWindows={selectedWindows}
             getDisplayName={getAIWindowDisplayName}
             onSelectWindow={(hwnd) => selectWindow(hwnd)}
             onToggleWindowSelection={(hwnd, gesture) => toggleWindowSelection(hwnd, gesture)}
-            onRunOperation={handleWindowOperation}
+            getExactActionState={(windowInfo) => ({
+              available: exactTargetForRenderedWindow(windowInfo) !== undefined,
+              reason: selectedWindowExactActionUnavailableReason
+            })}
+            onRunOperation={handleRenderedWindowOperation}
           />
         )}
 
@@ -3106,28 +4072,24 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                 onSelect={() => selectGroup(group.id)}
                 onFocusGroup={() => withFeedback(
                   () => focusGroup(group.id),
-                  `已聚焦分组 "${group.name}"`,
-                  '聚焦分组失败'
+                  tx('monitor.window.groups.focused', { name: group.name }),
+                  t('monitor.window.groups.focusFailed')
                 )}
                 onMinimizeGroup={() => withFeedback(
                   () => minimizeGroup(group.id),
-                  `分组 "${group.name}" 已最小化`,
-                  '最小化分组失败'
+                  tx('monitor.window.groups.minimized', { name: group.name }),
+                  t('monitor.window.groups.minimizeFailed')
                 )}
-                onCloseGroup={() => withFeedback(
-                  () => closeGroup(group.id),
-                  `分组 "${group.name}" 窗口已关闭`,
-                  '关闭分组窗口失败'
-                )}
+                onCloseGroup={() => { void requestExactBatchClose(group.windows.map(windowInfo => windowInfo.hwnd)) }}
                 onRename={(newName) => withFeedback(
                   () => renameGroup(group.id, newName),
-                  `分组已重命名为 "${newName}"`,
-                  '重命名分组失败'
+                  tx('monitor.window.groups.renamed', { name: newName }),
+                  t('monitor.window.groups.renameFailed')
                 )}
                 onRemove={() => withFeedback(
                   () => removeGroup(group.id),
-                  `分组 "${group.name}" 已删除`,
-                  '删除分组失败'
+                  tx('monitor.window.groups.deleted', { name: group.name }),
+                  t('monitor.window.groups.deleteFailed')
                 )}
                 index={index}
               />
@@ -3135,8 +4097,8 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
             {groups.length === 0 && (
               <EmptyState
                 icon={<FolderIcon size={40} className="text-text-muted" />}
-                title="暂无窗口分组"
-                description="在窗口列表中选择窗口并创建分组"
+                title={t('monitor.window.groups.emptyTitle')}
+                description={t('monitor.window.groups.emptyDescription')}
               />
             )}
           </div>
@@ -3150,13 +4112,13 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                 layout={layout}
                 onRestore={() => withFeedback(
                   () => restoreLayout(layout.id),
-                  `布局 "${layout.name}" 已恢复`,
-                  '布局恢复失败'
+                  tx('monitor.window.layouts.restored', { name: layout.name }),
+                  t('monitor.window.layouts.restoreFailed')
                 )}
                 onRemove={() => withFeedback(
                   () => removeLayout(layout.id),
-                  `布局 "${layout.name}" 已删除`,
-                  '删除布局失败'
+                  tx('monitor.window.layouts.deleted', { name: layout.name }),
+                  t('monitor.window.layouts.deleteFailed')
                 )}
                 index={index}
               />
@@ -3164,13 +4126,14 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
             {layouts.length === 0 && (
               <EmptyState
                 icon={<GridIcon size={40} className="text-text-muted" />}
-                title="暂无保存的布局"
-                description="创建分组后可保存为布局"
+                title={t('monitor.window.layouts.emptyTitle')}
+                description={t('monitor.window.layouts.emptyDescription')}
               />
             )}
           </div>
         )}
       </LassoSelect>
+      </div>
 
       {/* Create Group Dialog */}
       {showCreateGroup && (
@@ -3197,15 +4160,15 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                     transformOrigin: 'left center'
                   }}
                 >
-                  创建窗口分组
+                  {t('monitor.window.groups.createTitle')}
                 </h3>
-                <p className="text-xs text-text-muted">将选中的窗口添加到新分组</p>
+                <p className="text-xs text-text-muted">{t('monitor.window.groups.createDescription')}</p>
               </div>
             </div>
 
             <input
               type="text"
-              placeholder="输入分组名称..."
+              placeholder={t('monitor.window.groups.namePlaceholder')}
               value={newGroupName}
               onChange={(e) => setNewGroupName(e.target.value)}
               autoFocus
@@ -3217,7 +4180,9 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
             >
               <CheckIcon size={18} className="text-success" />
               <span className="text-sm text-text-secondary">
-                已选择 <span className="font-bold text-accent">{selectedWindows.size}</span> 个窗口
+                {translateWindowText(locale, 'monitor.window.groups.selectedCount', {
+                  count: selectedWindows.size,
+                })}
               </span>
             </div>
 
@@ -3226,14 +4191,14 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                 onClick={() => setShowCreateGroup(false)}
                 className="px-5 py-2.5 text-text-secondary hover:bg-surface-800 transition-colors radius-sm"
               >
-                取消
+                {t('common.cancel')}
               </button>
               <button
                 onClick={handleCreateGroup}
                 disabled={!newGroupName.trim()}
                 className="px-5 py-2.5 bg-accent text-white font-medium hover:bg-accent-600 disabled:opacity-50 disabled:cursor-not-allowed transition-all border-l-2 border-accent-400 radius-sm"
               >
-                创建分组
+                {t('sidebar.createGroup')}
               </button>
             </div>
           </div>
@@ -3242,14 +4207,18 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
 
       {/* Save Layout Dialog */}
       {showSaveLayout && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 animate-fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/60 p-4 animate-fade-in">
           <div
-            className="bg-surface-900 p-6 w-[min(420px,calc(100vw-2rem))] mx-4 border-2 border-surface-700 shadow-2xl relative radius-md"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="save-window-layout-title"
+            data-testid="save-window-layout-dialog"
+            className="relative flex max-h-[calc(100vh-2rem)] w-[min(32rem,calc(100vw-2rem))] flex-col overflow-hidden border-2 border-surface-700 bg-surface-900 shadow-2xl radius-md"
           >
             {/* Diagonal decoration */}
             <div className="absolute inset-0 deco-diagonal opacity-10 pointer-events-none radius-md" />
 
-            <div className="flex items-center gap-3 mb-6 relative z-10">
+            <div className="relative z-10 flex shrink-0 items-center gap-3 border-b border-surface-700 px-5 py-4 pr-14 sm:px-6">
               <div
                 className="w-10 h-10 bg-success/20 flex items-center justify-center border-l-3 border-success radius-sm"
               >
@@ -3257,6 +4226,7 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
               </div>
               <div>
                 <h3
+                  id="save-window-layout-title"
                   className="text-gold font-bold uppercase tracking-wider whitespace-nowrap"
                   style={{
                     fontFamily: 'var(--font-display)',
@@ -3265,61 +4235,71 @@ export function WindowView({ initialTarget }: DetachableViewProps = {}) {
                     transformOrigin: 'left center'
                   }}
                 >
-                  保存窗口布局
+                  {t('monitor.window.layouts.saveTitle')}
                 </h3>
-                <p className="text-xs text-text-muted">保存当前分组配置以便稍后恢复</p>
+                <p className="text-xs text-text-muted">{t('monitor.window.layouts.saveDescription')}</p>
               </div>
+              <button
+                type="button"
+                aria-label={t('monitor.window.layouts.closeSaveDialog')}
+                onClick={() => setShowSaveLayout(false)}
+                className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center text-text-muted hover:bg-surface-800 hover:text-text-primary radius-sm"
+              >
+                <CloseIcon size={16} />
+              </button>
             </div>
 
-            <input
-              type="text"
-              placeholder="布局名称..."
-              value={newLayoutName}
-              onChange={(e) => setNewLayoutName(e.target.value)}
-              autoFocus
-              className="w-full px-4 py-3 bg-surface-800 border-2 border-surface-600 text-text-primary placeholder-text-muted focus:outline-none focus:border-accent mb-3 relative z-10 radius-sm"
-            />
+            <div data-testid="save-window-layout-scroll-body" className="relative z-10 min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6">
+              <input
+                type="text"
+                placeholder={t('monitor.window.layouts.namePlaceholder')}
+                value={newLayoutName}
+                onChange={(e) => setNewLayoutName(e.target.value)}
+                autoFocus
+                className="mb-3 w-full border-2 border-surface-600 bg-surface-800 px-4 py-3 text-text-primary placeholder-text-muted focus:border-accent focus:outline-none radius-sm"
+              />
 
-            <textarea
-              placeholder="描述（可选）..."
-              value={newLayoutDesc}
-              onChange={(e) => setNewLayoutDesc(e.target.value)}
-              rows={3}
-              className="w-full px-4 py-3 bg-surface-800 border-2 border-surface-600 text-text-primary placeholder-text-muted focus:outline-none focus:border-accent resize-none relative z-10 radius-sm"
-            />
+              <textarea
+                placeholder={t('monitor.window.layouts.descriptionPlaceholder')}
+                value={newLayoutDesc}
+                onChange={(e) => setNewLayoutDesc(e.target.value)}
+                rows={3}
+                className="w-full resize-none border-2 border-surface-600 bg-surface-800 px-4 py-3 text-text-primary placeholder-text-muted focus:border-accent focus:outline-none radius-sm"
+              />
 
-            <div
-              className="flex items-center gap-2 mt-3 p-3 bg-surface-800/50 border-l-3 border-info relative z-10 radius-sm"
-            >
-              <AlertIcon size={18} className="text-info" />
-              <span className="text-sm text-text-secondary">
-                将保存 <span className="font-bold text-accent">{groups.length}</span> 个分组，
-                共 <span className="font-bold text-accent">{windows.length}</span> 个窗口
-              </span>
+              <div className="mt-3 flex items-center gap-2 border-l-3 border-info bg-surface-800/50 p-3 radius-sm">
+                <AlertIcon size={18} className="text-info" />
+                <span className="text-sm text-text-secondary">
+                  {translateWindowText(locale, 'monitor.window.layouts.saveSummary', {
+                    groups: groups.length,
+                    windows: windows.length,
+                  })}
+                </span>
+              </div>
+
+              {/* Layout mini-map preview */}
+              <LayoutPreview
+                windows={windows.map(w => ({
+                  title: w.title,
+                  processName: w.processName,
+                  rect: w.rect
+                }))}
+              />
             </div>
 
-            {/* Layout mini-map preview */}
-            <LayoutPreview
-              windows={windows.map(w => ({
-                title: w.title,
-                processName: w.processName,
-                rect: w.rect
-              }))}
-            />
-
-            <div className="flex justify-end gap-3 mt-6 relative z-10">
+            <div className="relative z-10 flex shrink-0 flex-wrap justify-end gap-3 border-t border-surface-700 bg-surface-900/95 px-5 py-3 backdrop-blur sm:px-6">
               <button
                 onClick={() => setShowSaveLayout(false)}
                 className="px-5 py-2.5 text-text-secondary hover:bg-surface-800 transition-colors radius-sm"
               >
-                取消
+                {t('common.cancel')}
               </button>
               <button
                 onClick={handleSaveLayout}
                 disabled={!newLayoutName.trim()}
                 className="px-5 py-2.5 bg-success text-white font-medium hover:bg-success/80 disabled:opacity-50 disabled:cursor-not-allowed transition-all border-l-2 border-success radius-sm"
               >
-                保存布局
+                {t('monitor.window.actions.saveLayout')}
               </button>
             </div>
           </div>

@@ -1,0 +1,8 @@
+> add tests for the auth module
+
+Editing src/auth/login.test.ts
+Running: pnpm test
+All tests passed
+Task completed successfully
+
+>

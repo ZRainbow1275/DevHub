@@ -1,8 +1,10 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { I18nextProvider } from 'react-i18next'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CsvTaskRow18 } from '@shared/schemas/r8-runtime'
 import { CSV_TASK_ROW_SCHEMA_VERSION } from '@shared/schemas/csv-task-row'
 import { NodeDetailPanel, validateDagEditorRows } from './NodeDetailPanel'
+import i18n from '../../i18n'
 
 function row(overrides: Partial<CsvTaskRow18> = {}): CsvTaskRow18 {
   return {
@@ -29,10 +31,18 @@ function row(overrides: Partial<CsvTaskRow18> = {}): CsvTaskRow18 {
   }
 }
 
+function renderNodeDetail(ui: Parameters<typeof render>[0]) {
+  return render(<I18nextProvider i18n={i18n}>{ui}</I18nextProvider>)
+}
+
 describe('NodeDetailPanel', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en-US')
+  })
+
   it('renders all 18 CSV columns and emits typed field patches', () => {
     const onPatch = vi.fn()
-    render(<NodeDetailPanel row={row()} rowIndex={0} validationErrors={[]} onPatch={onPatch} />)
+    renderNodeDetail(<NodeDetailPanel row={row()} rowIndex={0} validationErrors={[]} onPatch={onPatch} />)
 
     expect(screen.getByTestId('node-detail-panel')).toHaveTextContent('18 columns')
     expect(screen.getAllByTestId(/^node-field-/)).toHaveLength(18)
@@ -47,7 +57,7 @@ describe('NodeDetailPanel', () => {
   it('surfaces spec-13 Zod validation errors in real time', () => {
     const invalidRow = row({ inputArgs: '{not-json' })
     const validationErrors = validateDagEditorRows([invalidRow])
-    render(<NodeDetailPanel row={invalidRow} rowIndex={0} validationErrors={validationErrors} onPatch={vi.fn()} />)
+    renderNodeDetail(<NodeDetailPanel row={invalidRow} rowIndex={0} validationErrors={validationErrors} onPatch={vi.fn()} />)
 
     expect(validationErrors).toEqual([expect.objectContaining({ field: 'inputArgs' })])
     expect(screen.getByText('inputArgs must be valid JSON')).toBeInTheDocument()

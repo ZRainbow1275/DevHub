@@ -12,6 +12,7 @@ const TOOL_DISPLAY_NAMES: Record<AIToolType, string> = {
   'codex': 'Codex CLI',
   'claude-code': 'Claude Code',
   'gemini-cli': 'Gemini CLI',
+  'antigravity': 'Antigravity',
   'cursor': 'Cursor',
   'opencode': 'OpenCode',
   'aider': 'Aider',
@@ -37,6 +38,9 @@ function isReliableWorkingDir(workingDir: string | undefined): boolean {
   if (normalized.length === 0) return false
   if (normalized.includes('/node_modules')) return false
   if (normalized.includes('/appdata/roaming/npm')) return false
+  if (/^[a-z]:\/program(?: files(?: \(x86\))?)?(?:\/|$)/.test(normalized)) return false
+  if (/^[a-z]:\/windows(?:\/|$)/.test(normalized)) return false
+  if (normalized.includes('/.codex/tools')) return false
   return true
 }
 
@@ -119,7 +123,7 @@ export class AIAliasManager {
         // pid is intentionally NOT persisted: PIDs are recycled across restarts
         // and would cause false matches. Use autoNamedPids set for in-session dedup.
         toolType,
-        workingDir: process.workingDir,
+        workingDir: isReliableWorkingDir(process.workingDir) ? process.workingDir : undefined,
         commandHash: hashCommand(process.command),
         titlePrefix: stripAppliedAliasPrefix(window?.title).substring(0, 30),
       },
@@ -132,7 +136,7 @@ export class AIAliasManager {
   /**
    * Create or restore an alias for a detected AI process.
    * 1. First try to match an existing alias (by workingDir, command hash, etc.)
-   * 2. If no match, auto-generate a new name and persist it.
+   * 2. If no match, persist an auto-name only when a reliable working directory can restore it.
    */
   matchOrCreateAlias(
     window: WindowInfo | undefined,
@@ -161,7 +165,10 @@ export class AIAliasManager {
     // Avoid creating duplicate auto-names for the same PID in one session
     if (this.autoNamedPids.has(process.pid)) return null
 
-    // Auto-generate a new alias
+    // A command hash or generic terminal title cannot meet the restore threshold alone.
+    // Persisting those aliases only grows stale Codex CLI-N rows across restarts.
+    if (!isReliableWorkingDir(process.workingDir)) return null
+
     const autoName = this.generateAutoName(toolType)
     const newAlias = this.buildAutoAlias(autoName, window, process, toolType)
 

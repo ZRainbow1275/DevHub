@@ -16,10 +16,24 @@ describe('R8.B process batch model', () => {
   })
 
   it('creates Zod-validated requests and enforces dangerous confirmation boundaries', () => {
-    const manyKill = createProcessBatchRequest('kill', [101, 102, 103, 104, 105, 106])
-    const systemKill = createProcessBatchRequest('kill', [4, 120])
-    const inject = createProcessBatchRequest('inject-text', [200], { args: { text: 'hello' } })
-    const confirmedInject = createProcessBatchRequest('inject-text', [200], { confirmed: true })
+    const manyKillPids = [101, 102, 103, 104, 105, 106]
+    const manyKill = createProcessBatchRequest('kill', manyKillPids, {
+      targets: manyKillPids.map(pid => ({ kind: 'process', pid, processStartedAt: 1_000 + pid }))
+    })
+    const systemKill = createProcessBatchRequest('kill', [4, 120], {
+      targets: [4, 120].map(pid => ({ kind: 'process', pid, processStartedAt: 1_000 + pid }))
+    })
+    const injectPatch = {
+      args: { text: 'hello' },
+      targets: [{ kind: 'process' as const, pid: 200, processStartedAt: 1_200 }],
+      confirmedBy: 'process-batch-window-inject'
+    }
+    const inject = createProcessBatchRequest('inject-text', [200], injectPatch)
+    const confirmedInject = createProcessBatchRequest('inject-text', [200], {
+      ...injectPatch,
+      confirmed: true,
+      confirmedBy: 'process-batch-confirm-dialog'
+    })
 
     expect(requiresProcessBatchConfirmation(manyKill)).toBe(true)
     expect(requiresProcessBatchConfirmation(systemKill)).toBe(true)
@@ -47,7 +61,10 @@ describe('R8.B process batch model', () => {
   })
 
   it('runs per-PID operations sequentially and records ok, failed, and skipped', async () => {
-    const request = createProcessBatchRequest('focus', [301, 302, 303])
+    const request = createProcessBatchRequest('focus', [301, 302, 303], {
+      targets: [301, 302, 303].map(pid => ({ kind: 'process', pid, processStartedAt: 1_000 + pid })),
+      confirmedBy: 'process-batch-window-focus'
+    })
     const progress = await runSequentialProcessBatch(
       request,
       async (pid) => {

@@ -1,4 +1,5 @@
 import type { MouseEvent } from 'react'
+import { useT } from '../../hooks/useT'
 import { NetworkIcon } from '../icons'
 
 interface CardEdgeGraphBadgeProps {
@@ -20,6 +21,7 @@ export function CardEdgeGraphBadge({
   onClick,
   className = ''
 }: CardEdgeGraphBadgeProps) {
+  const { t } = useT()
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation()
     onClick()
@@ -34,12 +36,12 @@ export function CardEdgeGraphBadge({
       data-graph-scope={scopeKind}
       data-graph-target-id={String(targetId)}
       aria-label={ariaLabel}
-      title="查看关系图"
+      title={t('monitor.actions.viewRelationship')}
       onClick={handleClick}
       className={`absolute top-3 right-3 z-20 flex h-7 w-7 items-center justify-center border border-surface-700 bg-surface-950/90 text-text-muted shadow-sm transition-all duration-200 hover:border-accent hover:bg-accent/15 hover:text-accent focus:outline-none focus:ring-1 focus:ring-accent radius-sm ${className}`}
     >
       <NetworkIcon size={14} />
-      <span className="sr-only">查看关系图</span>
+      <span className="sr-only">{t('monitor.actions.viewRelationship')}</span>
     </button>
   )
 }

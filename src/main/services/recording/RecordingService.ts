@@ -121,6 +121,8 @@ export class RecordingService {
     this.totalMaxBytes = options.totalMaxBytes ?? TOTAL_MAX_BYTES
   }
 
+  get hasActiveRecordings(): boolean { return this.active.size > 0 }
+
   async start(input: RecordingStartRequest): Promise<RecordingManifest> {
     const startedAt = this.now()
     const enabledStreams = this.normalizeStreams(input.enabledStreams)

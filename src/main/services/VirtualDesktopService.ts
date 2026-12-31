@@ -7,14 +7,17 @@ import {
   type MoveWindowToDesktopResponse,
   type VirtualDesktop,
   type VirtualDesktopListResponse,
+  type WindowExactTarget,
   type WindowVdInfo,
   type WindowVdInfoResponse
 } from '@shared/schemas/r8-runtime'
 import { getPowerShellGateway, PowerShellGateway, PowerShellGatewayTimeoutError } from './runtime/PowerShellGateway'
+import type { ExactWindowActionIdentity } from './WindowManager'
 
 const WINDOWS_VIRTUAL_DESKTOP_TIMEOUT_MS = 5000
 const WINDOWS_VIRTUAL_DESKTOP_MAX_BUFFER = 1024 * 512
 const WINDOWS_VIRTUAL_DESKTOP_CACHE_TTL_MS = 2000
+const WINDOWS_VIRTUAL_DESKTOP_CACHE_LIMIT = 200
 const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const rawDesktopRowSchema = z.object({
@@ -31,6 +34,8 @@ const rawQueryResponseSchema = z.object({
   items: z.union([rawDesktopRowSchema, z.array(rawDesktopRowSchema)]).optional(),
   desktops: z.union([z.string(), z.array(z.string())]).optional(),
   foregroundDesktopId: z.string().nullable().optional(),
+  foregroundError: z.string().nullable().optional(),
+  desktopRegistryError: z.string().nullable().optional(),
   error: z.string().nullable().optional()
 })
 
@@ -75,6 +80,10 @@ function normalizeRawRows(value: RawQueryResponse['items']): RawDesktopRow[] {
   return Array.isArray(value) ? value : [value]
 }
 
+function exactTargetCacheKey(target: WindowExactTarget): string {
+  return `${target.hwnd}:${target.ownerPid}:${target.ownerProcessStartedAt}:${target.fingerprintHash}:${target.windowLeaseId}`
+}
+
 function dedupeHwnds(hwnds: readonly number[]): number[] {
   return [...new Set(hwnds.map(hwnd => Math.floor(hwnd)).filter(hwnd => Number.isSafeInteger(hwnd) && hwnd > 0))]
 }
@@ -91,6 +100,9 @@ function buildBridgeSource(): string {
   return String.raw`
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Diagnostics;
 
 [ComImport]
 [Guid("a5cd92ff-29be-454c-8d04-d82879fb3f1b")]
@@ -132,6 +144,27 @@ public static class DevHubVirtualDesktopBridgeR8B11
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hwnd, StringBuilder value, int maxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder value, int maxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetProp(IntPtr hwnd, string propertyName);
+
+    private static string CanonicalizeWindowIdentityText(string value)
+    {
+        string withoutControlChars = Regex.Replace(value ?? String.Empty, "[\\x00-\\x1F\\x7F]", " ");
+        return Regex.Replace(withoutControlChars, "\\s+", " ").Trim();
+    }
 
     private static DevHubIVirtualDesktopManagerR8B11 CreateManager()
     {
@@ -189,7 +222,34 @@ public static class DevHubVirtualDesktopBridgeR8B11
         return QueryWindow(hwnd.ToInt64());
     }
 
-    public static DevHubVirtualDesktopMoveResultR8B11 MoveWindow(long hwndValue, string desktopIdValue)
+    private static void VerifyWindowIdentity(IntPtr hwnd, int expectedPid, long expectedStartedAt, string expectedTitle, string expectedClassName, string leasePropertyName, long expectedLeaseId)
+    {
+        if (!IsWindow(hwnd)) throw new InvalidOperationException("WINDOW_ACTION_WINDOW_NOT_FOUND");
+        if (String.IsNullOrEmpty(leasePropertyName) || expectedLeaseId <= 0 || GetProp(hwnd, leasePropertyName).ToInt64() != expectedLeaseId)
+            throw new InvalidOperationException("WINDOW_INCARNATION_MISMATCH");
+        uint actualPid = 0;
+        GetWindowThreadProcessId(hwnd, out actualPid);
+        if (actualPid != (uint)expectedPid) throw new InvalidOperationException("WINDOW_IDENTITY_MISMATCH");
+        Process owner = Process.GetProcessById(expectedPid);
+        long actualStartedAt = new DateTimeOffset(owner.StartTime).ToUnixTimeMilliseconds();
+        if (actualStartedAt != expectedStartedAt) throw new InvalidOperationException("WINDOW_TASK_GENERATION_CHANGED");
+        StringBuilder title = new StringBuilder(1024);
+        StringBuilder className = new StringBuilder(256);
+        GetWindowText(hwnd, title, title.Capacity);
+        GetClassName(hwnd, className, className.Capacity);
+        if (!String.Equals(CanonicalizeWindowIdentityText(title.ToString()), expectedTitle, StringComparison.Ordinal)
+            || !String.Equals(CanonicalizeWindowIdentityText(className.ToString()), expectedClassName, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("WINDOW_FINGERPRINT_MISMATCH");
+        }
+        if (!IsWindow(hwnd) || GetProp(hwnd, leasePropertyName).ToInt64() != expectedLeaseId)
+            throw new InvalidOperationException("WINDOW_INCARNATION_MISMATCH");
+        uint finalPid = 0;
+        GetWindowThreadProcessId(hwnd, out finalPid);
+        if (finalPid != (uint)expectedPid) throw new InvalidOperationException("WINDOW_IDENTITY_MISMATCH");
+    }
+
+    public static DevHubVirtualDesktopMoveResultR8B11 MoveWindow(long hwndValue, string desktopIdValue, int expectedPid, long expectedStartedAt, string expectedTitle, string expectedClassName, string leasePropertyName, long expectedLeaseId)
     {
         DevHubVirtualDesktopMoveResultR8B11 result = new DevHubVirtualDesktopMoveResultR8B11();
         result.hwnd = hwndValue;
@@ -202,7 +262,13 @@ public static class DevHubVirtualDesktopBridgeR8B11
         {
             Guid desktopId = new Guid(desktopIdValue);
             DevHubIVirtualDesktopManagerR8B11 manager = CreateManager();
-            result.hr = manager.MoveWindowToDesktop(new IntPtr(hwndValue), desktopId);
+            IntPtr hwnd = new IntPtr(hwndValue);
+            if (expectedPid > 0)
+            {
+                VerifyWindowIdentity(hwnd, expectedPid, expectedStartedAt, expectedTitle, expectedClassName, leasePropertyName, expectedLeaseId);
+            }
+            if (expectedPid > 0) VerifyWindowIdentity(hwnd, expectedPid, expectedStartedAt, expectedTitle, expectedClassName, leasePropertyName, expectedLeaseId);
+            result.hr = manager.MoveWindowToDesktop(hwnd, desktopId);
             result.success = result.hr == 0;
             if (!result.success)
             {
@@ -229,21 +295,29 @@ Add-Type -Language CSharp -TypeDefinition @'
 ${buildBridgeSource()}
 '@
 function Get-DevHubVirtualDesktopIds {
+  $result = [ordered]@{ ids = @(); error = $null }
   try {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops')
-    if ($null -eq $key) { return @() }
+    if ($null -eq $key) {
+      $result.error = 'E_VIRTUAL_DESKTOP_REGISTRY_MISSING'
+      return [pscustomobject]$result
+    }
     $bytes = $key.GetValue('VirtualDesktopIDs')
-    if ($null -eq $bytes -or $bytes.Length -lt 16) { return @() }
+    if ($null -eq $bytes -or $bytes.Length -lt 16) {
+      $result.error = 'E_VIRTUAL_DESKTOP_REGISTRY_EMPTY'
+      return [pscustomobject]$result
+    }
     $ids = @()
     for ($i = 0; $i -le ($bytes.Length - 16); $i += 16) {
       $slice = New-Object byte[] 16
       [Array]::Copy($bytes, $i, $slice, 0, 16)
       $ids += ([Guid]::new($slice).ToString('D').ToLowerInvariant())
     }
-    return $ids
+    $result.ids = @($ids)
   } catch {
-    return @()
+    $result.error = $_.Exception.GetType().Name + ': ' + $_.Exception.Message
   }
+  return [pscustomobject]$result
 }
 $items = @()
 foreach ($candidate in @($payload.hwnds)) {
@@ -253,11 +327,14 @@ foreach ($candidate in @($payload.hwnds)) {
   }
 }
 $foreground = [DevHubVirtualDesktopBridgeR8B11]::QueryForegroundWindow()
+$desktopRegistry = Get-DevHubVirtualDesktopIds
 $response = [pscustomobject]@{
   ok = $true
   items = $items
-  desktops = @(Get-DevHubVirtualDesktopIds)
+  desktops = @($desktopRegistry.ids)
   foregroundDesktopId = $foreground.desktopId
+  foregroundError = $foreground.error
+  desktopRegistryError = $desktopRegistry.error
   error = $null
 }
 $response | ConvertTo-Json -Depth 6 -Compress
@@ -272,7 +349,16 @@ $payload = $payloadJson | ConvertFrom-Json
 Add-Type -Language CSharp -TypeDefinition @'
 ${buildBridgeSource()}
 '@
-$result = [DevHubVirtualDesktopBridgeR8B11]::MoveWindow([Int64]$payload.hwnd, [string]$payload.desktopId)
+$result = [DevHubVirtualDesktopBridgeR8B11]::MoveWindow(
+  [Int64]$payload.hwnd,
+  [string]$payload.desktopId,
+  [int]$payload.expectedPid,
+  [Int64]$payload.expectedStartedAt,
+  [string]$payload.expectedTitle,
+  [string]$payload.expectedClassName,
+  [string]$payload.windowLeasePropertyName,
+  [Int64]$payload.windowLeaseId
+)
 $result | ConvertTo-Json -Depth 4 -Compress
 `
 }
@@ -293,35 +379,66 @@ function normalizeDesktopRows(rows: readonly RawDesktopRow[]): Map<number, Windo
 }
 
 export class VirtualDesktopService {
-  private lastUnavailableReason: string | null = null
   private desktopListCache: VirtualDesktopListCacheEntry | null = null
-  private readonly desktopStateCache = new Map<number, WindowDesktopCacheEntry>()
+  private desktopListInFlight: Promise<VirtualDesktopListResponse> | null = null
+  private readonly desktopStateCache = new Map<string, WindowDesktopCacheEntry>()
+  private readonly desktopStateRequestTokens = new Map<string, object>()
+  private desktopStateInvalidationEpoch = 0
 
   constructor(private readonly gateway: PowerShellGateway = getPowerShellGateway()) {}
 
-  async queryWindows(hwnds: readonly number[]): Promise<Map<number, WindowDesktopState>> {
-    this.lastUnavailableReason = null
+  async queryWindows(
+    hwnds: readonly number[],
+    targetsByHwnd: ReadonlyMap<number, WindowExactTarget> = new Map()
+  ): Promise<{ states: Map<number, WindowDesktopState>; unavailableReason?: string }> {
     const uniqueHwnds = dedupeHwnds(hwnds)
-    if (uniqueHwnds.length === 0) return new Map()
+    if (uniqueHwnds.length === 0) return { states: new Map() }
     if (process.platform !== 'win32') {
-      this.lastUnavailableReason = 'E_PLATFORM_UNSUPPORTED: Windows virtual desktops are only available on win32'
-      return new Map()
+      return {
+        states: new Map(),
+        unavailableReason: 'E_PLATFORM_UNSUPPORTED: Windows virtual desktops are only available on win32'
+      }
     }
 
     const now = Date.now()
     const output = new Map<number, WindowDesktopState>()
     const uncachedHwnds = uniqueHwnds.filter(hwnd => {
-      const cached = this.desktopStateCache.get(hwnd)
+      const target = targetsByHwnd.get(hwnd)
+      if (!target) return true
+      const cacheKey = exactTargetCacheKey(target)
+      const cached = this.desktopStateCache.get(cacheKey)
       if (!cached) return true
+      output.set(hwnd, cached.state)
       if (cached.expiresAt <= now) {
-        this.desktopStateCache.delete(hwnd)
         return true
       }
-      output.set(hwnd, cached.state)
+      this.desktopStateCache.delete(cacheKey)
+      this.desktopStateCache.set(cacheKey, cached)
       return false
     })
-    if (uncachedHwnds.length === 0) return output
+    if (uncachedHwnds.length === 0) return { states: output }
 
+    const invalidationEpoch = this.desktopStateInvalidationEpoch
+    const requestTokens = new Map<number, { key: string; token: object }>()
+    for (const hwnd of uncachedHwnds) {
+      const target = targetsByHwnd.get(hwnd)
+      const key = target ? exactTargetCacheKey(target) : `hwnd:${hwnd}`
+      const token = {}
+      this.desktopStateRequestTokens.set(key, token)
+      requestTokens.set(hwnd, { key, token })
+    }
+    const supersededHwnds = (): Set<number> => {
+      const stale = new Set<number>()
+      for (const [hwnd, request] of requestTokens) {
+        if (this.desktopStateRequestTokens.get(request.key) === request.token) continue
+        stale.add(hwnd)
+        const target = targetsByHwnd.get(hwnd)
+        const cached = target ? this.desktopStateCache.get(exactTargetCacheKey(target)) : undefined
+        if (cached) output.set(hwnd, cached.state)
+        else output.delete(hwnd)
+      }
+      return stale
+    }
     try {
       const response = await this.gateway.execute(buildQueryScript(buildPayload({ hwnds: uncachedHwnds })), {
         label: 'window-vd-info',
@@ -329,43 +446,104 @@ export class VirtualDesktopService {
         timeoutMs: WINDOWS_VIRTUAL_DESKTOP_TIMEOUT_MS,
         parser: output => rawQueryResponseSchema.parse(JSON.parse(output.trim()) as unknown)
       })
-      if (!response.ok) {
-        this.lastUnavailableReason = response.error ?? 'E_VIRTUAL_DESKTOP_UNAVAILABLE'
-        return output
+      if (this.desktopStateInvalidationEpoch !== invalidationEpoch) {
+        return {
+          states: new Map(),
+          unavailableReason: 'E_STALE:virtual desktop state changed during query'
+        }
       }
-      const freshStates = normalizeDesktopRows(normalizeRawRows(response.items))
+      if (!response.ok) {
+        const staleHwnds = supersededHwnds()
+        return {
+          states: output,
+          unavailableReason: staleHwnds.size > 0
+            ? `E_STALE:virtual desktop query superseded for ${staleHwnds.size} window(s)`
+            : response.error ?? 'E_VIRTUAL_DESKTOP_UNAVAILABLE'
+        }
+      }
+      const staleHwnds = supersededHwnds()
+      const rawRows = normalizeRawRows(response.items)
+      const requestedHwnds = new Set(uncachedHwnds)
+      const rowCounts = new Map<number, number>()
+      for (const row of rawRows) rowCounts.set(row.hwnd, (rowCounts.get(row.hwnd) ?? 0) + 1)
+      const reconciliationFailures = uncachedHwnds.filter(hwnd => rowCounts.get(hwnd) !== 1).length
+        + rawRows.filter(row => !requestedHwnds.has(row.hwnd)).length
+      const freshStates = normalizeDesktopRows(rawRows.filter(row => (
+        requestedHwnds.has(row.hwnd) && rowCounts.get(row.hwnd) === 1
+      )))
+      const failedStates: WindowDesktopState[] = []
       const expiresAt = Date.now() + WINDOWS_VIRTUAL_DESKTOP_CACHE_TTL_MS
       for (const [hwnd, state] of freshStates) {
-        this.desktopStateCache.set(hwnd, { expiresAt, state })
+        if (staleHwnds.has(hwnd)) continue
+        if (state.error || state.hrCurrent !== 0 || state.hrDesktop !== 0 || !state.desktopId) {
+          failedStates.push(state)
+          continue
+        }
+        const target = targetsByHwnd.get(hwnd)
+        if (target) {
+          const cacheKey = exactTargetCacheKey(target)
+          this.desktopStateCache.delete(cacheKey)
+          this.desktopStateCache.set(cacheKey, { expiresAt, state })
+          while (this.desktopStateCache.size > WINDOWS_VIRTUAL_DESKTOP_CACHE_LIMIT) {
+            this.desktopStateCache.delete(this.desktopStateCache.keys().next().value as string)
+          }
+        }
         output.set(hwnd, state)
       }
-      return output
+      return {
+        states: output,
+        ...(staleHwnds.size > 0
+          ? { unavailableReason: `E_STALE:virtual desktop query superseded for ${staleHwnds.size} window(s)` }
+          : failedStates.length + reconciliationFailures > 0
+          ? { unavailableReason: `E_VIRTUAL_DESKTOP_ROW_FAILED:${failedStates.length + reconciliationFailures}` }
+          : {})
+      }
     } catch (error) {
-      this.lastUnavailableReason = this.formatError(error)
-      return output
+      if (this.desktopStateInvalidationEpoch !== invalidationEpoch) {
+        return {
+          states: new Map(),
+          unavailableReason: 'E_STALE:virtual desktop state changed during query'
+        }
+      }
+      const staleHwnds = supersededHwnds()
+      return {
+        states: output,
+        unavailableReason: staleHwnds.size > 0
+          ? `E_STALE:virtual desktop query superseded for ${staleHwnds.size} window(s)`
+          : this.formatError(error)
+      }
+    } finally {
+      for (const request of requestTokens.values()) {
+        if (this.desktopStateRequestTokens.get(request.key) === request.token) {
+          this.desktopStateRequestTokens.delete(request.key)
+        }
+      }
     }
   }
 
-  async getWindowInfo(hwnds: readonly number[], monitorIdByHwnd: ReadonlyMap<number, number> = new Map()): Promise<WindowVdInfoResponse> {
+  async getWindowInfo(
+    hwnds: readonly number[],
+    monitorIdByHwnd: ReadonlyMap<number, number> = new Map(),
+    targetsByHwnd: ReadonlyMap<number, WindowExactTarget> = new Map()
+  ): Promise<WindowVdInfoResponse> {
     const uniqueHwnds = dedupeHwnds(hwnds)
-    const desktopStates = await this.queryWindows(uniqueHwnds)
+    const { states: desktopStates, unavailableReason } = await this.queryWindows(uniqueHwnds, targetsByHwnd)
     const info = uniqueHwnds.map((hwnd): WindowVdInfo => {
       const state = desktopStates.get(hwnd)
       return {
         hwnd,
         desktopId: state?.desktopId ?? null,
         monitorId: monitorIdByHwnd.get(hwnd) ?? 0,
-        isOnCurrentDesktop: state?.isOnCurrentDesktop ?? true
+        isOnCurrentDesktop: state?.isOnCurrentDesktop ?? false
       }
     })
     return windowVdInfoResponseSchema.parse({
       info,
-      unavailableReason: this.lastUnavailableReason ?? undefined
+      unavailableReason
     })
   }
 
   async listDesktops(seedHwnds: readonly number[] = []): Promise<VirtualDesktopListResponse> {
-    this.lastUnavailableReason = null
     if (process.platform !== 'win32') {
       return virtualDesktopListResponseSchema.parse({
         desktops: [],
@@ -376,51 +554,104 @@ export class VirtualDesktopService {
     if (uniqueSeedHwnds.length === 0 && this.desktopListCache && this.desktopListCache.expiresAt > Date.now()) {
       return virtualDesktopListResponseSchema.parse(this.desktopListCache.response)
     }
+    if (uniqueSeedHwnds.length === 0 && this.desktopListInFlight) return this.desktopListInFlight
 
-    try {
-      const response = await this.gateway.execute(buildQueryScript(buildPayload({ hwnds: uniqueSeedHwnds })), {
-        label: 'window-vd-list',
-        maxBuffer: WINDOWS_VIRTUAL_DESKTOP_MAX_BUFFER,
-        timeoutMs: WINDOWS_VIRTUAL_DESKTOP_TIMEOUT_MS,
-        parser: output => rawQueryResponseSchema.parse(JSON.parse(output.trim()) as unknown)
-      })
-      const ids = this.collectDesktopIds(response)
-      const currentId = normalizeGuid(response.foregroundDesktopId)
-      const desktops: VirtualDesktop[] = ids.map((id, index) => ({
-        id,
-        index,
-        name: null,
-        current: currentId === id
-      }))
-      const parsed = virtualDesktopListResponseSchema.parse({
-        desktops,
-        unavailableReason: desktops.length === 0 ? response.error ?? 'E_NO_VIRTUAL_DESKTOPS_VISIBLE' : undefined
-      })
-      if (uniqueSeedHwnds.length === 0) {
-        this.desktopListCache = {
-          expiresAt: Date.now() + WINDOWS_VIRTUAL_DESKTOP_CACHE_TTL_MS,
-          response: parsed
+    const invalidationEpoch = this.desktopStateInvalidationEpoch
+    const unavailable = (reason: string): VirtualDesktopListResponse => virtualDesktopListResponseSchema.parse({
+      desktops: this.desktopListCache?.response.desktops ?? [],
+      unavailableReason: reason
+    })
+    const pending = (async (): Promise<VirtualDesktopListResponse> => {
+      try {
+        const response = await this.gateway.execute(buildQueryScript(buildPayload({ hwnds: uniqueSeedHwnds })), {
+          label: 'window-vd-list',
+          maxBuffer: WINDOWS_VIRTUAL_DESKTOP_MAX_BUFFER,
+          timeoutMs: WINDOWS_VIRTUAL_DESKTOP_TIMEOUT_MS,
+          parser: output => rawQueryResponseSchema.parse(JSON.parse(output.trim()) as unknown)
+        })
+        if (this.desktopStateInvalidationEpoch !== invalidationEpoch) {
+          return unavailable('E_STALE:virtual desktop state changed during query')
         }
+        if (!response.ok) return unavailable(response.error ?? 'E_VIRTUAL_DESKTOP_UNAVAILABLE')
+        if (response.desktopRegistryError) return unavailable(`E_VIRTUAL_DESKTOP_REGISTRY:${response.desktopRegistryError}`)
+        if (response.foregroundError) return unavailable(`E_VIRTUAL_DESKTOP_FOREGROUND:${response.foregroundError}`)
+
+        const registryIds = (Array.isArray(response.desktops)
+          ? response.desktops
+          : response.desktops
+            ? [response.desktops]
+            : [])
+          .map(id => normalizeGuid(id))
+          .filter((id): id is string => Boolean(id))
+        const currentId = normalizeGuid(response.foregroundDesktopId)
+        if (registryIds.length === 0) return unavailable('E_NO_VIRTUAL_DESKTOPS_VISIBLE')
+        if (!currentId || !registryIds.includes(currentId)) {
+          return unavailable('E_VIRTUAL_DESKTOP_CURRENT_UNAVAILABLE')
+        }
+
+        const desktops: VirtualDesktop[] = [...new Set(registryIds)].map((id, index) => ({
+          id,
+          index,
+          name: null,
+          current: currentId === id
+        }))
+        const parsed = virtualDesktopListResponseSchema.parse({ desktops })
+        if (uniqueSeedHwnds.length === 0) {
+          this.desktopListCache = {
+            expiresAt: Date.now() + WINDOWS_VIRTUAL_DESKTOP_CACHE_TTL_MS,
+            response: parsed
+          }
+        }
+        return parsed
+      } catch (error) {
+        if (this.desktopStateInvalidationEpoch !== invalidationEpoch) {
+          return unavailable('E_STALE:virtual desktop state changed during query')
+        }
+        return unavailable(this.formatError(error))
       }
-      return parsed
-    } catch (error) {
-      return virtualDesktopListResponseSchema.parse({
-        desktops: [],
-        unavailableReason: this.formatError(error)
-      })
+    })()
+    if (uniqueSeedHwnds.length === 0) {
+      this.desktopListInFlight = pending
+      const clear = (): void => {
+        if (this.desktopListInFlight === pending) this.desktopListInFlight = null
+      }
+      void pending.then(clear, clear)
     }
+    return pending
   }
 
-  async moveWindowToDesktop(input: unknown): Promise<MoveWindowToDesktopResponse> {
+  async moveWindowToDesktop(
+    input: unknown,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<MoveWindowToDesktopResponse> {
     const request = moveWindowToDesktopRequestSchema.parse(input)
-    this.desktopListCache = null
-    this.desktopStateCache.delete(request.hwnd)
+    if (exactTarget && (
+      exactTarget.hwnd !== request.hwnd
+      || !exactTarget.ownerProcessStartedAt
+      || !exactTarget.expectedTitle
+      || exactTarget.expectedClassName === undefined
+      || !exactTarget.windowLeasePropertyName
+      || !Number.isSafeInteger(exactTarget.windowLeaseId)
+      || exactTarget.windowLeaseId <= 0
+    )) {
+      return { success: false, error: 'E_STALE:exact virtual desktop target is incomplete' }
+    }
+    this.desktopListInFlight = null
+    this.desktopStateInvalidationEpoch += 1
     if (process.platform !== 'win32') {
       return { success: false, error: 'E_PLATFORM_UNSUPPORTED: Windows virtual desktops are only available on win32' }
     }
 
     try {
-      const response = await this.gateway.execute(buildMoveScript(buildPayload(request)), {
+      const response = await this.gateway.execute(buildMoveScript(buildPayload({
+        ...request,
+        expectedPid: exactTarget?.ownerPid ?? 0,
+        expectedStartedAt: exactTarget?.ownerProcessStartedAt ?? 0,
+        expectedTitle: exactTarget?.expectedTitle ?? '',
+        expectedClassName: exactTarget?.expectedClassName ?? '',
+        windowLeasePropertyName: exactTarget?.windowLeasePropertyName ?? '',
+        windowLeaseId: exactTarget?.windowLeaseId ?? 0
+      })), {
         label: 'window-move-to-desktop',
         maxBuffer: WINDOWS_VIRTUAL_DESKTOP_MAX_BUFFER,
         timeoutMs: WINDOWS_VIRTUAL_DESKTOP_TIMEOUT_MS,
@@ -432,6 +663,7 @@ export class VirtualDesktopService {
           error: response.error ?? `E_PERMISSION: MoveWindowToDesktop failed with HRESULT ${response.hr}`
         }
       }
+      this.invalidateCaches()
       return {
         success: true,
         data: {
@@ -440,26 +672,16 @@ export class VirtualDesktopService {
         }
       }
     } catch (error) {
+      this.invalidateCaches()
       return { success: false, error: this.formatError(error) }
     }
   }
 
-  getLastUnavailableReason(): string | null {
-    return this.lastUnavailableReason
-  }
-
   invalidateCaches(): void {
     this.desktopListCache = null
+    this.desktopListInFlight = null
+    this.desktopStateInvalidationEpoch += 1
     this.desktopStateCache.clear()
-  }
-
-  private collectDesktopIds(response: RawQueryResponse): string[] {
-    const candidates = [
-      ...(Array.isArray(response.desktops) ? response.desktops : response.desktops ? [response.desktops] : []),
-      normalizeGuid(response.foregroundDesktopId),
-      ...normalizeRawRows(response.items).map(row => normalizeGuid(row.desktopId))
-    ]
-    return [...new Set(candidates.filter((value): value is string => Boolean(value)))]
   }
 
   private formatError(error: unknown): string {

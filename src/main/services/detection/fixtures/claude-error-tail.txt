@@ -1,0 +1,7 @@
+> run the build
+
+Running: pnpm build
+src/main/index.ts(42,7): error TS2322: Type 'string' is not assignable to type 'number'.
+Error: build failed with 1 error
+Traceback (most recent call last):
+  File "build.py", line 10, in <module>

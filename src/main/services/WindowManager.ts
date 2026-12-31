@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { app, BrowserWindow, clipboard, screen, shell, type Display } from 'electron'
+import { app, BrowserWindow, screen, shell, type Display } from 'electron'
 import Store from 'electron-store'
 import {
   WindowInfo,
@@ -37,6 +37,25 @@ export interface WindowFocusBatchResult {
 }
 
 export type WindowTextInjectionMode = 'clipboard-paste' | 'electron-dom' | 'sendinput' | 'wm-char'
+
+export interface ExactWindowActionIdentity {
+  hwnd: number
+  ownerPid: number
+  windowLeaseId: number
+  windowLeasePropertyName?: string
+  ownerProcessStartedAt?: number
+  fingerprintHash?: string
+  expectedTitle?: string
+  expectedClassName?: string
+  expectedProcessName?: string
+  rect?: WindowInfo['rect']
+}
+
+export interface VerifiedExactWindowTarget {
+  target: ExactWindowActionIdentity
+  window: WindowInfo
+  nativeRect: WindowInfo['rect']
+}
 
 // 安全验证: 确保 hwnd 是有效的整数
 function validateHwnd(hwnd: number): boolean {
@@ -118,6 +137,7 @@ const layoutSchema = {
 }
 
 export class WindowManager {
+  private readonly removeScreenshotFile = unlink
   private windows = new Map<number, WindowInfo>()
   private groups = new Map<string, WindowGroup>()
   private layouts: WindowLayout[] = []
@@ -129,6 +149,7 @@ export class WindowManager {
   private saveTimeout: NodeJS.Timeout | null = null
   private readonly powerShellGateway: PowerShellGateway
   private readonly win32WindowEnumerator: Win32WindowEnumeratorLike
+  private windowScanInFlight: Promise<ServiceResult<WindowInfo[]>> | null = null
 
   // WindowHelper C# 类型定义 — 每次 PowerShell 调用都需要内联（因为每次都是新进程）
   // 使用单行 here-string 避免换行符在 Windows 上的问题
@@ -136,49 +157,20 @@ export class WindowManager {
   // 带有 keybd_event Alt 模拟重试机制
   // ***C# 5 兼容***: 所有 `out _` 已替换为显式变量 `out uint dummy`
   private static readonly HELPER_ADD_TYPE = `Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text; public class WindowHelper { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int W, int H, bool repaint); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd); [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId(); [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags); [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags); [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex); [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong); [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool SetWindowText(IntPtr hWnd, string lpString); [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount); private delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam); private const int SW_RESTORE = 9; private const int SW_MINIMIZE = 6; private const int SW_MAXIMIZE = 3; private const int SW_SHOW = 5; private const byte VK_MENU = 0x12; private const uint KEYEVENTF_EXTENDEDKEY = 0x0001; private const uint KEYEVENTF_KEYUP = 0x0002; private const uint WM_CHAR = 0x0102; private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1); private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2); private const uint SWP_NOMOVE = 0x0002; private const uint SWP_NOSIZE = 0x0001; private const int GWL_EXSTYLE = -20; private const int WS_EX_LAYERED = 0x80000; private const uint LWA_ALPHA = 0x02; private static IntPtr FindEditChild(IntPtr h) { IntPtr target = IntPtr.Zero; EnumChildWindows(h, delegate(IntPtr child, IntPtr lParam) { StringBuilder className = new StringBuilder(256); GetClassName(child, className, className.Capacity); if(className.ToString().IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0) { target = child; return false; } return true; }, IntPtr.Zero); return target; } public static void Focus(IntPtr h) { if(IsIconic(h)) ShowWindow(h, SW_RESTORE); ShowWindow(h, SW_SHOW); IntPtr fg = GetForegroundWindow(); if(fg == h) return; uint pid1; uint targetThread = GetWindowThreadProcessId(h, out pid1); uint pid2; uint fgThread = (fg != IntPtr.Zero) ? GetWindowThreadProcessId(fg, out pid2) : 0; bool attached = false; try { if(fgThread != 0 && targetThread != fgThread) { attached = AttachThreadInput(fgThread, targetThread, true); } BringWindowToTop(h); SetForegroundWindow(h); } finally { if(attached) AttachThreadInput(fgThread, targetThread, false); } if(GetForegroundWindow() != h) { keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero); keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero); SetForegroundWindow(h); } } public static void Move(IntPtr h,int x,int y,int w,int ht) { MoveWindow(h,x,y,w,ht,true); } public static void Minimize(IntPtr h) { ShowWindow(h,SW_MINIMIZE); } public static void Maximize(IntPtr h) { ShowWindow(h,SW_MAXIMIZE); } public static void Restore(IntPtr h) { ShowWindow(h,SW_RESTORE); } public static void Close(IntPtr h) { PostMessage(h,0x0010,IntPtr.Zero,IntPtr.Zero); } public static void SetTopmost(IntPtr h, bool topmost) { SetWindowPos(h, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); } public static void SetOpacity(IntPtr h, byte alpha) { int exStyle = GetWindowLong(h, GWL_EXSTYLE); SetWindowLong(h, GWL_EXSTYLE, exStyle | WS_EX_LAYERED); SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA); } public static void SetTitle(IntPtr h, string title) { if(!IsWindow(h)) throw new InvalidOperationException("WINDOW_SET_TITLE_WINDOW_NOT_FOUND"); if(!SetWindowText(h, title)) throw new InvalidOperationException("WINDOW_SET_TITLE_WIN32_ERROR:" + Marshal.GetLastWin32Error()); } public static void SendText(IntPtr h, string text) { if(!IsWindow(h)) throw new InvalidOperationException("WINDOW_SEND_TEXT_WINDOW_NOT_FOUND"); IntPtr target = FindEditChild(h); if(target == IntPtr.Zero) throw new InvalidOperationException("WINDOW_SEND_TEXT_NO_EDIT_CHILD"); foreach(char c in text) { if(c == '\\r') continue; int code = (c == '\\n') ? 13 : (int)c; if(!PostMessage(target, WM_CHAR, new IntPtr(code), IntPtr.Zero)) throw new InvalidOperationException("WINDOW_SEND_TEXT_WIN32_ERROR:" + Marshal.GetLastWin32Error()); System.Threading.Thread.Sleep(2); } } }
-"@`
-
-  private static readonly HELPER_SEND_INPUT = `Add-Type @"
-using System; using System.Runtime.InteropServices;
-public class TextInputHelper {
-  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public int type; public InputUnion U; }
-  [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public KEYBDINPUT ki; }
-  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
-  [DllImport("user32.dll", SetLastError=true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-  private const int INPUT_KEYBOARD = 1;
-  private const uint KEYEVENTF_KEYUP = 0x0002;
-  private const uint KEYEVENTF_UNICODE = 0x0004;
-  public static void SendUnicode(string text) {
-    foreach(char c in text) {
-      INPUT down = new INPUT();
-      down.type = INPUT_KEYBOARD;
-      down.U.ki.wVk = 0;
-      down.U.ki.wScan = c;
-      down.U.ki.dwFlags = KEYEVENTF_UNICODE;
-      INPUT up = new INPUT();
-      up.type = INPUT_KEYBOARD;
-      up.U.ki.wVk = 0;
-      up.U.ki.wScan = c;
-      up.U.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-      INPUT[] inputs = new INPUT[] { down, up };
-      uint sent = SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
-      if(sent != 2) throw new InvalidOperationException("WINDOW_SEND_INPUT_WIN32_ERROR:" + Marshal.GetLastWin32Error());
-      System.Threading.Thread.Sleep(2);
-    }
-  }
-}
+using System; using System.Runtime.InteropServices; using System.Text; public class WindowHelper { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int W, int H, bool repaint); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam); [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeoutMs, out IntPtr result); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd); [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId(); [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags); [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags); [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex); [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong); [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool SetWindowText(IntPtr hWnd, string lpString); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr hWnd, string lpString); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount); [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd); [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; } [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect); [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount); private delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam); private const int SW_RESTORE = 9; private const int SW_MINIMIZE = 6; private const int SW_MAXIMIZE = 3; private const int SW_SHOW = 5; private const byte VK_MENU = 0x12; private const uint KEYEVENTF_EXTENDEDKEY = 0x0001; private const uint KEYEVENTF_KEYUP = 0x0002; private const uint WM_CHAR = 0x0102; private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1); private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2); private const uint SWP_NOMOVE = 0x0002; private const uint SWP_NOSIZE = 0x0001; private const int GWL_EXSTYLE = -20; private const int WS_EX_LAYERED = 0x80000; private const uint LWA_ALPHA = 0x02; private static IntPtr FindEditChild(IntPtr h) { IntPtr target = IntPtr.Zero; EnumChildWindows(h, delegate(IntPtr child, IntPtr lParam) { StringBuilder className = new StringBuilder(256); GetClassName(child, className, className.Capacity); if(className.ToString().IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0) { target = child; return false; } return true; }, IntPtr.Zero); return target; } public static void Focus(IntPtr h) { if(!IsWindow(h)) throw new InvalidOperationException("WINDOW_FOCUS_WINDOW_NOT_FOUND"); bool needsShow = IsIconic(h) || !IsWindowVisible(h); if(IsIconic(h)) ShowWindowAsync(h, SW_RESTORE); if(!IsWindowVisible(h)) ShowWindowAsync(h, SW_SHOW); if(needsShow) System.Threading.Thread.Sleep(50); if(!IsWindowVisible(h)) throw new InvalidOperationException("WINDOW_FOCUS_SHOW_FAILED"); IntPtr fg = GetForegroundWindow(); if(fg == h) return; uint pid; uint fgThread = (fg != IntPtr.Zero) ? GetWindowThreadProcessId(fg, out pid) : 0; uint callerThread = GetCurrentThreadId(); bool attached = false; try { if(fgThread != 0 && callerThread != fgThread) { attached = AttachThreadInput(callerThread, fgThread, true); } BringWindowToTop(h); SetForegroundWindow(h); } finally { if(attached) AttachThreadInput(callerThread, fgThread, false); } if(GetForegroundWindow() != h) { keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero); keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero); SetForegroundWindow(h); } for(int i=0;i<10 && (GetForegroundWindow()!=h || !IsWindowVisible(h));i++) { System.Threading.Thread.Sleep(25); } if(GetForegroundWindow() != h || !IsWindowVisible(h)) throw new InvalidOperationException("WINDOW_FOCUS_VERIFY_FAILED"); } public static void Move(IntPtr h,int x,int y,int w,int ht) { MoveWindow(h,x,y,w,ht,true); } public static void Minimize(IntPtr h) { ShowWindow(h,SW_MINIMIZE); } public static void Maximize(IntPtr h) { ShowWindow(h,SW_MAXIMIZE); } public static void Restore(IntPtr h) { ShowWindow(h,SW_RESTORE); } public static void Close(IntPtr h) { IntPtr result; if(SendMessageTimeout(h,0x0010,IntPtr.Zero,IntPtr.Zero,0x0003,2000,out result)==IntPtr.Zero) throw new InvalidOperationException("WINDOW_CLOSE_TIMEOUT_OR_FAILED:" + Marshal.GetLastWin32Error()); } public static void SetTopmost(IntPtr h, bool topmost) { SetWindowPos(h, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); } public static void SetOpacity(IntPtr h, byte alpha) { int exStyle = GetWindowLong(h, GWL_EXSTYLE); SetWindowLong(h, GWL_EXSTYLE, exStyle | WS_EX_LAYERED); SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA); } public static void SetTitle(IntPtr h, string title) { if(!IsWindow(h)) throw new InvalidOperationException("WINDOW_SET_TITLE_WINDOW_NOT_FOUND"); if(!SetWindowText(h, title)) throw new InvalidOperationException("WINDOW_SET_TITLE_WIN32_ERROR:" + Marshal.GetLastWin32Error()); } public static void SendText(IntPtr h, string text) { if(!IsWindow(h)) throw new InvalidOperationException("WINDOW_SEND_TEXT_WINDOW_NOT_FOUND"); IntPtr target = FindEditChild(h); if(target == IntPtr.Zero) throw new InvalidOperationException("WINDOW_SEND_TEXT_NO_EDIT_CHILD"); foreach(char c in text) { if(c == '\\r') continue; int code = (c == '\\n') ? 13 : (int)c; if(!PostMessage(target, WM_CHAR, new IntPtr(code), IntPtr.Zero)) throw new InvalidOperationException("WINDOW_SEND_TEXT_WIN32_ERROR:" + Marshal.GetLastWin32Error()); System.Threading.Thread.Sleep(2); } } }
 "@`
 
   private static readonly HELPER_EDIT_TEXT_INJECTION = `Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Reflection;
 
 public class EditTextInjectionHelper {
   [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr GetProp(IntPtr hWnd, string lpString);
   [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
   [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr hWnd);
   [DllImport("user32.dll", SetLastError=true)] private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -186,11 +178,9 @@ public class EditTextInjectionHelper {
   [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
 
   public delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
-  private const uint WM_PASTE = 0x0302;
   private const uint WM_CHAR = 0x0102;
   private const uint WM_GETTEXT = 0x000D;
   private const uint WM_GETTEXTLENGTH = 0x000E;
-  private const uint WM_SETTEXT = 0x000C;
 
   private static IntPtr FindEditChild(IntPtr owner) {
     IntPtr target = IntPtr.Zero;
@@ -213,46 +203,71 @@ public class EditTextInjectionHelper {
     return value.ToString();
   }
 
-  private static bool WaitForTextSuffix(IntPtr hWnd, string text) {
+  private static string NormalizeLineEndings(string value) {
+    return value.Replace("\r\n", "\n").Replace("\r", "\n");
+  }
+
+  private static void EnsureOwnedTarget(IntPtr owner, IntPtr target, int expectedPid, long expectedStartedAt, string leasePropertyName, long expectedLeaseId) {
+    if (!IsWindow(owner) || !IsWindow(target) || !IsChild(owner, target)) {
+      throw new InvalidOperationException("WINDOW_SEND_TEXT_CHILD_CHANGED");
+    }
+    uint ownerPid;
+    uint targetPid;
+    GetWindowThreadProcessId(owner, out ownerPid);
+    GetWindowThreadProcessId(target, out targetPid);
+    if (ownerPid == 0 || targetPid != ownerPid || (expectedPid > 0 && ownerPid != expectedPid)) {
+      throw new InvalidOperationException("WINDOW_IDENTITY_MISMATCH");
+    }
+    if (expectedLeaseId > 0 && (String.IsNullOrEmpty(leasePropertyName) || GetProp(owner, leasePropertyName).ToInt64() != expectedLeaseId)) {
+      throw new InvalidOperationException("WINDOW_INCARNATION_MISMATCH");
+    }
+    if (expectedStartedAt > 0) {
+      long actualStartedAt = new DateTimeOffset(System.Diagnostics.Process.GetProcessById((int)ownerPid).StartTime).ToUnixTimeMilliseconds();
+      if (actualStartedAt != expectedStartedAt) throw new InvalidOperationException("WINDOW_TASK_GENERATION_CHANGED");
+    }
+    if (!IsWindow(owner) || !IsWindow(target) || !IsChild(owner, target)) {
+      throw new InvalidOperationException("WINDOW_SEND_TEXT_CHILD_CHANGED");
+    }
+    uint finalOwnerPid;
+    uint finalTargetPid;
+    GetWindowThreadProcessId(owner, out finalOwnerPid);
+    GetWindowThreadProcessId(target, out finalTargetPid);
+    if (finalOwnerPid == 0 || finalTargetPid != finalOwnerPid || (expectedPid > 0 && finalOwnerPid != expectedPid)) {
+      throw new InvalidOperationException("WINDOW_IDENTITY_MISMATCH");
+    }
+    if (expectedLeaseId > 0 && (String.IsNullOrEmpty(leasePropertyName) || GetProp(owner, leasePropertyName).ToInt64() != expectedLeaseId)) {
+      throw new InvalidOperationException("WINDOW_INCARNATION_MISMATCH");
+    }
+  }
+
+  private static bool WaitForTextSuffix(IntPtr owner, IntPtr target, string text, int expectedPid, long expectedStartedAt, string leasePropertyName, long expectedLeaseId) {
     for (int attempt = 0; attempt < 20; attempt++) {
       System.Threading.Thread.Sleep(50);
-      if (ReadWindowText(hWnd).EndsWith(text, StringComparison.Ordinal)) return true;
+      EnsureOwnedTarget(owner, target, expectedPid, expectedStartedAt, leasePropertyName, expectedLeaseId);
+      if (NormalizeLineEndings(ReadWindowText(target)).EndsWith(NormalizeLineEndings(text), StringComparison.Ordinal)) return true;
     }
     return false;
   }
 
-  public static void SendText(IntPtr owner, string text) {
+  public static void SendText(IntPtr owner, string text, int expectedPid, long expectedStartedAt, string leasePropertyName, long expectedLeaseId) {
     if (!IsWindow(owner)) throw new InvalidOperationException("WINDOW_SEND_TEXT_WINDOW_NOT_FOUND");
     IntPtr target = FindEditChild(owner);
     if (target == IntPtr.Zero) throw new InvalidOperationException("WINDOW_SEND_TEXT_NO_EDIT_CHILD");
 
+    EnsureOwnedTarget(owner, target, expectedPid, expectedStartedAt, leasePropertyName, expectedLeaseId);
     SetFocus(target);
     System.Threading.Thread.Sleep(40);
+    EnsureOwnedTarget(owner, target, expectedPid, expectedStartedAt, leasePropertyName, expectedLeaseId);
 
     foreach (char c in text) {
       if (c == '\\r') continue;
+      EnsureOwnedTarget(owner, target, expectedPid, expectedStartedAt, leasePropertyName, expectedLeaseId);
       int code = (c == '\\n') ? 13 : (int)c;
       SendMessage(target, WM_CHAR, new IntPtr(code), new IntPtr(1));
       System.Threading.Thread.Sleep(2);
     }
 
-    if (!WaitForTextSuffix(target, text)) {
-      throw new InvalidOperationException("WINDOW_SEND_TEXT_VERIFY_FAILED");
-    }
-  }
-
-  public static void PasteText(IntPtr owner, string text) {
-    if (!IsWindow(owner)) throw new InvalidOperationException("WINDOW_SEND_TEXT_WINDOW_NOT_FOUND");
-    IntPtr target = FindEditChild(owner);
-    if (target == IntPtr.Zero) throw new InvalidOperationException("WINDOW_SEND_TEXT_NO_EDIT_CHILD");
-
-    SetFocus(target);
-    System.Threading.Thread.Sleep(40);
-    Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-    if (shellType == null) throw new InvalidOperationException("WINDOW_SEND_TEXT_SENDKEYS_UNAVAILABLE");
-    object shell = Activator.CreateInstance(shellType);
-    shell.GetType().InvokeMember("SendKeys", BindingFlags.InvokeMethod, null, shell, new object[] { "^v" });
-    if (!WaitForTextSuffix(target, text)) {
+    if (!WaitForTextSuffix(owner, target, text, expectedPid, expectedStartedAt, leasePropertyName, expectedLeaseId)) {
       throw new InvalidOperationException("WINDOW_SEND_TEXT_VERIFY_FAILED");
     }
   }
@@ -291,15 +306,20 @@ public class WindowEnumerator {
       GetClassName(hWnd, className, className.Capacity);
       RECT rect; GetWindowRect(hWnd, out rect);
       uint pid; GetWindowThreadProcessId(hWnd, out pid);
+      long startedAt = 0;
+      try { startedAt = new DateTimeOffset(System.Diagnostics.Process.GetProcessById((int)pid).StartTime).ToUnixTimeMilliseconds(); } catch {}
+      uint finalPid; GetWindowThreadProcessId(hWnd, out finalPid);
+      if (finalPid != pid) return true;
       bool isMinimized = IsIconic(hWnd);
-      result.Add(string.Format("{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}",
+      result.Add(string.Format("{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}",
         hWnd.ToInt64(),
         title.ToString().Replace("|", " "),
         className.ToString(),
         pid, rect.Left, rect.Top,
         rect.Right - rect.Left,
         rect.Bottom - rect.Top,
-        isMinimized ? 1 : 0));
+        isMinimized ? 1 : 0,
+        startedAt));
       return true;
     }, IntPtr.Zero);
     return string.Join("\\n", result);
@@ -323,6 +343,7 @@ public class WindowEnumerator {
   private executePowerShell<T = string>(
     script: string,
     options: {
+      input?: string
       label: string
       maxBuffer?: number
       parser?: (stdout: string) => T
@@ -333,6 +354,7 @@ public class WindowEnumerator {
       encoding: 'utf8',
       executionPolicyBypass: true,
       killOnTimeout: true,
+      input: options.input,
       label: `window-manager:${options.label}`,
       maxBuffer: options.maxBuffer,
       nonInteractive: false,
@@ -345,14 +367,49 @@ public class WindowEnumerator {
   private executeWindowHelper<T = string>(
     helperCommand: string,
     options: {
+      input?: string
       label: string
       maxBuffer?: number
       parser?: (stdout: string) => T
       timeoutMs?: number
+      exactTarget?: ExactWindowActionIdentity
     }
   ): Promise<T> {
-    const script = `$OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${WindowManager.HELPER_WINDOW_ACTIONS}; ${helperCommand}`
+    const exactTargetGuard = this.buildExactWindowActionGuard(options.exactTarget)
+    const script = `$OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${WindowManager.HELPER_WINDOW_ACTIONS}; ${exactTargetGuard}${helperCommand}`
     return this.executePowerShell(script, options)
+  }
+
+  private buildExactWindowActionGuard(target?: ExactWindowActionIdentity): string {
+    if (!target) return ''
+    if (!validateHwnd(target.hwnd)) throw new Error(`Invalid exact hwnd: ${target.hwnd}`)
+    if (!validatePid(target.ownerPid)) throw new Error(`Invalid exact owner pid: ${target.ownerPid}`)
+    if (!Number.isSafeInteger(target.windowLeaseId) || target.windowLeaseId <= 0) {
+      throw new Error(`Invalid exact windowLeaseId: ${target.windowLeaseId}`)
+    }
+    if (
+      target.ownerProcessStartedAt !== undefined
+      && (!Number.isSafeInteger(target.ownerProcessStartedAt) || target.ownerProcessStartedAt <= 0)
+    ) {
+      throw new Error(`Invalid exact processStartedAt: ${target.ownerProcessStartedAt}`)
+    }
+
+    const exactHwnd = Math.floor(Number(target.hwnd))
+    const exactPid = Math.floor(Number(target.ownerPid))
+    const leasePropertyName = target.windowLeasePropertyName
+      ?? this.win32WindowEnumerator.getWindowLeasePropertyName?.()
+    if (!leasePropertyName) throw new Error('WINDOW_INCARNATION_GUARD_UNAVAILABLE')
+    const leaseGuard = `$actualLease=[WindowHelper]::GetProp($exactTarget, '${escapePowerShellSingleQuotedString(leasePropertyName)}').ToInt64(); if($actualLease -ne [Int64]${target.windowLeaseId}){throw 'WINDOW_INCARNATION_MISMATCH'}; `
+    const generationGuard = target.ownerProcessStartedAt === undefined
+      ? ''
+      : `$ownerProcess=[System.Diagnostics.Process]::GetProcessById([int]$actualPid); $actualStartedAt=([DateTimeOffset]$ownerProcess.StartTime).ToUnixTimeMilliseconds(); if($actualStartedAt -ne [Int64]${target.ownerProcessStartedAt}){throw 'WINDOW_TASK_GENERATION_CHANGED'}; `
+    const titleGuard = target.expectedTitle === undefined
+      ? ''
+      : String.raw`$actualTitle=New-Object System.Text.StringBuilder 1024; [void][WindowHelper]::GetWindowText($exactTarget,$actualTitle,$actualTitle.Capacity); $actualTitleValue=(($actualTitle.ToString() -replace '[\x00-\x1F\x7F]',' ') -replace '\s+',' ').Trim(); if($actualTitleValue -cne '${escapePowerShellSingleQuotedString(target.expectedTitle)}'){throw 'WINDOW_FINGERPRINT_MISMATCH'}; `
+    const classGuard = target.expectedClassName === undefined
+      ? ''
+      : String.raw`$actualClass=New-Object System.Text.StringBuilder 256; [void][WindowHelper]::GetClassName($exactTarget,$actualClass,$actualClass.Capacity); $actualClassValue=(($actualClass.ToString() -replace '[\x00-\x1F\x7F]',' ') -replace '\s+',' ').Trim(); if($actualClassValue -cne '${escapePowerShellSingleQuotedString(target.expectedClassName)}'){throw 'WINDOW_FINGERPRINT_MISMATCH'}; `
+    return `$exactTarget=[IntPtr]${exactHwnd}; if(-not [WindowHelper]::IsWindow($exactTarget)){throw 'WINDOW_ACTION_WINDOW_NOT_FOUND'}; ${leaseGuard}[uint32]$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($exactTarget,[ref]$actualPid); if($actualPid -ne ${exactPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; ${generationGuard}${titleGuard}${classGuard}${leaseGuard}$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($exactTarget,[ref]$actualPid); if($actualPid -ne ${exactPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
   }
 
   private static normalizeFingerprintValue(value: string): string {
@@ -387,6 +444,10 @@ public class WindowEnumerator {
       hashKey,
       createdAt: Date.now()
     }
+  }
+
+  getWindowFingerprintHash(windowInfo: WindowInfo): string {
+    return this.createWindowFingerprint(windowInfo).hashKey
   }
 
   private ensureGroupFingerprints(group: WindowGroup): WindowFingerprint[] {
@@ -514,12 +575,12 @@ public class WindowEnumerator {
     return Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1
   }
 
-  private findOwnedBrowserWindowByHwnd(hwnd: number): BrowserWindow | null {
+  private findOwnedBrowserWindowByHwnd(hwnd: number, allowTitleFallback = true): BrowserWindow | null {
     const cachedTitle = this.windows.get(hwnd)?.title ?? null
     return BrowserWindow.getAllWindows().find((candidate) => {
       if (candidate.isDestroyed()) return false
       if (readNativeWindowHandleValue(candidate.getNativeWindowHandle()) === hwnd) return true
-      return cachedTitle !== null && candidate.getTitle() === cachedTitle
+      return allowTitleFallback && cachedTitle !== null && candidate.getTitle() === cachedTitle
     }) ?? null
   }
 
@@ -819,6 +880,26 @@ public class WindowEnumerator {
   }
 
   async scanWindows(includeSystemWindows = false): Promise<ServiceResult<WindowInfo[]>> {
+    const inventoryScan = this.windowScanInFlight ?? this.scanWindowInventory()
+    if (this.windowScanInFlight === null) {
+      this.windowScanInFlight = inventoryScan
+      const clear = (): void => {
+        if (this.windowScanInFlight === inventoryScan) this.windowScanInFlight = null
+      }
+      void inventoryScan.then(clear, clear)
+    }
+
+    const result = await inventoryScan
+    if (!result.success || !result.data) return result
+    return {
+      ...result,
+      data: includeSystemWindows
+        ? result.data
+        : result.data.filter(window => !window.isSystemWindow)
+    }
+  }
+
+  private async scanWindowInventory(): Promise<ServiceResult<WindowInfo[]>> {
     try {
       let parsedWindows: NativeWindowSnapshot[] | null = null
 
@@ -848,7 +929,7 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
       }
 
       const windows: WindowInfo[] = []
-      this.windows.clear()
+      const nextWindows = new Map<number, WindowInfo>()
 
       // 第一遍：收集唯一 PID
       const uniquePids = new Set<number>()
@@ -856,15 +937,35 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
         uniquePids.add(parsedWindow.pid)
       }
 
-      // 一次性批量获取所有 PID 的进程名
-      const pidNameMap = await this.batchGetProcessNames([...uniquePids])
+      // The native window inventory is fast, but spawning PowerShell only to
+      // re-read unchanged process names makes every warm refresh take seconds.
+      // Reuse the prior lookup result only while the same live HWND is still
+      // owned by the same PID. This includes a truthful PID fallback: retrying
+      // an inaccessible owner on every warm scan would spawn PowerShell on the
+      // refresh critical path without producing any new information.
+      const pidNameMap = new Map<number, string>()
+      for (const parsedWindow of parsedWindows) {
+        if (parsedWindow.processName) {
+          pidNameMap.set(parsedWindow.pid, parsedWindow.processName)
+          continue
+        }
+        const previous = this.windows.get(parsedWindow.hwnd)
+        if (
+          previous?.pid === parsedWindow.pid
+          && Number.isSafeInteger(previous.ownerProcessStartedAt)
+          && Number.isSafeInteger(parsedWindow.ownerProcessStartedAt)
+          && previous.ownerProcessStartedAt === parsedWindow.ownerProcessStartedAt
+        ) {
+          pidNameMap.set(parsedWindow.pid, previous.processName)
+        }
+      }
+      const missingProcessNames = [...uniquePids].filter(pid => !pidNameMap.has(pid))
+      const resolvedProcessNames = await this.batchGetProcessNames(missingProcessNames)
+      for (const [pid, processName] of resolvedProcessNames) pidNameMap.set(pid, processName)
 
       // 第二遍：构建 WindowInfo 对象（含系统窗口标记与过滤）
       for (const pw of parsedWindows) {
         const isSystem = SYSTEM_WINDOW_CLASSNAMES.has(pw.className)
-
-        // 后端默认过滤系统窗口（减少数据传输量）
-        if (!includeSystemWindows && isSystem) continue
 
         const windowInfo: WindowInfo = {
           hwnd: pw.hwnd,
@@ -877,17 +978,53 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
           isMinimized: pw.isMinimized,
           isSystemWindow: isSystem
         }
+        if (Number.isSafeInteger(pw.ownerProcessStartedAt) && Number(pw.ownerProcessStartedAt) > 0) {
+          windowInfo.ownerProcessStartedAt = Number(pw.ownerProcessStartedAt)
+          windowInfo.fingerprintHash = this.getWindowFingerprintHash(windowInfo)
+        }
+        if (Number.isSafeInteger(pw.windowLeaseId) && Number(pw.windowLeaseId) > 0) {
+          windowInfo.windowLeaseId = Number(pw.windowLeaseId)
+        }
 
-        this.windows.set(pw.hwnd, windowInfo)
+        nextWindows.set(pw.hwnd, windowInfo)
         windows.push(windowInfo)
       }
 
-      return { success: true, data: windows }
+      // Identity validation must never observe a half-built or caller-filtered cache.
+      // Keep the authoritative visible-window inventory intact and filter only the response.
+      this.windows = nextWindows
+      return {
+        success: true,
+        data: windows
+      }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Unknown error'
       console.error('Failed to scan windows:', error)
       return { success: false, data: [], error: errorMsg }
     }
+  }
+
+  /**
+   * One-shot native inventory for an explicit recall action.
+   * It intentionally includes hidden titled HWNDs, does not spawn PowerShell,
+   * and never mutates the periodic visible-window cache.
+   */
+  async scanWindowsForExplicitRecall(): Promise<ServiceResult<WindowInfo[]>> {
+    const enumerateTopLevelWindows = this.win32WindowEnumerator.enumerateTopLevelWindows
+    if (process.platform !== 'win32' || !enumerateTopLevelWindows) {
+      return { success: false, data: [], error: 'WIN32_EXPLICIT_RECALL_UNAVAILABLE' }
+    }
+
+    const result = await enumerateTopLevelWindows.call(this.win32WindowEnumerator)
+    if (!result.success || !result.data) {
+      return { success: false, data: [], error: result.error ?? 'WIN32_EXPLICIT_RECALL_FAILED' }
+    }
+
+    const windows = result.data
+      .filter(window => !SYSTEM_WINDOW_CLASSNAMES.has(window.className))
+      .map(window => this.windowInfoFromNativeSnapshot(window))
+
+    return { success: true, data: windows }
   }
 
   private parsePowerShellWindowRows(stdout: string): NativeWindowSnapshot[] {
@@ -898,9 +1035,10 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
       const parts = line.split('|')
       if (parts.length < 9) continue
 
-      const [hwndStr, title, className, pidStr, xStr, yStr, widthStr, heightStr, minimizedStr] = parts
+      const [hwndStr, title, className, pidStr, xStr, yStr, widthStr, heightStr, minimizedStr, startedAtStr] = parts
       const hwnd = parseInt(hwndStr, 10)
       const pid = parseInt(pidStr, 10)
+      const ownerProcessStartedAt = Number(startedAtStr)
 
       if (isNaN(hwnd) || isNaN(pid)) continue
 
@@ -909,6 +1047,9 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
         title: title.trim(),
         className: className.trim(),
         pid,
+        ...(Number.isSafeInteger(ownerProcessStartedAt) && ownerProcessStartedAt > 0
+          ? { ownerProcessStartedAt }
+          : {}),
         x: parseInt(xStr, 10) || 0,
         y: parseInt(yStr, 10) || 0,
         width: parseInt(widthStr, 10) || 0,
@@ -920,23 +1061,212 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     return parsedWindows
   }
 
-  async focusWindow(hwnd: number): Promise<ServiceResult> {
+  async getWindowProcessId(hwnd: number): Promise<ServiceResult<number>> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
+    const getWindowProcessId = this.win32WindowEnumerator.getWindowProcessId
+    if (!getWindowProcessId) {
+      return { success: false, error: 'WINDOW_IDENTITY_VERIFICATION_UNAVAILABLE' }
+    }
+    try {
+      return await getWindowProcessId.call(this.win32WindowEnumerator, Math.floor(Number(hwnd)))
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  private windowInfoFromNativeSnapshot(snapshot: NativeWindowSnapshot): WindowInfo {
+    const windowInfo: WindowInfo = {
+      hwnd: snapshot.hwnd,
+      title: snapshot.title,
+      processName: snapshot.processName ?? `PID:${snapshot.pid}`,
+      pid: snapshot.pid,
+      className: snapshot.className,
+      rect: this.normalizeNativeRect({
+        x: snapshot.x,
+        y: snapshot.y,
+        width: snapshot.width,
+        height: snapshot.height
+      }),
+      isVisible: snapshot.isVisible !== false,
+      isMinimized: snapshot.isMinimized,
+      isSystemWindow: SYSTEM_WINDOW_CLASSNAMES.has(snapshot.className)
+    }
+    if (Number.isSafeInteger(snapshot.ownerProcessStartedAt) && Number(snapshot.ownerProcessStartedAt) > 0) {
+      windowInfo.ownerProcessStartedAt = Number(snapshot.ownerProcessStartedAt)
+      windowInfo.fingerprintHash = this.getWindowFingerprintHash(windowInfo)
+    }
+    if (Number.isSafeInteger(snapshot.windowLeaseId) && Number(snapshot.windowLeaseId) > 0) {
+      windowInfo.windowLeaseId = Number(snapshot.windowLeaseId)
+    }
+    return windowInfo
+  }
+
+  async verifyExactWindowTarget(target: ExactWindowActionIdentity): Promise<ServiceResult<VerifiedExactWindowTarget>> {
+    if (!validateHwnd(target.hwnd) || !validatePid(target.ownerPid)) {
+      return { success: false, error: 'E_STALE:window identity changed' }
+    }
+    if (!target.fingerprintHash) {
+      return { success: false, error: 'E_STALE:window fingerprint unavailable' }
+    }
+    if (!Number.isSafeInteger(target.windowLeaseId) || target.windowLeaseId <= 0) {
+      return { success: false, error: 'E_NOT_READY:window incarnation lease unavailable' }
+    }
+    const windowLeasePropertyName = this.win32WindowEnumerator.getWindowLeasePropertyName?.()
+    if (!windowLeasePropertyName) {
+      return { success: false, error: 'E_NOT_READY:window incarnation guard unavailable' }
+    }
+    const getWindowSnapshot = this.win32WindowEnumerator.getWindowSnapshot
+    if (!getWindowSnapshot) {
+      return { success: false, error: 'E_NOT_READY:live window identity verification unavailable' }
+    }
+
+    let snapshotResult: ServiceResult<NativeWindowSnapshot>
+    try {
+      snapshotResult = await getWindowSnapshot.call(this.win32WindowEnumerator, Math.floor(Number(target.hwnd)))
+    } catch (error) {
+      return { success: false, error: `E_NOT_READY:${error instanceof Error ? error.message : String(error)}` }
+    }
+    if (!snapshotResult.success || !snapshotResult.data) {
+      const reason = snapshotResult.error ?? 'WINDOW_IDENTITY_UNAVAILABLE'
+      const code = /NOT_FOUND|not found/i.test(reason) ? 'E_STALE' : 'E_NOT_READY'
+      return { success: false, error: `${code}:${reason}` }
+    }
+
+    const liveWindow = this.windowInfoFromNativeSnapshot(snapshotResult.data)
+    if (liveWindow.pid !== target.ownerPid || liveWindow.hwnd !== target.hwnd) {
+      return { success: false, error: 'E_STALE:window owner changed' }
+    }
+    if (liveWindow.windowLeaseId !== target.windowLeaseId) {
+      return { success: false, error: 'E_STALE:window incarnation changed' }
+    }
+    const expectedOwnerStartedAt = target.ownerProcessStartedAt
+    if (
+      !Number.isSafeInteger(expectedOwnerStartedAt)
+      || Number(expectedOwnerStartedAt) <= 0
+      || !Number.isSafeInteger(liveWindow.ownerProcessStartedAt)
+      || liveWindow.ownerProcessStartedAt !== Number(expectedOwnerStartedAt)
+    ) {
+      return { success: false, error: 'E_STALE:window owner generation changed' }
+    }
+    if (
+      this.getWindowFingerprintHash(liveWindow) !== target.fingerprintHash
+      || (target.expectedTitle !== undefined && liveWindow.title !== target.expectedTitle)
+      || (target.expectedClassName !== undefined && liveWindow.className !== target.expectedClassName)
+      || (target.expectedProcessName !== undefined && liveWindow.processName !== target.expectedProcessName)
+    ) {
+      return { success: false, error: 'E_STALE:window fingerprint changed' }
+    }
+    if (target.rect && (
+      target.rect.x !== liveWindow.rect.x
+      || target.rect.y !== liveWindow.rect.y
+      || target.rect.width !== liveWindow.rect.width
+      || target.rect.height !== liveWindow.rect.height
+    )) {
+      return { success: false, error: 'E_STALE:window rect changed' }
+    }
+
+    return {
+      success: true,
+      data: {
+        target: {
+          ...target,
+          windowLeasePropertyName,
+          expectedTitle: liveWindow.title,
+          expectedClassName: liveWindow.className,
+          expectedProcessName: liveWindow.processName,
+          rect: this.cloneRect(liveWindow.rect)
+        },
+        window: liveWindow,
+        nativeRect: {
+          x: snapshotResult.data.x,
+          y: snapshotResult.data.y,
+          width: snapshotResult.data.width,
+          height: snapshotResult.data.height
+        }
+      }
+    }
+  }
+
+  async focusWindow(
+    hwnd: number,
+    expectedPid?: number,
+    actionGuard?: () => boolean,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult> {
+    if (!validateHwnd(hwnd)) {
+      return { success: false, error: `Invalid hwnd: ${hwnd}` }
+    }
+    if (expectedPid !== undefined && !validatePid(expectedPid)) {
+      return { success: false, error: `Invalid pid: ${expectedPid}` }
+    }
 
     const safeHwnd = Math.floor(Number(hwnd))
+    const safeExpectedPid = expectedPid === undefined ? undefined : Math.floor(Number(expectedPid))
+    if (actionGuard?.() === false) {
+      return { success: false, error: 'WINDOW_TASK_GENERATION_CHANGED' }
+    }
+    let nativeError: string | undefined
+    const nativeFocus = this.win32WindowEnumerator.focusWindow
+    if (nativeFocus) {
+      try {
+        const expectedIdentity = exactTarget?.expectedTitle !== undefined && exactTarget.expectedClassName !== undefined
+          ? {
+              title: exactTarget.expectedTitle,
+              className: exactTarget.expectedClassName,
+              processName: exactTarget.expectedProcessName,
+              ownerProcessStartedAt: exactTarget.ownerProcessStartedAt,
+              windowLeaseId: exactTarget.windowLeaseId
+            }
+          : undefined
+        const result = actionGuard || expectedIdentity
+          ? await nativeFocus.call(this.win32WindowEnumerator, safeHwnd, safeExpectedPid, actionGuard, expectedIdentity)
+          : safeExpectedPid === undefined
+            ? await nativeFocus.call(this.win32WindowEnumerator, safeHwnd)
+            : await nativeFocus.call(this.win32WindowEnumerator, safeHwnd, safeExpectedPid)
+        if (result.success) return result
+        nativeError = result.error
+        if (actionGuard || exactTarget) return result
+        if (
+          safeExpectedPid !== undefined
+          && (nativeError === 'WINDOW_IDENTITY_MISMATCH' || nativeError === 'WINDOW_FOCUS_WINDOW_NOT_FOUND')
+        ) return result
+      } catch (error) {
+        nativeError = error instanceof Error ? error.message : String(error)
+        if (actionGuard || exactTarget) {
+          return {
+            success: false,
+            error: actionGuard?.() === false ? 'WINDOW_TASK_GENERATION_CHANGED' : nativeError
+          }
+        }
+      }
+    }
+
     try {
-      await this.executeWindowHelper(`[WindowHelper]::Focus([IntPtr]${safeHwnd})`, {
-        label: 'focus-window'
+      const verifyOwnerBefore = safeExpectedPid === undefined
+        ? ''
+        : `[uint32]$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId([IntPtr]${safeHwnd},[ref]$actualPid); if($actualPid -ne ${safeExpectedPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
+      const verifyOwnerAfter = safeExpectedPid === undefined
+        ? ''
+        : `$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId([IntPtr]${safeHwnd},[ref]$actualPid); if($actualPid -ne ${safeExpectedPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
+      await this.executeWindowHelper(`${verifyOwnerBefore}[WindowHelper]::Focus([IntPtr]${safeHwnd}); ${verifyOwnerAfter}`, {
+        label: 'focus-window',
+        exactTarget
       })
       return { success: true }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Unknown error'
       console.warn('focusWindow: primary method failed, trying fallback:', errorMsg)
-      // Fallback: 使用纯 PowerShell 调用（不依赖 C# Add-Type 编译），覆盖 Add-Type 编译失败的场景
+      // Fallback uses a minimal Add-Type surface and still verifies the final foreground HWND.
       try {
-        const fallbackCmd = `Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);' -Name FocusFallback -Namespace Win32; if([Win32.FocusFallback]::IsIconic([IntPtr]${safeHwnd})){[Win32.FocusFallback]::ShowWindow([IntPtr]${safeHwnd},9)}; [Win32.FocusFallback]::SetForegroundWindow([IntPtr]${safeHwnd})`
+        const fallbackOwnerGuard = safeExpectedPid === undefined
+          ? ''
+          : `[uint32]$actualPid=0; [void][Win32.FocusFallback]::GetWindowThreadProcessId($target,[ref]$actualPid); if($actualPid -ne ${safeExpectedPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
+        const fallbackOwnerRecheck = safeExpectedPid === undefined
+          ? ''
+          : `$actualPid=0; [void][Win32.FocusFallback]::GetWindowThreadProcessId($target,[ref]$actualPid); if($actualPid -ne ${safeExpectedPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
+        const fallbackCmd = `Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId); [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd); [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();' -Name FocusFallback -Namespace Win32; $target=[IntPtr]${safeHwnd}; if(-not [Win32.FocusFallback]::IsWindow($target)){throw 'WINDOW_FOCUS_WINDOW_NOT_FOUND'}; ${fallbackOwnerGuard}if([Win32.FocusFallback]::IsIconic($target)){[void][Win32.FocusFallback]::ShowWindowAsync($target,9)}; if(-not [Win32.FocusFallback]::IsWindowVisible($target)){[void][Win32.FocusFallback]::ShowWindowAsync($target,5)}; Start-Sleep -Milliseconds 50; if(-not [Win32.FocusFallback]::IsWindowVisible($target)){throw 'WINDOW_FOCUS_SHOW_FAILED'}; ${fallbackOwnerRecheck}$foreground=[Win32.FocusFallback]::GetForegroundWindow(); [uint32]$foregroundProcessId=0; $foregroundThread=if($foreground -ne [IntPtr]::Zero){[Win32.FocusFallback]::GetWindowThreadProcessId($foreground,[ref]$foregroundProcessId)}else{0}; $callerThread=[Win32.FocusFallback]::GetCurrentThreadId(); $attached=$false; try { if($foregroundThread -ne 0 -and $callerThread -ne $foregroundThread){$attached=[Win32.FocusFallback]::AttachThreadInput($callerThread,$foregroundThread,$true)}; [void][Win32.FocusFallback]::BringWindowToTop($target); [void][Win32.FocusFallback]::SetForegroundWindow($target) } finally { if($attached){[void][Win32.FocusFallback]::AttachThreadInput($callerThread,$foregroundThread,$false)} }; for($attempt=0;$attempt -lt 10 -and ([Win32.FocusFallback]::GetForegroundWindow() -ne $target -or -not [Win32.FocusFallback]::IsWindowVisible($target));$attempt++){Start-Sleep -Milliseconds 25}; if([Win32.FocusFallback]::GetForegroundWindow() -ne $target -or -not [Win32.FocusFallback]::IsWindowVisible($target)){throw 'WINDOW_FOCUS_VERIFY_FAILED'}; ${fallbackOwnerRecheck}`
         await this.executePowerShell(fallbackCmd, {
           label: 'focus-window-fallback'
         })
@@ -944,7 +1274,8 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
       } catch (fallbackError) {
         const fallbackMsg = fallbackError instanceof Error ? fallbackError.message : 'Unknown error'
         console.error('focusWindow: fallback also failed:', fallbackMsg)
-        return { success: false, error: `Primary: ${errorMsg}; Fallback: ${fallbackMsg}` }
+        const nativePrefix = nativeError ? `Native: ${nativeError}; ` : ''
+        return { success: false, error: `${nativePrefix}Primary: ${errorMsg}; Fallback: ${fallbackMsg}` }
       }
     }
   }
@@ -1019,7 +1350,14 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     return { success: true }
   }
 
-  async moveWindow(hwnd: number, x: number, y: number, width: number, height: number): Promise<ServiceResult> {
+  async moveWindow(
+    hwnd: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
@@ -1033,9 +1371,10 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
       const safeY = Math.floor(Number(y))
       const safeWidth = Math.floor(Number(width))
       const safeHeight = Math.floor(Number(height))
+      const finalExactGuard = this.buildExactWindowActionGuard(exactTarget)
       await this.executeWindowHelper(
-        `$hwnd = [IntPtr]${safeHwnd}; if([WindowHelper]::IsIconic($hwnd)){[WindowHelper]::ShowWindow($hwnd,9)}; $ok = [WindowHelper]::SetWindowPos($hwnd,[IntPtr]::Zero,${safeX},${safeY},${safeWidth},${safeHeight},0x0040); if(-not $ok){ throw 'WIN32_SETPOS_FAILED' }`,
-        { label: 'set-window-pos' }
+        `$hwnd = [IntPtr]${safeHwnd}; if([WindowHelper]::IsIconic($hwnd)){[WindowHelper]::ShowWindow($hwnd,9)}; ${finalExactGuard}$ok = [WindowHelper]::SetWindowPos($hwnd,[IntPtr]::Zero,${safeX},${safeY},${safeWidth},${safeHeight},0x0040); if(-not $ok){ throw 'WIN32_SETPOS_FAILED' }`,
+        { label: 'set-window-pos', exactTarget }
       )
       return { success: true }
     } catch (error) {
@@ -1045,14 +1384,15 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }
   }
 
-  async minimizeWindow(hwnd: number): Promise<ServiceResult> {
+  async minimizeWindow(hwnd: number, exactTarget?: ExactWindowActionIdentity): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
 
     try {
       await this.executeWindowHelper(`[WindowHelper]::Minimize([IntPtr]${Math.floor(Number(hwnd))})`, {
-        label: 'minimize-window'
+        label: 'minimize-window',
+        exactTarget
       })
       return { success: true }
     } catch (error) {
@@ -1062,14 +1402,15 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }
   }
 
-  async maximizeWindow(hwnd: number): Promise<ServiceResult> {
+  async maximizeWindow(hwnd: number, exactTarget?: ExactWindowActionIdentity): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
 
     try {
       await this.executeWindowHelper(`[WindowHelper]::Maximize([IntPtr]${Math.floor(Number(hwnd))})`, {
-        label: 'maximize-window'
+        label: 'maximize-window',
+        exactTarget
       })
       return { success: true }
     } catch (error) {
@@ -1079,15 +1420,41 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }
   }
 
-  async closeWindow(hwnd: number): Promise<ServiceResult> {
+  async closeWindow(
+    hwnd: number,
+    expectedPid?: number,
+    expectedProcessStartedAt?: number,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
+    if (expectedPid !== undefined && !validatePid(expectedPid)) {
+      return { success: false, error: `Invalid pid: ${expectedPid}` }
+    }
+    if (expectedProcessStartedAt !== undefined && (!Number.isSafeInteger(expectedProcessStartedAt) || expectedProcessStartedAt <= 0)) {
+      return { success: false, error: `Invalid processStartedAt: ${expectedProcessStartedAt}` }
+    }
 
     try {
-      await this.executeWindowHelper(`[WindowHelper]::Close([IntPtr]${Math.floor(Number(hwnd))})`, {
-        label: 'close-window'
-      })
+      const safeHwnd = Math.floor(Number(hwnd))
+      const ownerGuard = expectedPid === undefined
+        ? ''
+        : `[uint32]$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($target,[ref]$actualPid); if($actualPid -ne ${Math.floor(Number(expectedPid))}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
+      const generationGuard = expectedProcessStartedAt === undefined
+        ? ''
+        : `$ownerProcess=[System.Diagnostics.Process]::GetProcessById([int]$actualPid); $actualStartedAt=([DateTimeOffset]$ownerProcess.StartTime).ToUnixTimeMilliseconds(); if($actualStartedAt -ne [Int64]${expectedProcessStartedAt}){throw 'WINDOW_TASK_GENERATION_CHANGED'}; `
+      const finalOwnerGuard = expectedPid === undefined
+        ? ''
+        : `$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($target,[ref]$actualPid); if($actualPid -ne ${Math.floor(Number(expectedPid))}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
+      const finalExactGuard = this.buildExactWindowActionGuard(exactTarget)
+      await this.executeWindowHelper(
+        `$target=[IntPtr]${safeHwnd}; if(-not [WindowHelper]::IsWindow($target)){throw 'WINDOW_CLOSE_WINDOW_NOT_FOUND'}; ${ownerGuard}${generationGuard}${finalOwnerGuard}${finalExactGuard}[WindowHelper]::Close($target)`,
+        {
+          label: 'close-window',
+          exactTarget
+        }
+      )
       return { success: true }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Unknown error'
@@ -1170,7 +1537,10 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }
 
     const scanResult = await this.scanWindows()
-    const currentWindows = scanResult.data ?? Array.from(this.windows.values())
+    if (!scanResult.success || !scanResult.data) {
+      return this.toApplyResultError('WINDOW_NOT_FOUND', scanResult.error ?? 'WINDOW_SCAN_FAILED')
+    }
+    const currentWindows = scanResult.data
     const currentByHwnd = new Map(currentWindows.map(windowInfo => [windowInfo.hwnd, windowInfo]))
     const failed: ApplyLayoutResult['failed'] = []
     let targets: Array<{ hwnd: number; rect: WindowInfo['rect'] }> = []
@@ -1195,6 +1565,18 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     const windowsToMove = targets
       .map(target => currentByHwnd.get(target.hwnd))
       .filter((windowInfo): windowInfo is WindowInfo => Boolean(windowInfo))
+    const missingTargets = targets.filter(target => !currentByHwnd.has(target.hwnd))
+    if (missingTargets.length > 0) {
+      return {
+        ok: false,
+        applied: [],
+        failed: missingTargets.map(target => ({
+          hwnd: target.hwnd,
+          error: 'WINDOW_NOT_FOUND' as const,
+          message: `Window not found: ${target.hwnd}`
+        }))
+      }
+    }
     const restorePointId = intent.saveRestorePoint === false
       ? undefined
       : this.saveRestorePointFromWindows(windowsToMove, intent.monitorId)
@@ -1202,19 +1584,20 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     const applied: ApplyLayoutResult['applied'] = []
     for (const target of targets) {
       const previous = currentByHwnd.get(target.hwnd)
-      if (!previous) {
-        failed.push({ hwnd: target.hwnd, error: 'WINDOW_NOT_FOUND', message: `Window not found: ${target.hwnd}` })
-        continue
-      }
+      if (!previous) break
 
       if (previous.isMinimized) {
-        await this.restoreWindow(target.hwnd)
+        const restoreResult = await this.restoreWindow(target.hwnd)
+        if (!restoreResult.success) {
+          failed.push({ hwnd: target.hwnd, error: 'MINIMIZED_CANNOT_REPOSITION', message: restoreResult.error })
+          break
+        }
       }
 
       const moveResult = await this.moveWindow(target.hwnd, target.rect.x, target.rect.y, target.rect.width, target.rect.height)
       if (!moveResult.success) {
         failed.push({ hwnd: target.hwnd, error: 'WIN32_SETPOS_FAILED', message: moveResult.error })
-        continue
+        break
       }
 
       applied.push({ hwnd: target.hwnd, prevRect: this.cloneRect(previous.rect), newRect: this.cloneRect(target.rect) })
@@ -1228,16 +1611,27 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }
   }
 
-  async saveSnapshot(name: string, description: string | undefined, hwnds: number[], monitorId?: number): Promise<ServiceResult<WindowLayoutSnapshot>> {
+  async saveSnapshot(
+    name: string,
+    description: string | undefined,
+    targets: readonly ExactWindowActionIdentity[],
+    monitorId?: number
+  ): Promise<ServiceResult<WindowLayoutSnapshot>> {
     const trimmedName = name.trim()
     if (!trimmedName) return { success: false, error: 'SNAPSHOT_NAME_EMPTY' }
+    if (targets.length === 0) return { success: false, error: 'PRESET_REQUIRES_HWNDS' }
 
-    const scanResult = await this.scanWindows()
-    const currentWindows = scanResult.data ?? Array.from(this.windows.values())
-    const requested = new Set(hwnds.filter(validateHwnd))
-    const windowsToSave = currentWindows.filter(windowInfo => requested.has(windowInfo.hwnd))
-    if (windowsToSave.length === 0) {
-      return { success: false, error: 'PRESET_REQUIRES_HWNDS' }
+    const windowsToSave: WindowInfo[] = []
+    const seenHwnds = new Set<number>()
+    for (const target of targets) {
+      const verification = await this.verifyExactWindowTarget(target)
+      if (!verification.success || !verification.data) {
+        return { success: false, error: verification.error ?? 'E_STALE:window identity changed' }
+      }
+      if (!seenHwnds.has(verification.data.window.hwnd)) {
+        seenHwnds.add(verification.data.window.hwnd)
+        windowsToSave.push(verification.data.window)
+      }
     }
 
     const snapshot = this.createSnapshotFromWindows(trimmedName, description, windowsToSave, false, monitorId)
@@ -1288,7 +1682,10 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
 
   private async applySnapshot(snapshot: WindowLayoutSnapshot, saveRestorePoint: boolean): Promise<ApplyLayoutResult> {
     const scanResult = await this.scanWindows()
-    const currentWindows = scanResult.data ?? Array.from(this.windows.values())
+    if (!scanResult.success || !scanResult.data) {
+      return this.toApplyResultError('WINDOW_NOT_FOUND', scanResult.error ?? 'WINDOW_SCAN_FAILED')
+    }
+    const currentWindows = scanResult.data
     const targets = this.resolveSnapshotTargets(snapshot, currentWindows)
     if (targets.length === 0) {
       return this.toApplyResultError('SNAPSHOT_MEMBERS_ALL_GONE', `Snapshot has no live members: ${snapshot.id}`)
@@ -1322,10 +1719,10 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
 
   async saveLayout(name: string, description?: string): Promise<WindowLayout> {
     const scanResult = await this.scanWindows()
-    if (!scanResult.success) {
-      console.error('saveLayout: scanWindows failed:', scanResult.error)
+    if (!scanResult.success || !scanResult.data) {
+      throw new Error(scanResult.error ?? 'WINDOW_SCAN_FAILED')
     }
-    const currentWindows = scanResult.data ?? []
+    const currentWindows = scanResult.data
     const groups = Array.from(this.groups.values())
 
     // Build layout groups: include explicit groups + an "ungrouped" group for all other windows
@@ -1382,7 +1779,10 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     if (!layout) return { success: false, error: `Layout not found: ${layoutId}` }
 
     const scanResult = await this.scanWindows()
-    const currentWindows = scanResult.data ?? []
+    if (!scanResult.success || !scanResult.data) {
+      return { success: false, error: scanResult.error ?? 'WINDOW_SCAN_FAILED' }
+    }
+    const currentWindows = scanResult.data
 
     // Track already-matched windows so each real window is used at most once
     const matchedHwnds = new Set<number>()
@@ -1413,13 +1813,14 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
         // Threshold: at least processName must match (score >= 40)
         if (bestMatch && bestScore >= 40) {
           matchedHwnds.add(bestMatch.hwnd)
-          await this.moveWindow(
+          const moveResult = await this.moveWindow(
             bestMatch.hwnd,
             savedWindow.rect.x,
             savedWindow.rect.y,
             savedWindow.rect.width,
             savedWindow.rect.height
           )
+          if (!moveResult.success) return moveResult
         }
       }
     }
@@ -1439,14 +1840,15 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     return true
   }
 
-  async restoreWindow(hwnd: number): Promise<ServiceResult> {
+  async restoreWindow(hwnd: number, exactTarget?: ExactWindowActionIdentity): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
 
     try {
       await this.executeWindowHelper(`[WindowHelper]::Restore([IntPtr]${Math.floor(Number(hwnd))})`, {
-        label: 'restore-window'
+        label: 'restore-window',
+        exactTarget
       })
       return { success: true }
     } catch (error) {
@@ -1456,7 +1858,11 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }
   }
 
-  async setWindowTopmost(hwnd: number, topmost: boolean): Promise<ServiceResult> {
+  async setWindowTopmost(
+    hwnd: number,
+    topmost: boolean,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
@@ -1464,7 +1870,7 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     try {
       await this.executeWindowHelper(
         `[WindowHelper]::SetTopmost([IntPtr]${Math.floor(Number(hwnd))}, $${topmost ? 'true' : 'false'})`,
-        { label: 'set-window-topmost' }
+        { label: 'set-window-topmost', exactTarget }
       )
       return { success: true }
     } catch (error) {
@@ -1474,7 +1880,11 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }
   }
 
-  async setWindowOpacity(hwnd: number, opacity: number): Promise<ServiceResult> {
+  async setWindowOpacity(
+    hwnd: number,
+    opacity: number,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
@@ -1482,9 +1892,11 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     const alpha = Math.max(0, Math.min(255, Math.round((opacity / 100) * 255)))
 
     try {
+      const safeHwnd = Math.floor(Number(hwnd))
+      const finalExactGuard = this.buildExactWindowActionGuard(exactTarget)
       await this.executeWindowHelper(
-        `[WindowHelper]::SetOpacity([IntPtr]${Math.floor(Number(hwnd))}, ${alpha})`,
-        { label: 'set-window-opacity' }
+        `$hwnd=[IntPtr]${safeHwnd}; $exStyle=[WindowHelper]::GetWindowLong($hwnd,-20); [void][WindowHelper]::SetWindowLong($hwnd,-20,($exStyle -bor 0x00080000)); ${finalExactGuard}$ok=[WindowHelper]::SetLayeredWindowAttributes($hwnd,0,[byte]${alpha},2); if(-not $ok){throw 'WIN32_SET_OPACITY_FAILED'}`,
+        { label: 'set-window-opacity', exactTarget }
       )
       return { success: true }
     } catch (error) {
@@ -1505,12 +1917,20 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     }))
   }
 
-  toggleFavorite(hwnd: number): ServiceResult<WindowFavoriteToggleResult> {
+  async toggleFavorite(
+    hwnd: number,
+    exactTarget?: ExactWindowActionIdentity,
+    actionGuard?: () => boolean
+  ): Promise<ServiceResult<WindowFavoriteToggleResult>> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
 
-    const windowInfo = this.windows.get(hwnd)
+    const verification = exactTarget ? await this.verifyExactWindowTarget(exactTarget) : null
+    if (verification && (!verification.success || !verification.data)) {
+      return { success: false, error: verification.error ?? 'E_STALE:window identity changed' }
+    }
+    const windowInfo = verification?.data?.window ?? this.windows.get(hwnd)
     if (!windowInfo) {
       return { success: false, error: `Window not found: ${hwnd}` }
     }
@@ -1518,6 +1938,9 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     const fingerprint = this.createWindowFingerprint(windowInfo)
     const existing = this.favorites.get(fingerprint.hashKey)
     const now = Date.now()
+    if (actionGuard?.() === false) {
+      return { success: false, error: 'WINDOW_TASK_GENERATION_CHANGED' }
+    }
     if (existing) {
       const updated = {
         ...existing,
@@ -1549,30 +1972,72 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
     return { success: true, data: { favorite: true, record } }
   }
 
-  async screenshotWindow(hwnd: number): Promise<ServiceResult<WindowScreenshotResult>> {
+  async screenshotWindow(
+    hwnd: number,
+    exactTarget?: ExactWindowActionIdentity,
+    actionGuard?: () => boolean
+  ): Promise<ServiceResult<WindowScreenshotResult>> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
 
-    const windowInfo = this.windows.get(hwnd)
+    const verification = exactTarget ? await this.verifyExactWindowTarget(exactTarget) : null
+    if (verification && (!verification.success || !verification.data)) {
+      return { success: false, error: verification.error ?? 'E_STALE:window identity changed' }
+    }
+    const verifiedTarget = verification?.data?.target
+    const windowInfo = verification?.data?.window ?? this.windows.get(hwnd)
     if (!windowInfo) {
       return { success: false, error: `Window not found: ${hwnd}` }
     }
     if (windowInfo.rect.width <= 0 || windowInfo.rect.height <= 0) {
       return { success: false, error: 'Window has no capturable area' }
     }
+    const captureRect = verification?.data?.nativeRect ?? windowInfo.rect
 
     const createdAt = Date.now()
     const screenshotDirectory = join(app.getPath('userData'), 'window-screenshots')
     const screenshotPath = join(screenshotDirectory, `window-${Math.floor(hwnd)}-${createdAt}.png`)
 
-    const ownedBrowserWindow = this.findOwnedBrowserWindowByHwnd(hwnd)
+    const removeStaleOutput = async (): Promise<ServiceResult<WindowScreenshotResult>> => {
+      try {
+        await this.removeScreenshotFile(screenshotPath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+          try {
+            await writeFile(screenshotPath, Buffer.alloc(0))
+            await this.removeScreenshotFile(screenshotPath)
+          } catch (cleanupError) {
+            return {
+              success: false,
+              error: `E_PRIVACY_CLEANUP_FAILED:${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`
+            }
+          }
+        }
+      }
+      return { success: false, error: 'E_STALE:window fingerprint changed after screenshot' }
+    }
+    const verifyCapturedIdentity = async (): Promise<ServiceResult<WindowScreenshotResult> | null> => {
+      if (!verifiedTarget) return null
+      try {
+        if (actionGuard?.() === false) return removeStaleOutput()
+        const afterCapture = await this.verifyExactWindowTarget(verifiedTarget)
+        return afterCapture.success ? null : removeStaleOutput()
+      } catch {
+        return removeStaleOutput()
+      }
+    }
+
+    const ownedBrowserWindow = this.findOwnedBrowserWindowByHwnd(hwnd, exactTarget === undefined)
     if (ownedBrowserWindow) {
       try {
+        if (actionGuard?.() === false) return { success: false, error: 'WINDOW_TASK_GENERATION_CHANGED' }
         await mkdir(screenshotDirectory, { recursive: true })
         const image = await ownedBrowserWindow.webContents.capturePage()
         if (!image.isEmpty()) {
           await writeFile(screenshotPath, image.toPNG())
+          const staleResult = await verifyCapturedIdentity()
+          if (staleResult) return staleResult
           const imageSize = image.getSize()
           return {
             success: true,
@@ -1588,48 +2053,70 @@ ${WindowManager.HELPER_WINDOW_ENUMERATOR}
           }
         }
       } catch (error) {
+        if (verifiedTarget) {
+          const cleanupResult = await removeStaleOutput()
+          if (cleanupResult.error?.startsWith('E_PRIVACY_CLEANUP_FAILED:')) return cleanupResult
+        }
         console.warn('electron BrowserWindow screenshot fallback failed:', error instanceof Error ? error.message : 'Unknown error')
       }
     }
 
     try {
       await mkdir(screenshotDirectory, { recursive: true })
-      const script = `Add-Type -AssemblyName System.Drawing
-$bitmap = New-Object System.Drawing.Bitmap(${Math.floor(windowInfo.rect.width)}, ${Math.floor(windowInfo.rect.height)})
+      const exactRectGuard = verifiedTarget
+        ? `$captureRect=New-Object 'WindowHelper+RECT'; if(-not [WindowHelper]::GetWindowRect($exactTarget,[ref]$captureRect)){throw 'WINDOW_CAPTURE_RECT_UNAVAILABLE'}; if($captureRect.Left -ne ${Math.floor(captureRect.x)} -or $captureRect.Top -ne ${Math.floor(captureRect.y)} -or ($captureRect.Right-$captureRect.Left) -ne ${Math.floor(captureRect.width)} -or ($captureRect.Bottom-$captureRect.Top) -ne ${Math.floor(captureRect.height)}){throw 'WINDOW_CAPTURE_RECT_CHANGED'}; `
+        : ''
+      const script = `${exactRectGuard}Add-Type -AssemblyName System.Drawing
+$bitmap = New-Object System.Drawing.Bitmap(${Math.floor(captureRect.width)}, ${Math.floor(captureRect.height)})
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
 try {
-  $graphics.CopyFromScreen(${Math.floor(windowInfo.rect.x)}, ${Math.floor(windowInfo.rect.y)}, 0, 0, $bitmap.Size)
+  $graphics.CopyFromScreen(${Math.floor(captureRect.x)}, ${Math.floor(captureRect.y)}, 0, 0, $bitmap.Size)
   $bitmap.Save('${escapePowerShellSingleQuotedString(screenshotPath)}', [System.Drawing.Imaging.ImageFormat]::Png)
 } finally {
   $graphics.Dispose()
   $bitmap.Dispose()
 }`
-      await this.executePowerShell(script, { label: 'screenshot-window', timeoutMs: 10000 })
+      await this.executeWindowHelper(script, { label: 'screenshot-window', timeoutMs: 10000, exactTarget: verifiedTarget })
+      const staleResult = await verifyCapturedIdentity()
+      if (staleResult) return staleResult
       return {
         success: true,
         data: {
           hwnd,
           path: screenshotPath,
           directory: screenshotDirectory,
-          width: windowInfo.rect.width,
-          height: windowInfo.rect.height,
+          width: captureRect.width,
+          height: captureRect.height,
           createdAt,
           source: 'win32-copy-from-screen'
         }
       }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Unknown error'
+      if (verifiedTarget) {
+        const cleanupResult = await removeStaleOutput()
+        if (cleanupResult.error?.startsWith('E_PRIVACY_CLEANUP_FAILED:')) return cleanupResult
+      }
       console.error('screenshotWindow failed:', errorMsg)
       return { success: false, error: errorMsg }
     }
   }
 
-  async openWorkingDirectory(hwnd: number): Promise<ServiceResult<WindowOpenDirectoryResult>> {
+  async openWorkingDirectory(
+    hwnd: number,
+    exactTarget?: ExactWindowActionIdentity,
+    actionGuard?: () => boolean
+  ): Promise<ServiceResult<WindowOpenDirectoryResult>> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
 
-    const windowInfo = this.windows.get(hwnd)
+    const verification = exactTarget ? await this.verifyExactWindowTarget(exactTarget) : null
+    if (verification && (!verification.success || !verification.data)) {
+      return { success: false, error: verification.error ?? 'E_STALE:window identity changed' }
+    }
+    const verifiedTarget = verification?.data?.target
+    const windowInfo = verification?.data?.window ?? this.windows.get(hwnd)
     if (!windowInfo) {
       return { success: false, error: `Window not found: ${hwnd}` }
     }
@@ -1638,11 +2125,21 @@ try {
     }
 
     try {
-      const executablePath = await this.executePowerShell(
-        `$process = Get-CimInstance Win32_Process -Filter "ProcessId = ${Math.floor(windowInfo.pid)}"; if(-not $process -or -not $process.ExecutablePath){ throw 'PROCESS_EXECUTABLE_PATH_UNAVAILABLE' }; $process.ExecutablePath`,
-        { label: 'resolve-window-process-directory', timeoutMs: 10000 }
-      )
+      const executablePath = verifiedTarget
+        ? await this.executeWindowHelper(
+            `if(-not $ownerProcess.MainModule -or -not $ownerProcess.MainModule.FileName){throw 'PROCESS_EXECUTABLE_PATH_UNAVAILABLE'}; $ownerProcess.MainModule.FileName`,
+            { label: 'resolve-window-process-directory', timeoutMs: 10000, exactTarget: verifiedTarget }
+          )
+        : await this.executePowerShell(
+            `$process = Get-CimInstance Win32_Process -Filter "ProcessId = ${Math.floor(windowInfo.pid)}"; if(-not $process -or -not $process.ExecutablePath){ throw 'PROCESS_EXECUTABLE_PATH_UNAVAILABLE' }; $process.ExecutablePath`,
+            { label: 'resolve-window-process-directory', timeoutMs: 10000 }
+          )
       const directory = dirname(executablePath.trim())
+      if (verifiedTarget) {
+        const beforeOpen = await this.verifyExactWindowTarget(verifiedTarget)
+        if (!beforeOpen.success) return { success: false, error: beforeOpen.error ?? 'E_STALE:window identity changed' }
+      }
+      if (actionGuard?.() === false) return { success: false, error: 'WINDOW_TASK_GENERATION_CHANGED' }
       const openError = await shell.openPath(directory)
       if (openError) {
         return { success: false, error: openError }
@@ -1663,7 +2160,11 @@ try {
     }
   }
 
-  async setWindowTitle(hwnd: number, title: string): Promise<ServiceResult> {
+  async setWindowTitle(
+    hwnd: number,
+    title: string,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
     }
@@ -1676,12 +2177,8 @@ try {
     try {
       await this.executeWindowHelper(
         `[WindowHelper]::SetTitle([IntPtr]${Math.floor(Number(hwnd))}, '${escapePowerShellSingleQuotedString(normalizedTitle)}')`,
-        { label: 'set-window-title' }
+        { label: 'set-window-title', exactTarget }
       )
-      const existing = this.windows.get(hwnd)
-      if (existing) {
-        this.windows.set(hwnd, { ...existing, title: normalizedTitle })
-      }
       return { success: true }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Unknown error'
@@ -1690,9 +2187,22 @@ try {
     }
   }
 
-  async sendKeysToWindow(hwnd: number, keys: string): Promise<ServiceResult> {
+  async sendKeysToWindow(
+    hwnd: number,
+    keys: string,
+    expectedPid?: number,
+    _actionGuard?: () => boolean,
+    expectedProcessStartedAt?: number,
+    _exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
+    }
+    if (expectedPid !== undefined && !validatePid(expectedPid)) {
+      return { success: false, error: `Invalid pid: ${expectedPid}` }
+    }
+    if (expectedProcessStartedAt !== undefined && (!Number.isSafeInteger(expectedProcessStartedAt) || expectedProcessStartedAt <= 0)) {
+      return { success: false, error: `Invalid processStartedAt: ${expectedProcessStartedAt}` }
     }
 
     // Only allow specific safe key combos
@@ -1701,30 +2211,38 @@ try {
       return { success: false, error: `Key combination '${keys}' is not allowed. Allowed: ${allowedKeys.join(', ')}` }
     }
 
-    try {
-      // Use PowerShell SendKeys via WScript.Shell
-      const escapedKeys = keys
-        .replace('Ctrl+C', '^c')
-        .replace('Ctrl+D', '^d')
-        .replace('Ctrl+Z', '^z')
-        .replace('Enter', '{ENTER}')
-        .replace('Escape', '{ESC}')
-
-      await this.executeWindowHelper(
-        `[WindowHelper]::Focus([IntPtr]${Math.floor(Number(hwnd))}); Start-Sleep -Milliseconds 200; $wshell = New-Object -ComObject wscript.shell; $wshell.SendKeys('${escapedKeys}')`,
-        { label: 'send-keys-to-window' }
-      )
-      return { success: true }
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : 'Unknown error'
-      console.error('sendKeysToWindow failed:', errorMsg)
-      return { success: false, error: errorMsg }
-    }
+    return { success: false, error: 'E_NOT_READY: exact HWND-bound safe-key injection is unavailable' }
   }
 
-  async sendTextToWindow(hwnd: number, text: string): Promise<ServiceResult<{ characters: number; mode: WindowTextInjectionMode }>> {
+  async sendTextToWindow(
+    hwnd: number,
+    text: string,
+    expectedPid?: number,
+    actionGuard?: () => boolean,
+    expectedProcessStartedAt?: number,
+    exactTarget?: ExactWindowActionIdentity
+  ): Promise<ServiceResult<{ characters: number; mode: WindowTextInjectionMode }>> {
     if (!validateHwnd(hwnd)) {
       return { success: false, error: `Invalid hwnd: ${hwnd}` }
+    }
+    if (expectedPid !== undefined && !validatePid(expectedPid)) {
+      return { success: false, error: `Invalid pid: ${expectedPid}` }
+    }
+    if (expectedProcessStartedAt !== undefined && (!Number.isSafeInteger(expectedProcessStartedAt) || expectedProcessStartedAt <= 0)) {
+      return { success: false, error: `Invalid processStartedAt: ${expectedProcessStartedAt}` }
+    }
+    if (
+      exactTarget
+      && (
+        exactTarget.hwnd !== hwnd
+        || (expectedPid !== undefined && exactTarget.ownerPid !== expectedPid)
+        || (
+          expectedProcessStartedAt !== undefined
+          && exactTarget.ownerProcessStartedAt !== expectedProcessStartedAt
+        )
+      )
+    ) {
+      return { success: false, error: 'E_VALIDATION:exact text target does not match the requested owner generation' }
     }
 
     const normalizedText = text.normalize('NFC')
@@ -1733,15 +2251,62 @@ try {
     }
 
     const safeHwnd = Math.floor(Number(hwnd))
+    const safeExpectedPid = expectedPid === undefined ? undefined : Math.floor(Number(expectedPid))
+    const immediateMutationGuard = exactTarget
+      ? this.buildExactWindowActionGuard(exactTarget)
+      : safeExpectedPid === undefined
+        ? ''
+        : `$target=[IntPtr]${safeHwnd}; if(-not [WindowHelper]::IsWindow($target)){throw 'WINDOW_ACTION_WINDOW_NOT_FOUND'}; [uint32]$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($target,[ref]$actualPid); if($actualPid -ne ${safeExpectedPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; ${expectedProcessStartedAt === undefined ? '' : `$ownerProcess=[System.Diagnostics.Process]::GetProcessById([int]$actualPid); $actualStartedAt=([DateTimeOffset]$ownerProcess.StartTime).ToUnixTimeMilliseconds(); if($actualStartedAt -ne [Int64]${expectedProcessStartedAt}){throw 'WINDOW_TASK_GENERATION_CHANGED'}; `}$actualPid=0; [void][WindowHelper]::GetWindowThreadProcessId($target,[ref]$actualPid); if($actualPid -ne ${safeExpectedPid}){throw 'WINDOW_IDENTITY_MISMATCH'}; `
+    const generationChanged = (): { success: false; error: string } | null => actionGuard?.() === false
+      ? { success: false, error: 'WINDOW_TASK_GENERATION_CHANGED' }
+      : null
+    const identityFailure = (message: string): string | null => {
+      if (exactTarget === undefined && safeExpectedPid === undefined) return null
+      return [
+        'WINDOW_ACTION_WINDOW_NOT_FOUND',
+        'WINDOW_FINGERPRINT_MISMATCH',
+        'WINDOW_IDENTITY_MISMATCH',
+        'WINDOW_TASK_GENERATION_CHANGED',
+        'WINDOW_INCARNATION_MISMATCH',
+        'E_STALE'
+      ].find(code => message.includes(code)) ?? null
+    }
+    const textInjectionFailure = (message: string): string => [
+      'WINDOW_SEND_TEXT_WINDOW_NOT_FOUND',
+      'WINDOW_SEND_TEXT_NO_EDIT_CHILD',
+      'WINDOW_SEND_TEXT_CHILD_CHANGED',
+      'WINDOW_SEND_TEXT_VERIFY_FAILED',
+      'WINDOW_IDENTITY_MISMATCH',
+      'WINDOW_TASK_GENERATION_CHANGED'
+    ].find(code => message.includes(code)) ?? 'E_WINDOW_TEXT_INJECTION_FAILED'
+
+    const initialGenerationFailure = generationChanged()
+    if (initialGenerationFailure) return initialGenerationFailure
     let electronDomMessage = ''
-    const ownedBrowserWindow = this.findOwnedBrowserWindowByHwnd(safeHwnd)
+    const ownedBrowserWindow = this.findOwnedBrowserWindowByHwnd(safeHwnd, exactTarget === undefined)
     if (ownedBrowserWindow) {
       try {
+        const beforeFocusFailure = generationChanged()
+        if (beforeFocusFailure) return beforeFocusFailure
+        if (exactTarget) {
+          const liveTarget = await this.verifyExactWindowTarget(exactTarget)
+          if (!liveTarget.success) {
+            return { success: false, error: liveTarget.error ?? 'E_STALE:window identity changed before DOM focus' }
+          }
+        }
         ownedBrowserWindow.show()
         ownedBrowserWindow.focus()
         ownedBrowserWindow.webContents.focus()
+        const beforeDomMutationFailure = generationChanged()
+        if (beforeDomMutationFailure) return beforeDomMutationFailure
+        if (exactTarget) {
+          const liveTarget = await this.verifyExactWindowTarget(exactTarget)
+          if (!liveTarget.success) {
+            return { success: false, error: liveTarget.error ?? 'E_STALE:window identity changed before DOM injection' }
+          }
+        }
         const injected = await ownedBrowserWindow.webContents.executeJavaScript(`
-(() => {
+(async () => {
   const text = ${JSON.stringify(normalizedText)};
   const isTextControl = (element) => element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement;
   const candidate = isTextControl(document.activeElement)
@@ -1753,15 +2318,27 @@ try {
   const start = typeof candidate.selectionStart === 'number' ? candidate.selectionStart : value.length;
   const end = typeof candidate.selectionEnd === 'number' ? candidate.selectionEnd : value.length;
   const nextValue = value.slice(0, start) + text + value.slice(end);
-  candidate.value = nextValue;
+  const prototype = candidate instanceof HTMLTextAreaElement
+    ? HTMLTextAreaElement.prototype
+    : HTMLInputElement.prototype;
+  const valueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+  if (typeof valueSetter !== 'function') return false;
+  valueSetter.call(candidate, nextValue);
   const cursor = start + text.length;
   candidate.selectionStart = cursor;
   candidate.selectionEnd = cursor;
   candidate.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
   candidate.dispatchEvent(new Event('change', { bubbles: true }));
+  await new Promise(resolve => requestAnimationFrame(() => resolve()));
   return candidate.value === nextValue && candidate.value.includes(text);
 })()
         `.trim(), true)
+        if (exactTarget) {
+          const liveTarget = await this.verifyExactWindowTarget(exactTarget)
+          if (!liveTarget.success) {
+            return { success: false, error: liveTarget.error ?? 'E_STALE:window identity changed during DOM injection' }
+          }
+        }
         if (injected === true) {
           return {
             success: true,
@@ -1773,58 +2350,37 @@ try {
         }
         electronDomMessage = 'E_ELECTRON_DOM_TARGET_NOT_EDITABLE'
       } catch (electronDomError) {
-        electronDomMessage = electronDomError instanceof Error ? electronDomError.message : 'Electron DOM injection failed'
+        const message = electronDomError instanceof Error ? electronDomError.message : 'Electron DOM injection failed'
+        const identityError = identityFailure(message)
+        if (identityError) return { success: false, error: identityError }
+        electronDomMessage = 'E_ELECTRON_DOM_INJECTION_FAILED'
       }
-    }
-
-    let clipboardPasteMessage = ''
-    try {
-      const escapedText = escapePowerShellSingleQuotedString(normalizedText)
-      const previousClipboardText = clipboard.readText()
-      clipboard.writeText(normalizedText)
-      try {
-        const pasteScript = [
-          '$OutputEncoding = [System.Text.Encoding]::UTF8',
-          '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-          WindowManager.HELPER_WINDOW_ACTIONS,
-          WindowManager.HELPER_EDIT_TEXT_INJECTION,
-          `[WindowHelper]::Focus([IntPtr]${safeHwnd})`,
-          'Start-Sleep -Milliseconds 200',
-          `[EditTextInjectionHelper]::PasteText([IntPtr]${safeHwnd}, '${escapedText}')`
-        ].join('; ')
-        await this.executePowerShell(pasteScript, {
-          label: 'send-text-to-window-clipboard-paste',
-          timeoutMs: Math.max(15000, normalizedText.length * 20)
-        })
-      } finally {
-        clipboard.writeText(previousClipboardText)
-      }
-      return {
-        success: true,
-        data: {
-          characters: Array.from(normalizedText).length,
-          mode: 'clipboard-paste'
-        }
-      }
-    } catch (clipboardPasteError) {
-      clipboardPasteMessage = clipboardPasteError instanceof Error ? clipboardPasteError.message : 'Clipboard paste failed'
     }
 
     let wmCharMessage = ''
     try {
-      const escapedText = escapePowerShellSingleQuotedString(normalizedText)
+      const beforeWmCharMutationFailure = generationChanged()
+      if (beforeWmCharMutationFailure) return beforeWmCharMutationFailure
+      const helperExpectedPid = safeExpectedPid ?? exactTarget?.ownerPid ?? 0
+      const helperExpectedStartedAt = expectedProcessStartedAt ?? exactTarget?.ownerProcessStartedAt ?? 0
+      const helperLeasePropertyName = exactTarget?.windowLeasePropertyName
+        ?? (exactTarget ? this.win32WindowEnumerator.getWindowLeasePropertyName?.() : undefined)
+        ?? ''
+      const helperLeaseId = exactTarget?.windowLeaseId ?? 0
       const editControlScript = [
-        '$OutputEncoding = [System.Text.Encoding]::UTF8',
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-        WindowManager.HELPER_WINDOW_ACTIONS,
         WindowManager.HELPER_EDIT_TEXT_INJECTION,
+        '$inputText=[Console]::In.ReadToEnd()',
+        immediateMutationGuard,
         `[WindowHelper]::Focus([IntPtr]${safeHwnd})`,
         'Start-Sleep -Milliseconds 120',
-        `[EditTextInjectionHelper]::SendText([IntPtr]${safeHwnd}, '${escapedText}')`
+        immediateMutationGuard,
+        `[EditTextInjectionHelper]::SendText([IntPtr]${safeHwnd}, $inputText, ${helperExpectedPid}, [Int64]${helperExpectedStartedAt}, '${escapePowerShellSingleQuotedString(helperLeasePropertyName)}', [Int64]${helperLeaseId})`
       ].join('; ')
-      await this.executePowerShell(editControlScript, {
+      await this.executeWindowHelper(editControlScript, {
+        input: normalizedText,
         label: 'send-text-to-window-wm-char',
-        timeoutMs: Math.max(15000, normalizedText.length * 20)
+        timeoutMs: Math.max(15000, normalizedText.length * 20),
+        exactTarget
       })
       return {
         success: true,
@@ -1834,38 +2390,14 @@ try {
         }
       }
     } catch (wmCharError) {
-      wmCharMessage = wmCharError instanceof Error ? wmCharError.message : 'WM_CHAR failed'
+      const message = wmCharError instanceof Error ? wmCharError.message : 'WM_CHAR failed'
+      const identityError = identityFailure(message)
+      if (identityError) return { success: false, error: identityError }
+      wmCharMessage = textInjectionFailure(message)
     }
 
-    let sendInputMessage = ''
-    try {
-      const escapedText = escapePowerShellSingleQuotedString(normalizedText)
-      const sendInputScript = [
-        '$OutputEncoding = [System.Text.Encoding]::UTF8',
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-        WindowManager.HELPER_WINDOW_ACTIONS,
-        WindowManager.HELPER_SEND_INPUT,
-        `[WindowHelper]::Focus([IntPtr]${safeHwnd})`,
-        'Start-Sleep -Milliseconds 120',
-        `[TextInputHelper]::SendUnicode('${escapedText}')`
-      ].join('; ')
-      await this.executePowerShell(sendInputScript, {
-        label: 'send-text-to-window',
-        timeoutMs: Math.max(15000, normalizedText.length * 20)
-      })
-      return {
-        success: true,
-        data: {
-          characters: Array.from(normalizedText).length,
-          mode: 'sendinput'
-        }
-      }
-    } catch (sendInputError) {
-      sendInputMessage = sendInputError instanceof Error ? sendInputError.message : 'SendInput failed'
-    }
-
-    console.error('sendTextToWindow failed:', `${electronDomMessage}; ${clipboardPasteMessage}; ${wmCharMessage}; ${sendInputMessage}`)
-    return { success: false, error: `ElectronDOM: ${electronDomMessage || 'not an owned BrowserWindow'}; ClipboardPaste: ${clipboardPasteMessage}; WM_CHAR: ${wmCharMessage}; SendInput: ${sendInputMessage}` }
+    console.error('sendTextToWindow failed:', wmCharMessage || electronDomMessage || 'E_WINDOW_TEXT_INJECTION_FAILED')
+    return { success: false, error: wmCharMessage || electronDomMessage || 'E_WINDOW_TEXT_INJECTION_FAILED' }
   }
 
   /** Tile all specified windows equally across the primary screen */
@@ -2027,7 +2559,7 @@ try {
 
     try {
       const stdout = await this.executePowerShell(
-        `$OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process -Id ${validPids.join(',')} -ErrorAction SilentlyContinue | Select-Object Id,ProcessName | ConvertTo-Csv -NoTypeInformation`,
+        `$OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process -Id ${validPids.join(',')} -ErrorAction SilentlyContinue | Select-Object Id,ProcessName | ConvertTo-Csv -NoTypeInformation; exit 0`,
         { label: 'batch-get-process-names' }
       )
 
@@ -2056,6 +2588,7 @@ try {
       this.saveTimeout = null
     }
     this.saveToDisk()
+    this.win32WindowEnumerator.releaseWindowLeases?.()
     this.windows.clear()
     this.groups.clear()
   }

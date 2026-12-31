@@ -81,31 +81,41 @@ export class WindowLayoutPresetStore {
     }
 
     const scanResult = await this.runtime.scanWindows(false)
-    const liveWindows = scanResult.data ?? []
+    if (!scanResult.success || !scanResult.data) {
+      return windowLayoutApplyResponseSchema.parse({
+        ok: false,
+        applied: [],
+        failed: [{ groupKey: name, error: scanResult.error ?? 'E_WINDOW_SCAN_FAILED' }]
+      })
+    }
+    const liveWindows = scanResult.data
     const targets = this.resolveTargets(preset, liveWindows)
     const applied: WindowLayoutApplyResponse['applied'] = []
     const failed: WindowLayoutApplyResponse['failed'] = []
+
+    if (targets.missing.length > 0) {
+      return windowLayoutApplyResponseSchema.parse({
+        ok: false,
+        applied: [],
+        failed: targets.missing.map(groupKey => ({ groupKey, error: 'E_WINDOW_NOT_FOUND' }))
+      })
+    }
 
     for (const target of targets.matched) {
       const moveResult = await this.runtime.moveWindow(target.hwnd, target.rect.x, target.rect.y, target.rect.width, target.rect.height)
       if (!moveResult.success) {
         failed.push({ groupKey: target.groupKey, hwnd: target.hwnd, error: moveResult.error ?? 'E_MOVE_FAILED' })
-        continue
+        break
       }
       if (target.desktopId && this.options.moveWindowToDesktop) {
         const desktopResult = await this.options.moveWindowToDesktop(target.hwnd, target.desktopId)
         if (!desktopResult.success) {
           failed.push({ groupKey: target.groupKey, hwnd: target.hwnd, error: desktopResult.error ?? 'E_DESKTOP_MOVE_FAILED' })
-          continue
+          break
         }
       }
       applied.push({ groupKey: target.groupKey, hwnd: target.hwnd })
     }
-
-    for (const missing of targets.missing) {
-      failed.push({ groupKey: missing, error: 'E_WINDOW_NOT_FOUND' })
-    }
-
     return windowLayoutApplyResponseSchema.parse({
       ok: failed.length === 0,
       applied,

@@ -188,8 +188,8 @@ export function RecordingReplayPanel() {
     <section className="space-y-3" data-testid="recording-replay-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="text-xs font-bold uppercase tracking-[0.22em] text-accent">任务回放</div>
-          <p className="text-xs text-text-muted">本地读取 spec-22 录制产物，stdout / stdin / screenshot / fs / git-diff 同一游标同步。</p>
+          <div className="text-xs font-bold uppercase tracking-[0.22em] text-accent">{t('replay.title', 'Task Replay')}</div>
+          <p className="text-xs text-text-muted">{t('replay.description', 'Read local spec-22 recordings with stdout, stdin, screenshots, fs, and git-diff synchronized to one cursor.')}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <select
@@ -197,15 +197,15 @@ export function RecordingReplayPanel() {
             onChange={event => setSelectedRecordingId(event.currentTarget.value)}
             value={selectedRecordingId}
           >
-            <option value="">选择真实录制</option>
+            <option value="">{t('replay.selectRecording', 'Select a real recording')}</option>
             {manifests.map(manifest => <option key={manifest.recordingId} value={manifest.recordingId}>{manifest.label}</option>)}
           </select>
-          <button className="btn-secondary" onClick={() => { void loadManifests().catch(reason => setError(errorMessage(reason))) }} type="button">刷新</button>
+          <button className="btn-secondary" onClick={() => { void loadManifests().catch(reason => setError(errorMessage(reason))) }} type="button">{t('common.refresh', 'Refresh')}</button>
         </div>
       </div>
 
       {error ? <div className="border border-danger/50 bg-danger/10 px-3 py-2 text-xs text-danger radius-sm">{error}</div> : null}
-      {!selectedManifest ? <div className="border border-dashed border-surface-700 px-3 py-8 text-center text-sm text-text-muted radius-md">暂无可回放的真实录制。请先通过 R8.C spec-22 录制任务。</div> : null}
+      {!selectedManifest ? <div className="border border-dashed border-surface-700 px-3 py-8 text-center text-sm text-text-muted radius-md">{t('replay.empty', 'No real recording is available for replay. Record a task through R8.C spec-22 first.')}</div> : null}
 
       {state ? (
         <div className="space-y-3">

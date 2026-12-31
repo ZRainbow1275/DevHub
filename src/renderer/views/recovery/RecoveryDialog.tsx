@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { RecoveryReport } from '@shared/schemas/r8-runtime'
 import { AlertIcon, CheckIcon, CloseIcon, RefreshIcon } from '../../components/icons'
+import { useT } from '../../hooks/useT'
 
 interface RecoveryDialogProps {
   report: RecoveryReport | null
@@ -15,6 +16,7 @@ const severityClass: Record<RecoveryReport['findings'][number]['severity'], stri
 }
 
 export function RecoveryDialog({ report, onChanged }: RecoveryDialogProps) {
+  const { locale, t } = useT()
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const findings = useMemo(() => report?.findings ?? [], [report])
@@ -41,11 +43,11 @@ export function RecoveryDialog({ report, onChanged }: RecoveryDialogProps) {
         <div className="flex items-start gap-3">
           <AlertIcon size={20} className="mt-0.5 text-warning" />
           <div>
-            <h4 className="font-bold text-text-primary">检测到上次会话存在可恢复状态</h4>
-            <p className="text-sm text-text-muted">DevHub 已保留本地恢复报告。恢复操作会先创建 pre-recovery 快照，不会自动重启 AI 子进程。</p>
+            <h4 className="font-bold text-text-primary">{t('ops.r8.recovery.title', 'Recoverable state detected from the previous session')}</h4>
+            <p className="text-sm text-text-muted">{t('ops.r8.recovery.description', 'DevHub retained a local recovery report. Recovery first creates a pre-recovery snapshot and does not restart AI subprocesses automatically.')}</p>
           </div>
         </div>
-        <div className="font-mono text-xs text-text-muted">{new Date(report.scannedAt).toLocaleString()}</div>
+        <div className="font-mono text-xs text-text-muted">{new Date(report.scannedAt).toLocaleString(locale === 'zh-CN' ? 'zh-CN' : 'en-US')}</div>
       </div>
 
       <div className="grid gap-2 md:grid-cols-2">
@@ -70,7 +72,7 @@ export function RecoveryDialog({ report, onChanged }: RecoveryDialogProps) {
           onClick={() => { void runAction('restore', () => window.devhub.r8.recovery.restoreState({ kindsToRestore, confirmedBy: 'r8-recovery-dialog', userChoice: 'restore-all' })) }}
         >
           <CheckIcon size={14} />
-          恢复全部
+          {t('ops.r8.recovery.restoreAll', 'Restore all')}
         </button>
         <button
           type="button"
@@ -79,7 +81,7 @@ export function RecoveryDialog({ report, onChanged }: RecoveryDialogProps) {
           onClick={() => { void runAction('checkpoint', () => window.devhub.r8.recovery.createCheckpoint('user-explicit')) }}
         >
           <RefreshIcon size={14} />
-          创建检查点
+          {t('ops.r8.recovery.createCheckpoint', 'Create checkpoint')}
         </button>
         <button
           type="button"
@@ -88,9 +90,9 @@ export function RecoveryDialog({ report, onChanged }: RecoveryDialogProps) {
           onClick={() => { void runAction('dismiss', () => window.devhub.r8.recovery.dismiss({ reportId: report.reportId, findingsToDismiss: kindsToRestore })) }}
         >
           <CloseIcon size={14} />
-          跳过 7 天
+          {t('ops.r8.recovery.dismissSevenDays', 'Dismiss for 7 days')}
         </button>
-        {busy && <span className="self-center text-xs text-text-muted">正在执行：{busy}</span>}
+        {busy && <span className="self-center text-xs text-text-muted">{t('ops.r8.recovery.running', 'Running')}: {busy}</span>}
       </div>
     </section>
   )

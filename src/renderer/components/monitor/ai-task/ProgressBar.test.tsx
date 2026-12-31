@@ -64,6 +64,22 @@ describe('ProgressBar', () => {
     expect(screen.getByTestId('ai-progress-bar')).toHaveAttribute('data-progress-pct', '60')
   })
 
+  it('can omit the visible phase label when the containing card already shows it', () => {
+    const derived: DerivedProgress = {
+      mode: 'determinate',
+      percentage: 60,
+      label: '编码中',
+      phase: 'coding',
+      accentColor: 'active',
+    }
+
+    render(<ProgressBar derived={derived} showLabel={false} state="coding" />)
+
+    expect(screen.queryByText('编码中')).not.toBeInTheDocument()
+    expect(screen.getByText('60%')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-label', '编码中')
+  })
+
   it('renders a confidence interval label while keeping exact aria-valuenow', () => {
     const derived: DerivedProgress = {
       mode: 'determinate',

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { DashboardWidgetId } from '@shared/schemas/r8-runtime'
+import type { TranslationKey } from '../../i18n/keys'
 
 export type DashboardWidgetConfigValue = string | number | boolean
 export type DashboardWidgetConfig = Record<string, DashboardWidgetConfigValue>
@@ -7,12 +8,15 @@ export type DashboardWidgetConfig = Record<string, DashboardWidgetConfigValue>
 export interface DashboardWidgetConfigOption {
   value: string
   label: string
+  labelKey?: TranslationKey
 }
 
 export interface DashboardWidgetConfigField {
   key: string
   label: string
+  labelKey?: TranslationKey
   description: string
+  descriptionKey?: TranslationKey
   kind: 'boolean' | 'number' | 'select'
   defaultValue: DashboardWidgetConfigValue
   min?: number
@@ -23,6 +27,7 @@ export interface DashboardWidgetConfigField {
 
 export interface DashboardWidgetConfigDefinition {
   title: string
+  titleKey?: TranslationKey
   fields: DashboardWidgetConfigField[]
 }
 
@@ -51,63 +56,73 @@ const widgetConfigSchemas = {
 export const DASHBOARD_WIDGET_CONFIG_DEFINITIONS = {
   'process-summary': {
     title: '进程汇总设置',
+    titleKey: 'dashboard.config.titles.process',
     fields: [
-      { key: 'maxRows', label: '显示进程数', description: '按 CPU 使用率排序后的最大行数。', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 }
+      { key: 'maxRows', label: '显示进程数', labelKey: 'dashboard.config.fields.maxRows', description: '按 CPU 使用率排序后的最大行数。', descriptionKey: 'dashboard.config.fields.maxRowsDescription', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 }
     ]
   },
   'port-summary': {
     title: '端口汇总设置',
+    titleKey: 'dashboard.config.titles.port',
     fields: [
-      { key: 'maxRows', label: '显示协议数', description: '按端口数量排序后的协议行数。', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 }
+      { key: 'maxRows', label: '显示协议数', labelKey: 'dashboard.config.fields.maxRows', description: '按端口数量排序后的协议行数。', descriptionKey: 'dashboard.config.fields.maxRowsDescription', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 }
     ]
   },
   'window-summary': {
     title: '窗口汇总设置',
+    titleKey: 'dashboard.config.titles.window',
     fields: [
-      { key: 'maxRows', label: '显示窗口数', description: '窗口列表最大行数。', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 3 },
-      { key: 'visibleOnly', label: '仅显示可见窗口', description: '关闭后同时列出最小化窗口。', kind: 'boolean', defaultValue: true }
+      { key: 'maxRows', label: '显示窗口数', labelKey: 'dashboard.config.fields.maxRows', description: '窗口列表最大行数。', descriptionKey: 'dashboard.config.fields.maxRowsDescription', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 3 },
+      { key: 'visibleOnly', label: '仅显示可见窗口', labelKey: 'dashboard.config.fields.visibleOnly', description: '关闭后同时列出最小化窗口。', descriptionKey: 'dashboard.config.fields.visibleOnlyDescription', kind: 'boolean', defaultValue: true }
     ]
   },
   'ai-task-queue': {
     title: 'AI 任务设置',
+    titleKey: 'dashboard.config.titles.ai',
     fields: [
-      { key: 'maxRows', label: '显示工具数', description: '按任务数排序后的工具行数。', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 }
+      { key: 'maxRows', label: '显示工具数', labelKey: 'dashboard.config.fields.maxRows', description: '按任务数排序后的工具行数。', descriptionKey: 'dashboard.config.fields.maxRowsDescription', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 }
     ]
   },
   'system-resource': {
     title: '系统资源设置',
+    titleKey: 'dashboard.config.titles.resources',
     fields: [
-      { key: 'showBars', label: '显示资源条', description: '关闭后仅保留 CPU 与内存指标卡。', kind: 'boolean', defaultValue: true }
+      { key: 'showBars', label: '显示资源条', labelKey: 'dashboard.config.fields.showBars', description: '关闭后仅保留 CPU 与内存指标卡。', descriptionKey: 'dashboard.config.fields.showBarsDescription', kind: 'boolean', defaultValue: true }
     ]
   },
   notifications: {
     title: '通知设置',
+    titleKey: 'dashboard.config.titles.notifications',
     fields: [
-      { key: 'maxRows', label: '显示徽章数', description: '状态徽章列表最大行数。', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 },
+      { key: 'maxRows', label: '显示徽章数', labelKey: 'dashboard.config.fields.maxRows', description: '状态徽章列表最大行数。', descriptionKey: 'dashboard.config.fields.maxRowsDescription', kind: 'number', min: 1, max: 12, step: 1, defaultValue: 4 },
       {
         key: 'minTone',
         label: '最低告警级别',
+        labelKey: 'dashboard.config.fields.minTone',
         description: '控制徽章列表从哪个级别开始显示。',
+        descriptionKey: 'dashboard.config.fields.minToneDescription',
         kind: 'select',
         defaultValue: 'warning',
         options: [
-          { value: 'info', label: 'Info 及以上' },
-          { value: 'warning', label: 'Warning 及以上' },
-          { value: 'danger', label: 'Danger only' }
+          { value: 'info', label: 'Info 及以上', labelKey: 'dashboard.config.tones.info' },
+          { value: 'warning', label: 'Warning 及以上', labelKey: 'dashboard.config.tones.warning' },
+          { value: 'danger', label: 'Danger only', labelKey: 'dashboard.config.tones.danger' }
         ]
       }
     ]
   },
   'topology-mini': {
     title: '拓扑缩略设置',
+    titleKey: 'dashboard.config.titles.topology',
     fields: [
-      { key: 'maxNodes', label: '节点预算', description: '用于压缩显示的节点预算。', kind: 'number', min: 4, max: 24, step: 1, defaultValue: 8 }
+      { key: 'maxNodes', label: '节点预算', labelKey: 'dashboard.config.fields.maxNodes', description: '用于压缩显示的节点预算。', descriptionKey: 'dashboard.config.fields.maxNodesDescription', kind: 'number', min: 4, max: 24, step: 1, defaultValue: 8 }
     ]
   },
   'treemap-mini': {
     title: '进程 Treemap 设置',
+    titleKey: 'dashboard.config.titles.pressure',
     fields: [
-      { key: 'maxRows', label: '显示进程数', description: '按 CPU/RSS 权重排序后的进程行数。', kind: 'number', min: 4, max: 20, step: 1, defaultValue: 8 }
+      { key: 'maxRows', label: '显示进程数', labelKey: 'dashboard.config.fields.maxRows', description: '按 CPU/RSS 权重排序后的进程行数。', descriptionKey: 'dashboard.config.fields.maxRowsDescription', kind: 'number', min: 4, max: 20, step: 1, defaultValue: 8 }
     ]
   },
   'sparkline-cpu': {
@@ -146,8 +161,9 @@ export const DASHBOARD_WIDGET_CONFIG_DEFINITIONS = {
   },
   'recent-uri': {
     title: '最近 URI 设置',
+    titleKey: 'dashboard.config.titles.recent',
     fields: [
-      { key: 'maxRows', label: '显示记录数', description: '最近 URI 记录最大行数。', kind: 'number', min: 1, max: 20, step: 1, defaultValue: 6 }
+      { key: 'maxRows', label: '显示记录数', labelKey: 'dashboard.config.fields.maxRows', description: '最近 URI 记录最大行数。', descriptionKey: 'dashboard.config.fields.maxRowsDescription', kind: 'number', min: 1, max: 20, step: 1, defaultValue: 6 }
     ]
   },
   favorites: {

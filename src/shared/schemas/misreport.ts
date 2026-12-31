@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { signalContributionSnapshotSchema, signalSourceSchema } from './signal-fusion'
 import { stateTransitionEventSchema, taskStateSchema } from './state-machine'
+import { contentDetectionSignalSchema, everActiveGateSchema, terminationReasonSchema } from './ai-detection-r9'
 
 export const misreportKindSchema = z.enum([
   'correct-detection',
@@ -45,7 +46,12 @@ export const diagnosticExplainSchema = z.object({
   currentTaskState: taskStateSchema,
   topReasons: z.array(diagnosticReasonSchema).max(5),
   recentTransitions: z.array(stateTransitionEventSchema).max(10),
-  suggestedAction: z.enum(['wait', 'restart-instance', 'toggle-shim', 'adjust-weights', 'report-misreport'])
+  suggestedAction: z.enum(['wait', 'restart-instance', 'toggle-shim', 'adjust-weights', 'report-misreport']),
+  // source: 01-spec §5 — R9 F1 detection diagnostics (additive/optional; older payloads still parse).
+  contentSignal: contentDetectionSignalSchema.optional(),
+  everActive: everActiveGateSchema.optional(),
+  terminationReason: terminationReasonSchema.optional(),
+  terminationEvidence: z.string().max(2000).optional()
 })
 export type DiagnosticExplain = z.infer<typeof diagnosticExplainSchema>
 

@@ -3,10 +3,12 @@ import { Handle, Position } from '@xyflow/react'
 import type { Node, NodeProps } from '@xyflow/react'
 import type { ProcessTopologyNodeData } from '@shared/types-extended'
 import { PortIcon } from '../../icons'
+import { useT } from '../../../hooks/useT'
 
 type PortNodeProps = NodeProps<Node<ProcessTopologyNodeData>>
 
 export const PortNode = memo(function PortNode({ data, selected }: PortNodeProps) {
+  const { t } = useT()
   const port = data.portInfo
   const stateColor = port?.state === 'LISTENING'
     ? 'text-success'
@@ -36,7 +38,7 @@ export const PortNode = memo(function PortNode({ data, selected }: PortNodeProps
         <div className="min-w-0 flex-1">
           <div
             className="text-xs font-bold text-text-primary font-mono"
-            title={`Port ${port?.port}`}
+            title={t('monitor.labels.port', 'Port {{port}}').replace('{{port}}', String(port?.port))}
           >
             {data.label}
           </div>

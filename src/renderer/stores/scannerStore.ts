@@ -3,21 +3,28 @@ import {
   ProcessInfo,
   PortInfo,
   WindowInfo,
+  WindowInventoryVersion,
+  WindowScannerDiff,
   AITask,
   SystemSummary,
   ScannerCacheSnapshot,
   ScannerDiff,
-  ScannerType
+  ScannerType,
+  createPortInfoIdentity
 } from '@shared/types-extended'
+import { processGenerationInventorySchema, processScanModeStateSchema, type ProcessGeneration } from '@shared/schemas/system-monitor'
+import { useScanModeStore } from './scanModeStore'
+import { useProcessStore } from './processStore'
 
 // ============ Init Status ============
 
 export type InitStatus = 'loading' | 'partial' | 'ready' | 'error'
 
-interface ScannerTypeStatus {
+interface ScannerTypeStatus extends WindowInventoryVersion {
   ready: boolean
   count: number
   error: string | null
+  lastUpdated?: number
 }
 
 // ============ Previous Summary (for delta display) ============
@@ -34,6 +41,7 @@ interface SummaryDelta {
 interface ScannerState {
   // Data
   processes: ProcessInfo[]
+  processGenerations: ProcessGeneration[] | null
   ports: PortInfo[]
   windows: WindowInfo[]
   aiTasks: AITask[]
@@ -49,10 +57,11 @@ interface ScannerState {
 
   // Actions
   initialize: () => Promise<void>
-  applySnapshot: (snapshot: ScannerCacheSnapshot) => void
+  applySnapshot: (snapshot: ScannerCacheSnapshot, windowsAtRequest?: ScannerTypeStatus) => void
   applyProcessesDiff: (diff: ScannerDiff<ProcessInfo>) => void
   applyPortsDiff: (diff: ScannerDiff<PortInfo>) => void
-  applyWindowsDiff: (diff: ScannerDiff<WindowInfo>) => void
+  applyWindowsDiff: (diff: WindowScannerDiff) => 'gap' | undefined
+  applyWindowInventory: (data: WindowInfo[], windowRevision: number) => void
   applyAiTasksDiff: (diff: ScannerDiff<AITask>) => void
   updateSummary: (summary: SystemSummary) => void
   setScannerTypeReady: (type: ScannerType, count: number) => void
@@ -109,10 +118,18 @@ const defaultScannerStatus: Record<ScannerType, ScannerTypeStatus> = {
   aiTasks: { ready: false, count: 0, error: null }
 }
 
+function hydrateProcessScanState(input: unknown): boolean {
+  const current = useScanModeStore.getState()
+  if (input === undefined) return !current.authoritative
+  const parsed = processScanModeStateSchema.safeParse(input)
+  return parsed.success && current.hydrate(parsed.data)
+}
+
 // ============ Store ============
 
 export const useScannerStore = create<ScannerState>((set, get) => ({
   processes: [],
+  processGenerations: null,
   ports: [],
   windows: [],
   aiTasks: [],
@@ -122,58 +139,83 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
   summaryDelta: { processCount: 0, activePortCount: 0, windowCount: 0, aiToolCount: 0 },
   _prevSummary: null,
 
-  applySnapshot: (snapshot) => {
+  applySnapshot: (snapshot, windowsAtRequest) => {
+    const generations = snapshot.processes.processGenerations === undefined
+      ? null : processGenerationInventorySchema.safeParse(snapshot.processes.processGenerations)
+    const applyProcesses = (generations === null || generations.success)
+      && hydrateProcessScanState(snapshot.processes.processScanState)
+    const current = get()
+    const previousWindows = current.scannerStatus.windows
+    const { lastUpdated, error, windowRevision } = snapshot.windows
+    const lastSnapshot = previousWindows.lastUpdated ?? 0
+    // Full inventories may jump revisions. An error describes the most recent
+    // successful revision; recovery always publishes a new one.
+    const acceptWindows = windowRevision !== undefined
+      ? lastUpdated > 0 && Number.isSafeInteger(windowRevision) && (
+          windowRevision > (previousWindows.windowRevision ?? 0)
+          || (windowRevision === previousWindows.windowRevision && error !== null && error !== previousWindows.error)
+        )
+      : previousWindows.windowRevision === undefined && (!windowsAtRequest || windowsAtRequest === previousWindows)
+        && (lastUpdated > lastSnapshot || (lastUpdated === lastSnapshot && error !== previousWindows.error))
+    const windowsReady = lastUpdated > 0 && error === null
+    const seedCache = windowRevision !== undefined
+      ? windowRevision > (previousWindows.windowRevision ?? 0)
+      : lastUpdated > 0 && !lastSnapshot && !previousWindows.ready
+    const windows = acceptWindows && (windowsReady || seedCache) ? snapshot.windows.data : current.windows
+    const windowStatus = acceptWindows
+      ? { ready: windowsReady, count: windows.length, error, lastUpdated, windowRevision }
+      : previousWindows
     const allReady =
-      snapshot.processes.lastUpdated > 0 &&
-      snapshot.ports.lastUpdated > 0 &&
-      snapshot.windows.lastUpdated > 0
+      (applyProcesses ? snapshot.processes.lastUpdated > 0 && snapshot.processes.error === null : current.scannerStatus.processes.ready) &&
+      snapshot.ports.lastUpdated > 0 && snapshot.ports.error === null &&
+      windowStatus.ready
 
     set({
-      processes: snapshot.processes.data,
+      processes: applyProcesses ? snapshot.processes.data : current.processes,
+      processGenerations: applyProcesses
+        ? generations?.success ? generations.data : null
+        : current.processGenerations,
       ports: snapshot.ports.data,
-      windows: snapshot.windows.data,
+      windows,
       aiTasks: snapshot.aiTasks.data,
       summary: snapshot.systemSummary,
       _prevSummary: snapshot.systemSummary,
       initStatus: allReady ? 'ready' : 'partial',
       scannerStatus: {
         processes: {
-          ready: snapshot.processes.lastUpdated > 0,
-          count: snapshot.processes.data.length,
-          error: snapshot.processes.error
+          ready: applyProcesses ? snapshot.processes.lastUpdated > 0 && snapshot.processes.error === null : current.scannerStatus.processes.ready,
+          count: applyProcesses ? snapshot.processes.data.length : current.scannerStatus.processes.count,
+          error: applyProcesses ? snapshot.processes.error : current.scannerStatus.processes.error
         },
         ports: {
-          ready: snapshot.ports.lastUpdated > 0,
+          ready: snapshot.ports.lastUpdated > 0 && snapshot.ports.error === null,
           count: snapshot.ports.data.length,
           error: snapshot.ports.error
         },
-        windows: {
-          ready: snapshot.windows.lastUpdated > 0,
-          count: snapshot.windows.data.length,
-          error: snapshot.windows.error
-        },
+        windows: windowStatus,
         aiTasks: {
-          ready: snapshot.aiTasks.lastUpdated > 0,
+          ready: snapshot.aiTasks.lastUpdated > 0 && snapshot.aiTasks.error === null,
           count: snapshot.aiTasks.data.length,
           error: snapshot.aiTasks.error
         }
       }
     })
+    if (applyProcesses) useProcessStore.getState().setProcesses(snapshot.processes.data)
   },
 
   initialize: async () => {
     try {
+      const windowsAtRequest = get().scannerStatus.windows
       // Subscribe to background scanner events
       window.devhub?.scanner?.subscribe()
 
       // Request initial snapshot
       const snapshot = await window.devhub?.scanner?.getSnapshot()
       if (!snapshot) {
-        set({ initStatus: 'loading' })
         return
       }
 
-      get().applySnapshot(snapshot)
+      get().applySnapshot(snapshot, windowsAtRequest)
     } catch (err) {
       console.error('Scanner store initialization failed:', err)
       set({ initStatus: 'error' })
@@ -181,33 +223,32 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
   },
 
   applyProcessesDiff: (diff) => {
-    if (!diff.hasChanges) return
+    const generations = diff.processGenerations === undefined
+      ? null : processGenerationInventorySchema.safeParse(diff.processGenerations)
+    if (generations && !generations.success) return
+    if (!hydrateProcessScanState(diff.processScanState)) return
+    if (!diff.hasChanges && generations === null) return
     set((state) => {
-      const processes = applyDiffToArray<ProcessInfo>(
-        state.processes,
-        diff,
-        (p) => String(p.pid)
-      )
+      const processes = applyDiffToArray<ProcessInfo>(state.processes, diff, (p) => String(p.pid))
       return {
         processes,
+        processGenerations: generations?.success ? generations.data : null,
         scannerStatus: {
           ...state.scannerStatus,
           processes: { ready: true, count: processes.length, error: null }
         }
       }
     })
+    if (diff.hasChanges) useProcessStore.getState().setProcesses(get().processes)
     // Check if we should transition to ready
     checkAndTransitionToReady(get, set)
   },
 
   applyPortsDiff: (diff) => {
-    if (!diff.hasChanges) return
     set((state) => {
-      const ports = applyDiffToArray<PortInfo>(
-        state.ports,
-        diff,
-        (p) => `${p.port}:${p.pid}:${p.state}`
-      )
+      const ports = diff.hasChanges
+        ? applyDiffToArray<PortInfo>(state.ports, diff, createPortInfoIdentity)
+        : state.ports
       return {
         ports,
         scannerStatus: {
@@ -219,19 +260,36 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
     checkAndTransitionToReady(get, set)
   },
 
+  applyWindowInventory: (windows, windowRevision) => {
+    if (!Number.isSafeInteger(windowRevision) || windowRevision <= (get().scannerStatus.windows.windowRevision ?? 0)) return
+    set(state => ({
+      windows,
+      scannerStatus: {
+        ...state.scannerStatus,
+        windows: { ready: true, count: windows.length, error: null, windowRevision }
+      }
+    }))
+    checkAndTransitionToReady(get, set)
+  },
+
   applyWindowsDiff: (diff) => {
-    if (!diff.hasChanges) return
+    const previous = get().scannerStatus.windows.windowRevision
+    const revision = diff.windowRevision
+    if (revision === undefined) {
+      if (previous !== undefined) return
+    } else {
+      if (!Number.isSafeInteger(revision) || revision <= (previous ?? 0)) return
+      if (revision !== (previous ?? 0) + 1) return 'gap'
+    }
     set((state) => {
-      const windows = applyDiffToArray<WindowInfo>(
-        state.windows,
-        diff,
-        (w) => String(w.hwnd)
-      )
+      const windows = diff.hasChanges
+        ? applyDiffToArray<WindowInfo>(state.windows, diff, (w) => String(w.hwnd))
+        : state.windows
       return {
         windows,
         scannerStatus: {
           ...state.scannerStatus,
-          windows: { ready: true, count: windows.length, error: null }
+          windows: { ...state.scannerStatus.windows, ready: true, count: windows.length, error: null, windowRevision: revision }
         }
       }
     })
@@ -288,7 +346,7 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
     set((state) => ({
       scannerStatus: {
         ...state.scannerStatus,
-        [type]: { ...state.scannerStatus[type], error }
+        [type]: { ...state.scannerStatus[type], ready: false, error }
       }
     }))
     checkAndTransitionToReady(get, set)

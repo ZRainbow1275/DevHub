@@ -1,6 +1,7 @@
 import type { Project } from '@shared/types'
 import type { PortInfo, ProcessInfo, WindowInfo } from '@shared/types-extended'
 import type { GraphEdge, GraphKind, GraphNode, GraphSlice } from '@shared/schemas/graph'
+import { createPortTopologyNodeId } from '@shared/topology/scope'
 
 export interface NetworkTopologySourceData {
   ports: PortInfo[]
@@ -41,7 +42,7 @@ export class NetworkTopologyBuilder {
       if (parentPid && parentPid > 0) setEdge(edges, slice.graphKind, 'parent-of', processNodeId(parentPid), processNodeId(processInfo.pid), 0.65)
     }
     for (const port of data.ports) {
-      const id = portNodeId(port)
+      const id = createPortTopologyNodeId(port)
       nodes.set(id, graphNode('port', id, `:${port.port}`, {
         foreignAddress: port.foreignAddress,
         localAddress: port.localAddress,
@@ -89,7 +90,6 @@ function setEdge(edges: Map<string, GraphEdge>, kind: GraphKind, type: GraphEdge
 
 function processNodeId(pid: number): string { return `process-${pid}` }
 function projectNodeId(id: string): string { return `project-${id}` }
-function portNodeId(port: PortInfo): string { return `port-${port.port}-${port.pid}-${port.protocol}` }
 function windowNodeId(hwnd: number): string { return `window-${hwnd}` }
 
 function readNumber(value: unknown, key: string): number | null {

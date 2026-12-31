@@ -1,0 +1,8 @@
+gemini> refactor the auth module and add tests
+
+Thinking...
+⠋ Generating response (esc to cancel, 12s)
+[tool: read_file] src/auth/login.ts
+[tool: write_file] src/auth/login.ts
+Running tool: edit_file src/auth/session.ts
+Step 2/4 applying edits

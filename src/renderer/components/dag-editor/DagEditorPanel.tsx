@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef } from 'react'
 import type { CsvSaveResult, CsvTaskRow18, DagSnapshot, DagViewKind, NodeTemplate } from '@shared/schemas/r8-runtime'
 import { CSV_TASK_ROW_SCHEMA_VERSION } from '@shared/schemas/csv-task-row'
 import { useDagEditorStore } from '../../stores/dagEditorStore'
+import { useT } from '../../hooks/useT'
+import { retainWorkbench } from '../../utils/workbenchRetention'
 import { DagCanvas } from './DagCanvas'
 import { NodeDetailPanel, validateDagEditorRows } from './NodeDetailPanel'
 import { TemplateNodePalette } from './TemplateNodePalette'
@@ -64,6 +66,7 @@ function formatMtime(ms: number | null | undefined): string {
 }
 
 export function DagEditorPanel() {
+  const { t } = useT()
   const editorState = useDagEditorStore(state => state.editorState)
   const lock = useDagEditorStore(state => state.lock)
   const expectedMtimeMs = useDagEditorStore(state => state.expectedMtimeMs)
@@ -127,7 +130,7 @@ export function DagEditorPanel() {
       const cycle = await window.devhub.r8.dag.detectCycle({ rows: nextRows })
       if (evaluationVersionRef.current !== version) return
       if (cycle.hasCycle) {
-        setEvaluationResult(null, cycle.cyclePaths ?? cycle.cycles, '检测到 DAG cycle，保存已禁用')
+        setEvaluationResult(null, cycle.cyclePaths ?? cycle.cycles, t('dag.editor.cycleDetected', 'DAG cycle detected; saving is disabled'))
         return
       }
       const built = await window.devhub.r8.dag.build({ sessionId: `dag-editor-${Date.now()}`, rows: nextRows })
@@ -137,7 +140,7 @@ export function DagEditorPanel() {
       if (evaluationVersionRef.current !== version) return
       setEvaluationResult(null, [], error instanceof Error ? error.message : String(error))
     }
-  }, [setEvaluationResult])
+  }, [setEvaluationResult, t])
 
   const refreshTemplates = useCallback(async () => {
     setTemplates(await window.devhub.r8.csv.listTemplates())
@@ -216,22 +219,27 @@ export function DagEditorPanel() {
   }, [setRowsWithHistory])
 
   const lockCsv = useCallback(async () => {
-    setMessage(null)
-    const result = await window.devhub.r8.csv.lock(csvPath, 'r8-dag-editor')
-    if (!result.acquired) {
-      clearForBlockedLock(result, `CSV 已被进程 ${result.ownerPid ?? 'unknown'} 锁定`)
-      return
+    const release = retainWorkbench()
+    try {
+      setMessage(null)
+      const result = await window.devhub.r8.csv.lock(csvPath, 'r8-dag-editor')
+      if (!result.acquired) {
+        clearForBlockedLock(result, t('dag.editor.lockedByProcess', 'CSV is locked by process {{pid}}').replace('{{pid}}', String(result.ownerPid ?? 'unknown')))
+        return
+      }
+      loadRowsFromLock(result)
+      await evaluateRows(result.rows)
+    } finally {
+      release()
     }
-    loadRowsFromLock(result)
-    await evaluateRows(result.rows)
-  }, [clearForBlockedLock, csvPath, evaluateRows, loadRowsFromLock, setMessage])
+  }, [clearForBlockedLock, csvPath, evaluateRows, loadRowsFromLock, setMessage, t])
 
   const unlockCsv = useCallback(async () => {
     if (!lock) return
     const result = await window.devhub.r8.csv.unlock(lock.csvPath, 'r8-dag-editor')
     setLockReleased(result)
-    setMessage(result.released ? 'CSV 锁已释放' : 'CSV 锁未由当前进程持有')
-  }, [lock, setLockReleased, setMessage])
+    setMessage(result.released ? t('dag.editor.lockReleased', 'CSV lock released') : t('dag.editor.lockNotOwned', 'The CSV lock is not held by this process'))
+  }, [lock, setLockReleased, setMessage, t])
 
   const saveCsv = useCallback(async (forceWrite = false) => {
     if (!lock?.acquired) return
@@ -241,15 +249,17 @@ export function DagEditorPanel() {
       if (!isCsvSaveResult(result)) throw new Error('E_VALIDATION:invalid csv save result')
       if (!result.success) {
         setConflict(result.error === 'E_INTEGRITY_FAIL')
-        setEvaluationResult(snapshot, result.cyclePaths, result.error === 'E_INTEGRITY_FAIL' ? '外部修改 / 重新加载 / 覆盖保存 / 取消' : result.error ?? 'CSV 保存失败')
+        setEvaluationResult(snapshot, result.cyclePaths, result.error === 'E_INTEGRITY_FAIL'
+          ? t('dag.editor.externalConflict', 'External change / reload / overwrite / cancel')
+          : result.error ?? t('dag.editor.saveFailed', 'CSV save failed'))
         return
       }
       markSaved(result.mtimeMs)
-      setMessage(`已保存 ${result.rowCount} 行`)
+      setMessage(t('dag.editor.rowsSaved', 'Saved {{count}} rows').replace('{{count}}', String(result.rowCount)))
     } finally {
       setSaving(false)
     }
-  }, [expectedMtimeMs, lock, markSaved, rows, setConflict, setEvaluationResult, setMessage, setSaving, snapshot])
+  }, [expectedMtimeMs, lock, markSaved, rows, setConflict, setEvaluationResult, setMessage, setSaving, snapshot, t])
 
   const reloadExternalCsv = useCallback(() => {
     clearExternalChange()
@@ -266,15 +276,20 @@ export function DagEditorPanel() {
   const keepLocalEdits = useCallback(() => {
     clearExternalChange()
     setConflict(false)
-    setMessage('继续本地编辑；下一次普通保存仍会执行 mtime 冲突校验')
-  }, [clearExternalChange, setConflict, setMessage])
+    setMessage(t('dag.editor.keepLocalMessage', 'Continue local editing; the next normal save will still perform the mtime conflict check'))
+  }, [clearExternalChange, setConflict, setMessage, t])
 
   const saveSelectedTemplate = useCallback(async () => {
     if (!selectedRow) return
-    const result = await window.devhub.r8.csv.saveTemplate(selectedRow.taskName, selectedRow, 'r8-dag-editor', `Saved from ${selectedRow.taskId}`)
+    const result = await window.devhub.r8.csv.saveTemplate(
+      selectedRow.taskName,
+      selectedRow,
+      'r8-dag-editor',
+      t('dag.editor.savedFrom', 'Saved from {{taskId}}').replace('{{taskId}}', selectedRow.taskId)
+    )
     setTemplates([result.template, ...templates.filter(template => template.id !== result.template.id)])
-    setMessage(`模板已保存: ${result.template.name}`)
-  }, [selectedRow, setMessage, setTemplates, templates])
+    setMessage(t('dag.editor.templateSaved', 'Template saved: {{name}}').replace('{{name}}', result.template.name))
+  }, [selectedRow, setMessage, setTemplates, t, templates])
 
   const insertTemplate = useCallback(() => {
     const template = templates.find(item => item.id === templateId)
@@ -291,39 +306,39 @@ export function DagEditorPanel() {
     <div data-testid="dag-editor-panel" className="space-y-4">
       <div className="grid gap-3 lg:grid-cols-[1fr_auto_auto]">
         <label className="text-xs text-text-muted">
-          CSV path
+          {t('ops.r8.csvWizard.path', 'CSV Path')}
           <input className="mt-1 w-full border border-surface-700 bg-surface-950 px-3 py-2 font-mono text-xs text-text-primary radius-sm" value={csvPath} onChange={event => setCsvPath(event.currentTarget.value)} placeholder="D:/path/tasks.csv" />
         </label>
-        <button type="button" className="btn-secondary self-end" disabled={!csvPath.trim()} onClick={() => { void lockCsv() }}>锁定并载入</button>
-        <button type="button" className="btn-secondary self-end" disabled={!lock?.locked} onClick={() => { void unlockCsv() }}>释放锁</button>
+        <button type="button" className="btn-secondary self-end" disabled={!csvPath.trim()} onClick={() => { void lockCsv() }}>{t('dag.editor.lockAndLoad', 'Lock and load')}</button>
+        <button type="button" className="btn-secondary self-end" disabled={!lock?.locked} onClick={() => { void unlockCsv() }}>{t('dag.editor.releaseLock', 'Release lock')}</button>
       </div>
 
       <div className="grid gap-3 md:grid-cols-4">
-        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">Lock</span><div className={lock?.acquired ? 'text-success' : 'text-warning'}>{lock?.acquired ? 'owned' : lock?.locked ? 'blocked' : 'none'}</div></div>
-        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">Rows</span><div className="font-mono text-text-primary">{rows.length}</div></div>
-        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">Cycles</span><div className={cyclePaths.length > 0 ? 'text-danger' : 'text-success'}>{cyclePaths.length}</div></div>
-        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">MTime</span><div className="font-mono text-text-primary">{formatMtime(expectedMtimeMs)}</div></div>
+        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">{t('dag.editor.lock')}</span><div className={lock?.acquired ? 'text-success' : 'text-warning'}>{lock?.acquired ? t('dag.editor.lockOwned') : lock?.locked ? t('dag.editor.lockBlocked') : t('common.none')}</div></div>
+        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">{t('dag.editor.rows')}</span><div className="font-mono text-text-primary">{rows.length}</div></div>
+        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">{t('dag.editor.cycles', 'Cycles')}</span><div className={cyclePaths.length > 0 ? 'text-danger' : 'text-success'}>{cyclePaths.length}</div></div>
+        <div className="border border-surface-800 bg-surface-950 p-3 text-xs radius-sm"><span className="text-text-muted">{t('dag.editor.mtime', 'MTime')}</span><div className="font-mono text-text-primary">{formatMtime(expectedMtimeMs)}</div></div>
       </div>
 
       {message && <div className="border border-warning/50 bg-warning/10 p-3 text-xs text-warning radius-sm">{message}</div>}
       {externalChange && (
-        <div role="dialog" aria-modal="true" aria-label="外部文件变更" data-testid="external-change-modal" className="border border-warning/60 bg-surface-950 p-4 text-xs text-text-primary shadow-lg radius-md">
-          <div className="font-semibold text-warning">检测到外部 CSV 文件变更</div>
+        <div role="dialog" aria-modal="true" aria-label={t('dag.editor.externalChangeAria', 'External file change')} data-testid="external-change-modal" className="border border-warning/60 bg-surface-950 p-4 text-xs text-text-primary shadow-lg radius-md">
+          <div className="font-semibold text-warning">{t('dag.editor.externalChangeTitle', 'External CSV file change detected')}</div>
           <div className="mt-2 text-text-muted">
             {externalChange.kind} at {formatMtime(externalChange.observedMtimeMs)}; expected {formatMtime(externalChange.expectedMtimeMs)}
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
-            <button type="button" className="btn-secondary" onClick={reloadExternalCsv}>重新加载外部版本</button>
-            <button type="button" className="btn-secondary" onClick={overwriteExternalCsv}>覆盖保存本地版本</button>
-            <button type="button" className="btn-secondary" onClick={keepLocalEdits}>继续本地编辑</button>
+            <button type="button" className="btn-secondary" onClick={reloadExternalCsv}>{t('dag.editor.reloadExternal', 'Reload external version')}</button>
+            <button type="button" className="btn-secondary" onClick={overwriteExternalCsv}>{t('dag.editor.overwriteLocal', 'Overwrite with local version')}</button>
+            <button type="button" className="btn-secondary" onClick={keepLocalEdits}>{t('dag.editor.keepLocal', 'Keep local edits')}</button>
           </div>
         </div>
       )}
       {conflict && !externalChange && (
         <div className="flex flex-wrap gap-2">
-          <button type="button" className="btn-secondary" onClick={() => { void lockCsv() }}>重新加载</button>
-          <button type="button" className="btn-secondary" onClick={() => { void saveCsv(true) }}>覆盖保存</button>
-          <button type="button" className="btn-secondary" onClick={() => setConflict(false)}>取消</button>
+          <button type="button" className="btn-secondary" onClick={() => { void lockCsv() }}>{t('common.reload', 'Reload')}</button>
+          <button type="button" className="btn-secondary" onClick={() => { void saveCsv(true) }}>{t('dag.editor.overwriteSave', 'Overwrite save')}</button>
+          <button type="button" className="btn-secondary" onClick={() => setConflict(false)}>{t('common.cancel', 'Cancel')}</button>
         </div>
       )}
 
@@ -335,11 +350,11 @@ export function DagEditorPanel() {
 
       <div className="flex flex-wrap items-center gap-2">
         {Object.entries(VIEW_LABELS).map(([kind, label]) => (
-          <button key={kind} type="button" className={view === kind ? 'btn-primary' : 'btn-secondary'} onClick={() => setView(kind as DagViewKind)}>{label}</button>
+          <button key={kind} type="button" data-testid={`dag-view-${kind}-btn`} className={view === kind ? 'btn-primary' : 'btn-secondary'} onClick={() => setView(kind as DagViewKind)}>{label}</button>
         ))}
-        <button type="button" className="btn-secondary" disabled={undoStack.length === 0} onClick={undo}>Undo</button>
-        <button type="button" className="btn-secondary" disabled={redoStack.length === 0} onClick={redo}>Redo</button>
-        <button type="button" data-testid="csv-save-btn" className="btn-primary" disabled={saveDisabled} onClick={() => { void saveCsv(false) }}>保存 CSV</button>
+        <button type="button" data-testid="dag-undo-btn" className="btn-secondary" disabled={undoStack.length === 0} onClick={undo}>Undo</button>
+        <button type="button" data-testid="dag-redo-btn" className="btn-secondary" disabled={redoStack.length === 0} onClick={redo}>Redo</button>
+        <button type="button" data-testid="csv-save-btn" className="btn-primary" disabled={saveDisabled} onClick={() => { void saveCsv(false) }}>{t('dag.editor.saveCsv', 'Save CSV')}</button>
       </div>
       <TemplateNodePalette
         canInsert={Boolean(templateId)}
@@ -402,14 +417,14 @@ export function DagEditorPanel() {
       {view === 'list' && (
         <div className="overflow-x-auto border border-surface-700 radius-md">
           <table className="min-w-full text-xs">
-            <thead className="bg-surface-900 text-text-muted"><tr><th className="px-2 py-2 text-left">Task</th><th className="px-2 py-2">Priority</th><th className="px-2 py-2">DependsOn</th><th className="px-2 py-2">Status</th></tr></thead>
+            <thead className="bg-surface-900 text-text-muted"><tr><th className="px-2 py-2 text-left">Task</th><th className="px-2 py-2">{t('dag.editor.priority', 'Priority')}</th><th className="px-2 py-2">{t('dag.editor.dependsOn', 'DependsOn')}</th><th className="px-2 py-2">{t('dag.editor.status', 'Status')}</th></tr></thead>
             <tbody>
               {rows.map(row => (
                 <tr key={row.taskId} className="border-t border-surface-800" onClick={() => setSelectedTaskId(row.taskId)}>
                   <td className="px-2 py-2 font-mono text-text-primary">{row.taskId}</td>
-                  <td className="px-2 py-2"><select aria-label={`${row.taskId} priority`} value={row.priority} onChange={event => updateRow(row.taskId, { priority: event.currentTarget.value as CsvTaskRow18['priority'] })}>{PRIORITIES.map(priority => <option key={priority} value={priority}>{priority}</option>)}</select></td>
-                  <td className="px-2 py-2"><input aria-label={`${row.taskId} dependsOn`} className="w-56 bg-surface-950 px-2 py-1 font-mono text-text-primary" value={row.dependsOn} onChange={event => updateRow(row.taskId, { dependsOn: event.currentTarget.value })} /></td>
-                  <td className="px-2 py-2"><select aria-label={`${row.taskId} status`} value={row.status} onChange={event => updateRow(row.taskId, { status: event.currentTarget.value as CsvTaskRow18['status'] })}>{STATUSES.map(status => <option key={status} value={status}>{status}</option>)}</select></td>
+                  <td className="px-2 py-2"><select aria-label={`${row.taskId} ${t('dag.editor.priority', 'Priority')}`} value={row.priority} onChange={event => updateRow(row.taskId, { priority: event.currentTarget.value as CsvTaskRow18['priority'] })}>{PRIORITIES.map(priority => <option key={priority} value={priority}>{priority}</option>)}</select></td>
+                  <td className="px-2 py-2"><input data-testid={`dag-row-${row.taskId}-depends-on`} aria-label={`${row.taskId} ${t('dag.editor.dependsOn', 'DependsOn')}`} className="w-56 bg-surface-950 px-2 py-1 font-mono text-text-primary" value={row.dependsOn} onChange={event => updateRow(row.taskId, { dependsOn: event.currentTarget.value })} /></td>
+                  <td className="px-2 py-2"><select aria-label={`${row.taskId} ${t('dag.editor.status', 'Status')}`} value={row.status} onChange={event => updateRow(row.taskId, { status: event.currentTarget.value as CsvTaskRow18['status'] })}>{STATUSES.map(status => <option key={status} value={status}>{status}</option>)}</select></td>
                 </tr>
               ))}
             </tbody>
@@ -422,7 +437,7 @@ export function DagEditorPanel() {
           {(snapshot?.layers ?? []).map((layer, layerIndex) => (
             <div key={layer.join('|')} className="grid grid-cols-[80px_1fr] gap-3 text-xs"><span className="text-text-muted">Layer {layerIndex}</span><div className="flex flex-wrap gap-2">{layer.map(taskId => <span key={taskId} className="border border-accent/40 bg-accent/10 px-3 py-1 text-text-primary radius-sm">{taskId}</span>)}</div></div>
           ))}
-          {!snapshot && <div className="text-xs text-text-muted">等待无环 DAG snapshot</div>}
+          {!snapshot && <div className="text-xs text-text-muted">{t('dag.editor.waitingSnapshot', 'Waiting for an acyclic DAG snapshot')}</div>}
         </div>
       )}
 

@@ -6,6 +6,7 @@ import {
   CodingTool,
   AppConfig,
   AppSettings,
+  type AppSettingsUpdate,
   DEFAULT_TOOLS,
   DEFAULT_SETTINGS,
   migrateSettings,
@@ -303,6 +304,11 @@ export class AppStore {
   }
 
   // Settings
+  // Read before Electron is ready; regular settings migration can use safeStorage.
+  isLowMemoryRenderingEnabled(): boolean {
+    return this.store.get('settings')?.advanced?.lowMemoryRendering === true
+  }
+
   getSettings(): AppSettings {
     if (this._cache.settings) return this._cache.settings
     const rawValue = this.store.get('settings', DEFAULT_SETTINGS)
@@ -323,7 +329,7 @@ export class AppStore {
     return migrated
   }
 
-  updateSettings(updates: Partial<AppSettings>): void {
+  updateSettings(updates: AppSettingsUpdate): void {
     const settings = this.getSettings()
     const merged = deepMergeSettings(settings, updates)
     const protectedMerged = protectSensitiveSettingsValue(merged)

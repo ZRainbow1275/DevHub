@@ -2,11 +2,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { load as loadYaml } from 'js-yaml'
 import { describe, expect, it } from 'vitest'
+import { drawerDetailSelectionSchema } from './r8-runtime'
 import {
   R8_IPC_CHANNELS,
   CLAUDE_STREAM_SCHEMA_VERSION,
   assertR8IpcRegistry,
   browserPopoutSchema,
+  createPortDetailTargetKey,
+  createPopoutPresentationKey,
   claudeCostSummarySchema,
   claudeStreamEventSchema,
   commandHistoryEntrySchema,
@@ -39,14 +42,37 @@ import {
   skillSchema,
   ocrCapabilitiesSchema,
   ocrDisabledResponseSchema,
+  panelPopoutSurfaceSchema,
+  popoutBridgeMessageSchema,
+  popoutCreateRequestSchema,
+  drawerLayoutRecordSchema,
+  drawerMorphToPopoutRequestSchema,
+  drawerSaveLayoutRequestSchema,
+  popoutHandoffStateSchema,
+  popoutTargetSchema,
+  processBatchProgressSchema,
+  processBatchRequestSchema,
+  processTerminationRequestSchema,
   popoutThemeSyncPayloadSchema,
+  portDetailRequestSchema,
+  portReleaseRequestSchema,
+  portTargetResolutionRequestSchema,
+  portTargetResolutionResultSchema,
   portPopoutPositionGetResponseSchema,
   portPopoutPositionSaveRequestSchema,
+  portPopoutOpenRequestSchema,
   r8RuntimeSchemaRegistry,
+  sanitizeBrowserPopoutForPersistence,
+  serializePopoutLegacyTargetId,
   securityTierSchema,
   titlePatternRuleSchema,
   titleRuleReloadRequestSchema,
+  thumbnailBatchRequestSchema,
+  thumbnailRefreshRequestSchema,
   toolDetectionStateSchema,
+  windowTargetResolutionRequestSchema,
+  windowTargetResolutionResultSchema,
+  windowExactOperationRequestSchema,
   windowVdWatchPayloadSchema,
   watchdogEventStreamPayloadSchema
 } from './r8-runtime'
@@ -71,6 +97,36 @@ function walkMarkdownFiles(root: string): string[] {
   }
   return files
 }
+
+const drawerState = (slot: 'top' | 'right' | 'bottom' | 'floating' | 'statusbar') => ({
+  slot,
+  open: slot === 'floating',
+  pinned: slot === 'floating',
+  contentId: slot === 'floating' ? 'popout.manager' : null,
+  scope: 'global' as const,
+  size: 320,
+  updatedAt: 1
+})
+
+it('parses current four-slot drawer layouts and one legacy floating record only', () => {
+  const dockedStates = (['top', 'right', 'bottom', 'statusbar'] as const).map(drawerState)
+  expect(drawerLayoutRecordSchema.parse({ name: 'current', states: dockedStates, savedAt: 1 }).states).toEqual(dockedStates)
+  expect(drawerLayoutRecordSchema.parse({
+    name: 'legacy',
+    states: [...dockedStates, drawerState('floating')],
+    savedAt: 1
+  }).states).toHaveLength(5)
+  expect(drawerLayoutRecordSchema.safeParse({ name: 'partial', states: dockedStates.slice(1), savedAt: 1 }).success).toBe(false)
+  expect(drawerLayoutRecordSchema.safeParse({
+    name: 'oversized',
+    states: [...dockedStates, drawerState('floating'), drawerState('right')],
+    savedAt: 1
+  }).success).toBe(false)
+  expect(drawerSaveLayoutRequestSchema.parse({
+    name: 'current',
+    states: Object.fromEntries(dockedStates.map(state => [state.slot, state]))
+  }).states).toEqual(Object.fromEntries(dockedStates.map(state => [state.slot, state])))
+})
 
 function extractPromptDeclaredChannels(): string[] {
   const promptsRoot = path.resolve(process.cwd(), '..', 'prompts', '0503-2')
@@ -123,6 +179,812 @@ describe('R8 runtime contracts', () => {
       port: 3000,
       position: null
     })
+  })
+
+  it('uses strict generation-aware identities for every popout target family', () => {
+    const process = { kind: 'process', pid: 4321, processStartedAt: 1_000 } as const
+    const window = {
+      kind: 'window',
+      hwnd: 9988,
+      ownerPid: 4321,
+      ownerProcessStartedAt: 1_000,
+      fingerprintHash: 'window-fingerprint-9988',
+      windowLeaseId: 7
+    } as const
+    const port = {
+      kind: 'port',
+      protocol: 'TCP',
+      localAddress: '0.0.0.0:3000',
+      port: 3000,
+      owner: { kind: 'process', pid: 4321, processStartedAt: 1_000 }
+    } as const
+    const aiTask = {
+      kind: 'ai-task',
+      taskId: 'task-1',
+      taskStartedAt: 1_000,
+      managedSessionId: 'managed-session-1'
+    } as const
+
+    const targetBySurface = {
+      port,
+      monitor: { kind: 'monitor-main' },
+      process: { kind: 'singleton', surface: 'process' },
+      window: { kind: 'singleton', surface: 'window' },
+      'port-full': { kind: 'singleton', surface: 'port-full' },
+      dashboard: { kind: 'singleton', surface: 'dashboard' },
+      topology: { kind: 'singleton', surface: 'topology' },
+      'r8-ops': { kind: 'singleton', surface: 'r8-ops' },
+      'process-detail': process,
+      'window-detail': window,
+      'port-detail': port,
+      'ai-task-detail': aiTask,
+      'dashboard-widget': { kind: 'dashboard-widget', instanceId: 'widget-process-summary', widgetId: 'process-summary' },
+      'monitor-full': { kind: 'singleton', surface: 'monitor-full' },
+      drawer: { kind: 'drawer', contentId: 'notifications.top' }
+    } as const
+
+    expect(panelPopoutSurfaceSchema.options).toHaveLength(13)
+    expect(panelPopoutSurfaceSchema.options).toContain('port-full')
+
+    for (const [surface, target] of Object.entries(targetBySurface)) {
+      expect(popoutCreateRequestSchema.safeParse({
+        surface,
+        targetId: serializePopoutLegacyTargetId(popoutTargetSchema.parse(target)),
+        target,
+        mode: 'browserwindow',
+        route: '/monitor'
+      }).success, surface).toBe(true)
+    }
+    expect(portPopoutOpenRequestSchema.parse({ port: 3000, pid: 4321, trigger: 'click' }).mode)
+      .toBe('browserwindow')
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'port',
+      targetId: serializePopoutLegacyTargetId(port),
+      target: port,
+      mode: 'floating'
+    }).success).toBe(false)
+    expect(portPopoutOpenRequestSchema.safeParse({
+      port: 3000,
+      pid: 4321,
+      trigger: 'click',
+      mode: 'floating'
+    }).success).toBe(false)
+
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'process',
+      targetId: serializePopoutLegacyTargetId(process),
+      target: process
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'window',
+      targetId: serializePopoutLegacyTargetId(window),
+      target: window
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'port-full',
+      targetId: 'r8-panel-port-full',
+      target: port
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'port-full',
+      targetId: 'port:3000',
+      target: { kind: 'singleton', surface: 'port-full' }
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'port',
+      targetId: serializePopoutLegacyTargetId(port),
+      target: { kind: 'singleton', surface: 'port-full' }
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'process-detail',
+      targetId: serializePopoutLegacyTargetId(process),
+      target: process
+    }).success).toBe(true)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'window-detail',
+      targetId: serializePopoutLegacyTargetId(window),
+      target: window
+    }).success).toBe(true)
+
+    expect(createPopoutPresentationKey('process-detail', process)).not.toBe(
+      createPopoutPresentationKey('process-detail', { ...process, processStartedAt: 1_001 })
+    )
+    expect(createPopoutPresentationKey('window-detail', window)).not.toBe(
+      createPopoutPresentationKey('window-detail', { ...window, ownerProcessStartedAt: 1_001 })
+    )
+    expect(createPopoutPresentationKey('port-detail', port)).not.toBe(
+      createPopoutPresentationKey('port-detail', {
+        ...port,
+        owner: { ...port.owner, processStartedAt: 1_001 }
+      })
+    )
+    expect(createPopoutPresentationKey('ai-task-detail', aiTask)).not.toBe(
+      createPopoutPresentationKey('ai-task-detail', { ...aiTask, taskStartedAt: 1_001 })
+    )
+  })
+
+  it('keys port detail work by the full tuple and requires a request lease id', () => {
+    const target = {
+      kind: 'port',
+      protocol: 'TCP',
+      localAddress: '127.0.0.1:3000',
+      port: 3000,
+      owner: { kind: 'process', pid: 4321, processStartedAt: 1_000 }
+    } as const
+    const requestId = '11111111-1111-4111-8111-111111111111'
+
+    expect(portDetailRequestSchema.parse({ target, requestId })).toEqual({ target, requestId })
+    expect(createPortDetailTargetKey(target)).not.toBe(createPortDetailTargetKey({
+      ...target,
+      localAddress: '0.0.0.0:3000'
+    }))
+    expect(createPortDetailTargetKey(target)).not.toBe(createPortDetailTargetKey({
+      ...target,
+      owner: { ...target.owner, processStartedAt: 1_001 }
+    }))
+    expect(portDetailRequestSchema.safeParse({ target }).success).toBe(false)
+    expect(portDetailRequestSchema.safeParse({ target, requestId, port: 3000 }).success).toBe(false)
+
+    const releaseRequest = {
+      target,
+      requestId,
+      confirmedBy: 'port-release-confirm-dialog'
+    }
+    expect(portReleaseRequestSchema.parse(releaseRequest)).toEqual(releaseRequest)
+    expect(portReleaseRequestSchema.safeParse({ ...releaseRequest, port: 3000 }).success).toBe(false)
+    expect(portReleaseRequestSchema.safeParse({ ...releaseRequest, confirmedBy: 'ok' }).success).toBe(false)
+  })
+
+  it('requires full snapshots and returns only typed strict-target resolution states', () => {
+    const requestId = '11111111-1111-4111-8111-111111111111'
+    const port = {
+      port: 3000,
+      pid: 4321,
+      processName: 'node.exe',
+      state: 'LISTENING',
+      protocol: 'TCP',
+      localAddress: '127.0.0.1:3000',
+      foreignAddress: '*:*'
+    } as const
+    const windowInfo = {
+      hwnd: 9988,
+      title: 'Dev server',
+      processName: 'node.exe',
+      pid: 4321,
+      className: 'ConsoleWindowClass',
+      rect: { x: 0, y: 0, width: 800, height: 600 },
+      isVisible: true,
+      isMinimized: false,
+      isSystemWindow: false
+    }
+    const portTarget = {
+      kind: 'port',
+      protocol: 'TCP',
+      localAddress: '127.0.0.1:3000',
+      port: 3000,
+      owner: { kind: 'process', pid: 4321, processStartedAt: 1_000 }
+    } as const
+    const windowTarget = {
+      kind: 'window',
+      hwnd: 9988,
+      ownerPid: 4321,
+      ownerProcessStartedAt: 1_000,
+      fingerprintHash: 'window-fingerprint-9988',
+      windowLeaseId: 7
+    } as const
+
+    expect(portTargetResolutionRequestSchema.parse({ port, requestId })).toEqual({ port, requestId })
+    expect(windowTargetResolutionRequestSchema.parse({ window: windowInfo, requestId })).toEqual({ window: windowInfo, requestId })
+    expect(portTargetResolutionRequestSchema.safeParse({ port: 3000, requestId }).success).toBe(false)
+    expect(windowTargetResolutionRequestSchema.safeParse({ hwnd: 9988, pid: 4321, requestId }).success).toBe(false)
+    expect(portTargetResolutionResultSchema.parse({
+      status: 'resolved',
+      target: portTarget,
+      retryable: false,
+      requestId,
+      observedAt: 10
+    })).toMatchObject({ status: 'resolved', target: portTarget })
+    expect(windowTargetResolutionResultSchema.parse({
+      status: 'resolved',
+      target: windowTarget,
+      retryable: false,
+      requestId,
+      observedAt: 10
+    })).toMatchObject({ status: 'resolved', target: windowTarget })
+    expect(portTargetResolutionResultSchema.safeParse({
+      status: 'pid-reused',
+      target: portTarget,
+      retryable: false,
+      requestId,
+      observedAt: 10
+    }).success).toBe(false)
+    expect(windowTargetResolutionResultSchema.safeParse({
+      status: 'scanner-not-ready',
+      target: null,
+      retryable: true,
+      requestId,
+      observedAt: 10,
+      ownerProcessStartedAt: 1_000
+    }).success).toBe(false)
+  })
+
+  it('requires operation-specific payloads and confirmation for exact window actions', () => {
+    const target = {
+      kind: 'window' as const,
+      hwnd: 9988,
+      ownerPid: 4321,
+      ownerProcessStartedAt: 1_000,
+      fingerprintHash: 'window-fingerprint-9988',
+      windowLeaseId: 7
+    }
+    expect(windowExactOperationRequestSchema.parse({
+      target,
+      operation: 'move-resize',
+      rect: { x: 10, y: 20, width: 800, height: 600 },
+      confirmedBy: 'window-detail'
+    })).toMatchObject({ target, operation: 'move-resize' })
+    expect(windowExactOperationRequestSchema.safeParse({ target, operation: 'close' }).success).toBe(false)
+    expect(windowExactOperationRequestSchema.safeParse({ target, operation: 'focus' }).success).toBe(false)
+    expect(windowExactOperationRequestSchema.safeParse({ target, operation: 'focus', confirmedBy: 'window-card' }).success).toBe(true)
+    expect(windowExactOperationRequestSchema.safeParse({
+      target: { ...target, windowLeaseId: undefined },
+      operation: 'focus',
+      confirmedBy: 'window-card'
+    }).success).toBe(false)
+    expect(windowExactOperationRequestSchema.safeParse({ target, operation: 'set-opacity' }).success).toBe(false)
+    expect(windowExactOperationRequestSchema.safeParse({
+      target,
+      operation: 'send-safe-keys',
+      keys: 'Escape'
+    }).success).toBe(false)
+    expect(windowExactOperationRequestSchema.safeParse({
+      target,
+      operation: 'send-text',
+      text: 'exact text',
+      confirmedBy: 'process-batch-confirm-dialog'
+    }).success).toBe(true)
+    expect(windowExactOperationRequestSchema.safeParse({
+      target,
+      operation: 'send-text',
+      confirmedBy: 'process-batch-confirm-dialog'
+    }).success).toBe(false)
+    expect(windowExactOperationRequestSchema.safeParse({
+      target: { kind: 'window', hwnd: 9988, ownerPid: 4321, fingerprintHash: 'window-fingerprint-9988' },
+      operation: 'kill-process',
+      confirmedBy: 'window-detail'
+    }).success).toBe(false)
+  })
+
+  it('requires one complete ordered exact identity per thumbnail capture HWND', () => {
+    const target = {
+      kind: 'window' as const,
+      hwnd: 9988,
+      ownerPid: 4321,
+      ownerProcessStartedAt: 1_000,
+      fingerprintHash: 'window-fingerprint-9988',
+      windowLeaseId: 7
+    }
+    expect(thumbnailBatchRequestSchema.safeParse({ hwnds: [9988], maxAgeMs: 0 }).success).toBe(false)
+    expect(thumbnailBatchRequestSchema.safeParse({ hwnds: [9988], targets: [{ ...target, hwnd: 9989 }], maxAgeMs: 0 }).success).toBe(false)
+    expect(thumbnailBatchRequestSchema.safeParse({ hwnds: [9988], targets: [target], maxAgeMs: 0 }).success).toBe(true)
+    expect(thumbnailRefreshRequestSchema.safeParse({ hwnd: 9988, target: { ...target, hwnd: 9989 } }).success).toBe(false)
+    expect(thumbnailRefreshRequestSchema.safeParse({ hwnd: 9988, target }).success).toBe(true)
+  })
+
+  it('requires an exact generation and confirmation actor for process termination', () => {
+    expect(processTerminationRequestSchema.parse({
+      target: { kind: 'process', pid: 4321, processStartedAt: 1_000 },
+      confirmedBy: 'process-terminate-confirm-dialog'
+    })).toMatchObject({ target: { pid: 4321, processStartedAt: 1_000 } })
+    expect(processTerminationRequestSchema.safeParse({
+      target: { kind: 'process', pid: 4321 },
+      confirmedBy: 'process-terminate-confirm-dialog'
+    }).success).toBe(false)
+    expect(processTerminationRequestSchema.safeParse({
+      target: { kind: 'process', pid: 4321, processStartedAt: 1_000 }
+    }).success).toBe(false)
+  })
+
+  it('requires one exact selected process generation per process batch focus target', () => {
+    const target = { kind: 'process' as const, pid: 4321, processStartedAt: 1_000 }
+    expect(processBatchRequestSchema.safeParse({ action: 'focus', pids: [4321], args: {} }).success).toBe(false)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'focus',
+      pids: [4321],
+      targets: [target],
+      args: {},
+      confirmedBy: 'process-batch-window-focus'
+    }).success).toBe(true)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'focus',
+      pids: [4321],
+      targets: [{ ...target, pid: 4322 }],
+      args: {},
+      confirmedBy: 'process-batch-window-focus'
+    }).success).toBe(false)
+  })
+
+  it('rejects duplicate PIDs and non-equal exact target sets for process batches', () => {
+    const target = { kind: 'process' as const, pid: 4321, processStartedAt: 1_000 }
+    expect(processBatchRequestSchema.safeParse({
+      action: 'tag',
+      pids: [4321, 4321],
+      args: { tag: 'duplicate' }
+    }).success).toBe(false)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'focus',
+      pids: [4321, 4322],
+      targets: [target, { ...target, pid: 4323 }],
+      args: {},
+      confirmedBy: 'process-batch-window-focus'
+    }).success).toBe(false)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'tag',
+      pids: [4321],
+      args: { tag: 'unknown-field' },
+      unexpected: true
+    }).success).toBe(false)
+  })
+
+  it('requires terminal process batch progress to account for every PID', () => {
+    const base = {
+      jobId: '11111111-1111-4111-8111-111111111111',
+      total: 2,
+      completed: 1,
+      failed: 0,
+      results: [{ pid: 4321, status: 'ok' as const }]
+    }
+    expect(processBatchProgressSchema.safeParse({ ...base, state: 'running' }).success).toBe(true)
+    expect(processBatchProgressSchema.safeParse({ ...base, state: 'completed' }).success).toBe(false)
+    expect(processBatchProgressSchema.safeParse({ ...base, state: 'cancelled' }).success).toBe(false)
+    expect(processBatchProgressSchema.safeParse({
+      ...base,
+      completed: 2,
+      results: [
+        { pid: 4321, status: 'ok' as const },
+        { pid: 4322, status: 'skipped' as const }
+      ],
+      state: 'cancelled'
+    }).success).toBe(true)
+  })
+
+  it('requires one actor-bound exact process generation per process batch text target', () => {
+    const target = { kind: 'process' as const, pid: 4321, processStartedAt: 1_000 }
+    expect(processBatchRequestSchema.safeParse({
+      action: 'inject-text',
+      pids: [4321],
+      args: { text: 'exact text' },
+      confirmedBy: 'process-batch-confirm-dialog'
+    }).success).toBe(false)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'inject-text',
+      pids: [4321],
+      targets: [target],
+      args: { text: 'exact text' }
+    }).success).toBe(false)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'inject-text',
+      pids: [4321],
+      targets: [target],
+      args: { text: 'exact text' },
+      confirmedBy: 'process-batch-confirm-dialog'
+    }).success).toBe(true)
+  })
+
+  it('requires one confirmed exact process generation per watchdog batch target', () => {
+    const target = { kind: 'process' as const, pid: 4321, processStartedAt: 1_000 }
+    expect(processBatchRequestSchema.safeParse({
+      action: 'add-watchdog',
+      pids: [4321],
+      args: {},
+      confirmed: true,
+      confirmedBy: 'process-batch-watchdog-confirm-dialog'
+    }).success).toBe(false)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'add-watchdog',
+      pids: [4321],
+      targets: [target],
+      args: {},
+      confirmed: true
+    }).success).toBe(false)
+    expect(processBatchRequestSchema.safeParse({
+      action: 'add-watchdog',
+      pids: [4321],
+      targets: [target],
+      args: {},
+      confirmed: true,
+      confirmedBy: 'process-batch-watchdog-confirm-dialog'
+    }).success).toBe(true)
+  })
+
+  it('rejects malformed, weak, and surface-incompatible popout identities', () => {
+    expect(popoutTargetSchema.safeParse({ kind: 'process', pid: 4321 }).success).toBe(false)
+    expect(popoutTargetSchema.safeParse({ kind: 'window', hwnd: 9988, ownerPid: 4321 }).success).toBe(false)
+    expect(popoutTargetSchema.safeParse({
+      kind: 'port',
+      protocol: 'TCP',
+      localAddress: '127.0.0.1:3000',
+      port: 3000,
+      owner: { kind: 'process', pid: 4321 }
+    }).success).toBe(false)
+    expect(popoutTargetSchema.safeParse({ kind: 'ai-task', taskId: 'task-1' }).success).toBe(false)
+    expect(popoutTargetSchema.safeParse({ kind: 'monitor-toolbar', toolbarId: 'monitor-tabs' }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'monitor-toolbar',
+      targetId: 'toolbarId:monitor-tabs',
+      target: { kind: 'monitor-toolbar', toolbarId: 'monitor-tabs' }
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'process-detail',
+      targetId: 'hwnd:9988',
+      target: {
+        kind: 'window',
+        hwnd: 9988,
+        ownerPid: 4321,
+        fingerprintHash: 'window-fingerprint-9988'
+      }
+    }).success).toBe(false)
+    expect(() => createPopoutPresentationKey('port-detail', {
+      kind: 'process',
+      pid: 4321,
+      processStartedAt: 1_000
+    })).toThrow('E_VALIDATION')
+  })
+
+  it('requires a strict content-ready handoff acknowledgement and keeps readiness waiting opt-in', () => {
+    expect(popoutCreateRequestSchema.parse({
+      surface: 'monitor-full',
+      targetId: 'r8-panel-monitor-full'
+    }).awaitContentReady).toBe(false)
+    expect(popoutCreateRequestSchema.parse({
+      surface: 'monitor-full',
+      targetId: 'r8-panel-monitor-full',
+      awaitContentReady: true
+    }).awaitContentReady).toBe(true)
+
+    const valid = {
+      windowId: 'popout-1',
+      type: 'content-ready',
+      transactionId: '11111111-1111-4111-8111-111111111111',
+      nonce: '22222222-2222-4222-8222-222222222222',
+      handoffRevision: 1,
+      handoffHash: 'a'.repeat(64),
+      paintedAt: 1_000
+    } as const
+    expect(popoutBridgeMessageSchema.parse(valid)).toEqual(valid)
+    expect(popoutBridgeMessageSchema.safeParse({ ...valid, nonce: 'predictable' }).success).toBe(false)
+    expect(popoutBridgeMessageSchema.safeParse({ ...valid, handoffHash: 'a'.repeat(63) }).success).toBe(false)
+    expect(popoutBridgeMessageSchema.safeParse({ ...valid, handoffRevision: 0 }).success).toBe(false)
+  })
+
+  it('validates the durable local-handoff journal and explicit commit contract', () => {
+    const transaction = {
+      transactionId: '11111111-1111-4111-8111-111111111111',
+      nonce: '22222222-2222-4222-8222-222222222222',
+      handoffRevision: 1,
+      handoffHash: 'a'.repeat(64)
+    }
+    const target = {
+      kind: 'port' as const,
+      protocol: 'TCP' as const,
+      localAddress: '127.0.0.1',
+      port: 3000,
+      owner: { kind: 'process' as const, pid: 4321, processStartedAt: 1_000 }
+    }
+    const presentationKey = createPopoutPresentationKey('port', target)
+    const commit = { windowId: 'popout-source', type: 'handoff-commit' as const, ...transaction }
+    expect(popoutBridgeMessageSchema.parse(commit)).toEqual(commit)
+
+    const recovery = browserPopoutSchema.parse({
+      windowId: 'local-handoff:popout-source',
+      surface: 'port',
+      targetId: 'port:3000:pid:4321',
+      target,
+      presentationKey,
+      targetState: 'resolved',
+      handoffState: {
+        schemaVersion: 1,
+        kind: 'port-floating',
+        trigger: 'api',
+        minimized: false,
+        themeIsolated: false,
+        syncPolicy: { direction: 'both' }
+      },
+      localHandoffJournal: {
+        schemaVersion: 1,
+        sourceWindowId: commit.windowId,
+        ...transaction,
+        phase: 'committed'
+      },
+      mode: 'floating',
+      route: '/monitor?port=3000',
+      title: 'Port 3000',
+      pinned: false,
+      bounds: null,
+      createdAt: 1,
+      bridgeState: 'connected'
+    })
+    expect(recovery.localHandoffJournal?.phase).toBe('committed')
+    expect(browserPopoutSchema.safeParse({
+      ...recovery,
+      localHandoffJournal: { ...recovery.localHandoffJournal, transactionId: 'predictable' }
+    }).success).toBe(false)
+    expect(popoutBridgeMessageSchema.safeParse({ ...commit, extra: true }).success).toBe(false)
+  })
+
+  it('sanitizes exact entity targets and transient handoff state before persistence', () => {
+    const record = browserPopoutSchema.parse({
+      windowId: 'popout-sensitive-port',
+      surface: 'port',
+      targetId: 'port:3000:pid:4321',
+      target: {
+        kind: 'port',
+        protocol: 'TCP',
+        localAddress: '127.0.0.1',
+        port: 3000,
+        owner: { kind: 'process', pid: 4321, processStartedAt: 9_000 }
+      },
+      presentationKey: 'port@v1:sensitive',
+      targetState: 'resolved',
+      handoffState: {
+        schemaVersion: 1,
+        kind: 'port-floating',
+        trigger: 'api',
+        minimized: false,
+        themeIsolated: false,
+        syncPolicy: { direction: 'both' }
+      },
+      localHandoffJournal: {
+        schemaVersion: 1,
+        sourceWindowId: 'popout-source',
+        transactionId: '11111111-1111-4111-8111-111111111111',
+        nonce: '22222222-2222-4222-8222-222222222222',
+        handoffRevision: 1,
+        handoffHash: 'a'.repeat(64),
+        phase: 'committed'
+      },
+      mode: 'browserwindow',
+      route: '/monitor?port=3000',
+      title: 'Port 3000 PID 4321',
+      pinned: true,
+      bounds: { x: 10, y: 20, width: 420, height: 300 },
+      createdAt: 1,
+      bridgeState: 'connected'
+    })
+
+    const persisted = sanitizeBrowserPopoutForPersistence(record)
+    const serialized = JSON.stringify(persisted)
+    expect(persisted).toMatchObject({
+      windowId: record.windowId,
+      targetId: `runtime:${record.windowId}`,
+      targetState: 'unresolved',
+      route: '/monitor',
+      title: 'DevHub port',
+      bounds: record.bounds,
+      pinned: false,
+      alwaysOnTop: false
+    })
+    expect(persisted).not.toHaveProperty('target')
+    expect(persisted).not.toHaveProperty('presentationKey')
+    expect(persisted).not.toHaveProperty('handoffState')
+    expect(persisted).not.toHaveProperty('localHandoffJournal')
+    for (const secret of ['3000', '4321', '127.0.0.1', '9000']) expect(serialized).not.toContain(secret)
+
+    const terminalDrawer = browserPopoutSchema.parse({
+      windowId: 'popout-sensitive-terminal',
+      surface: 'drawer',
+      targetId: 'contentId:terminal',
+      target: { kind: 'drawer', contentId: 'terminal' },
+      targetState: 'resolved',
+      handoffState: {
+        schemaVersion: 1,
+        kind: 'drawer',
+        state: {
+          slot: 'bottom',
+          open: true,
+          pinned: true,
+          contentId: 'terminal',
+          scope: 'project',
+          updatedAt: 1
+        },
+        terminalSelection: {
+          kind: 'managed-shell',
+          managedSessionId: '11111111-1111-4111-8111-111111111111',
+          cwd: 'D:/sensitive-project',
+          cwdSource: 'explicit',
+          shell: 'pwsh',
+          view: 'terminal'
+        }
+      },
+      mode: 'browserwindow',
+      route: '/panel/drawer?cwd=D%3A%2Fsensitive-project',
+      title: 'Terminal D:/sensitive-project',
+      pinned: true,
+      bounds: null,
+      createdAt: 1,
+      bridgeState: 'connected'
+    })
+    const persistedDrawer = sanitizeBrowserPopoutForPersistence(terminalDrawer)
+    expect(persistedDrawer).toMatchObject({
+      target: { kind: 'drawer', contentId: 'terminal' },
+      targetState: 'unresolved',
+      route: '/panel/drawer',
+      title: 'DevHub drawer'
+    })
+    expect(persistedDrawer).not.toHaveProperty('handoffState')
+    expect(JSON.stringify(persistedDrawer)).not.toContain('D:/sensitive-project')
+  })
+
+  it('validates versioned surface-compatible handoff state without accepting loose drawer content', () => {
+    const portState = {
+      schemaVersion: 1,
+      kind: 'port-floating',
+      trigger: 'api',
+      pinned: true,
+      minimized: false,
+      themeIsolated: true,
+      syncPolicy: { theme: false, direction: 'isolated' }
+    } as const
+    const drawerState = {
+      schemaVersion: 1,
+      kind: 'drawer',
+      state: {
+        slot: 'right',
+        open: true,
+        pinned: true,
+        contentId: 'monitor.port-detail',
+        scope: 'monitor',
+        width: 640,
+        updatedAt: 1_000
+      }
+    } as const
+
+    expect(popoutHandoffStateSchema.parse(portState)).toMatchObject(portState)
+    expect(popoutHandoffStateSchema.parse(drawerState)).toEqual(drawerState)
+    const portDetailTarget = {
+      kind: 'port',
+      protocol: 'TCP',
+      localAddress: '127.0.0.1:3000',
+      port: 3000,
+      owner: { kind: 'process', pid: 4242, processStartedAt: 1_000 }
+    } as const
+    const exactPortDrawerState = {
+      ...drawerState,
+      portDetailTarget,
+      portSelectionRevision: 7
+    } as const
+    expect(popoutHandoffStateSchema.parse(exactPortDrawerState)).toEqual(exactPortDrawerState)
+    expect(popoutHandoffStateSchema.safeParse({ ...exactPortDrawerState, portSelectionRevision: undefined }).success).toBe(false)
+    expect(popoutHandoffStateSchema.safeParse({
+      ...exactPortDrawerState,
+      state: { ...exactPortDrawerState.state, contentId: 'settings' }
+    }).success).toBe(false)
+    const neutralDrawerState = {
+      ...drawerState,
+      state: { ...drawerState.state, contentId: 'monitor.detail-selection' }
+    } as const
+    expect(popoutHandoffStateSchema.parse(neutralDrawerState)).toEqual(neutralDrawerState)
+    const neutralTarget = { kind: 'drawer', contentId: neutralDrawerState.state.contentId }
+    expect(popoutTargetSchema.parse(neutralTarget)).toEqual(neutralTarget)
+    expect(popoutHandoffStateSchema.safeParse({
+      ...neutralDrawerState,
+      portDetailTarget,
+      portSelectionRevision: 7
+    }).success).toBe(false)
+    expect(popoutHandoffStateSchema.safeParse({ ...portState, schemaVersion: 2 }).success).toBe(false)
+    expect(popoutHandoffStateSchema.safeParse({
+      ...portState,
+      syncPolicy: { ...portState.syncPolicy, unknownState: true }
+    }).success).toBe(false)
+    expect(popoutHandoffStateSchema.safeParse({ ...drawerState, state: { ...drawerState.state, contentId: 'unregistered' } }).success).toBe(false)
+    expect(popoutHandoffStateSchema.safeParse({ ...drawerState, extra: true }).success).toBe(false)
+    const terminalSelection = {
+      kind: 'managed-shell',
+      managedSessionId: '11111111-1111-4111-8111-111111111111',
+      cwd: 'D:/project',
+      cwdSource: 'project',
+      shell: 'pwsh',
+      view: 'task-output'
+    } as const
+    const terminalDrawerState = {
+      schemaVersion: 1,
+      kind: 'drawer',
+      state: { ...drawerState.state, slot: 'bottom', contentId: 'terminal' },
+      terminalSelection
+    } as const
+    expect(popoutHandoffStateSchema.parse(terminalDrawerState)).toEqual(terminalDrawerState)
+    expect(popoutHandoffStateSchema.safeParse({
+      ...terminalDrawerState,
+      terminalSelection: { ...terminalSelection, extra: true }
+    }).success).toBe(false)
+    expect(drawerMorphToPopoutRequestSchema.parse({
+      slot: 'bottom',
+      contentId: 'terminal',
+      terminalSelection
+    })).toEqual({ slot: 'bottom', contentId: 'terminal', terminalSelection })
+    expect(drawerMorphToPopoutRequestSchema.parse({
+      slot: 'right',
+      contentId: 'monitor.port-detail',
+      portDetailTarget,
+      portSelectionRevision: 7
+    })).toEqual({
+      slot: 'right',
+      contentId: 'monitor.port-detail',
+      portDetailTarget,
+      portSelectionRevision: 7
+    })
+    expect(drawerMorphToPopoutRequestSchema.safeParse({
+      slot: 'right',
+      contentId: 'monitor.port-detail',
+      portDetailTarget
+    }).success).toBe(false)
+    expect(drawerMorphToPopoutRequestSchema.safeParse({
+      slot: 'bottom',
+      contentId: 'terminal',
+      terminalSelection,
+      extra: true
+    }).success).toBe(false)
+    expect(popoutBridgeMessageSchema.parse({
+      windowId: 'popout-terminal',
+      type: 'drawer-terminal-selection',
+      terminalSelection
+    })).toEqual({ windowId: 'popout-terminal', type: 'drawer-terminal-selection', terminalSelection })
+    expect(popoutBridgeMessageSchema.safeParse({
+      windowId: 'popout-terminal',
+      type: 'drawer-terminal-selection',
+      terminalSelection: { ...terminalSelection, extra: true }
+    }).success).toBe(false)
+    expect(popoutHandoffStateSchema.parse({
+      ...terminalDrawerState,
+      terminalSelection: {
+        taskId: 'legacy-task',
+        taskStartedAt: 200,
+        managedSessionId: '11111111-1111-4111-8111-111111111111'
+      }
+    })).toMatchObject({ terminalSelection: { taskId: 'legacy-task' } })
+    expect(popoutHandoffStateSchema.safeParse({
+      ...terminalDrawerState,
+      terminalSelection: { ...terminalSelection, view: 'ai-output' }
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'drawer',
+      targetId: 'contentId:monitor.port-detail',
+      target: { kind: 'drawer', contentId: 'monitor.port-detail' },
+      handoffState: drawerState
+    }).success).toBe(true)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'port',
+      targetId: 'port:3000',
+      target: {
+        kind: 'port',
+        protocol: 'TCP',
+        localAddress: '127.0.0.1',
+        port: 3000,
+        owner: { kind: 'ownerless' }
+      },
+      handoffState: portState
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'drawer',
+      targetId: 'contentId:monitor.port-detail',
+      target: { kind: 'drawer', contentId: 'monitor.port-detail' },
+      handoffState: {
+        ...drawerState,
+        state: { ...drawerState.state, slot: 'floating' }
+      }
+    }).success).toBe(false)
+    expect(popoutCreateRequestSchema.safeParse({
+      surface: 'port',
+      targetId: 'port:3000',
+      target: {
+        kind: 'port',
+        protocol: 'TCP',
+        localAddress: '127.0.0.1',
+        port: 3000,
+        owner: { kind: 'ownerless' }
+      },
+      handoffState: drawerState
+    }).success).toBe(false)
   })
 
   it('validates custom command storage without eval-capable handler scripts', () => {
@@ -286,10 +1148,23 @@ describe('R8 runtime contracts', () => {
   it('covers every IPC channel declared by prompts/0503-2 specs', () => {
     const declared = extractPromptDeclaredChannels()
     const implemented = new Set(R8_IPC_CHANNELS.map(item => item.channel))
-    const missing = declared.filter(channel => !implemented.has(channel))
+    const explicitlyRetired = new Set([
+      'popout:demote',
+      'popout:promote-from-floating',
+      'port:popout-demote',
+      'window:batch-cancel',
+      'window:batch-op',
+      'window:batch-progress',
+      'window:batch-undo'
+    ])
+    const missing = declared.filter(channel => !implemented.has(channel) && !explicitlyRetired.has(channel))
 
     expect(declared).toHaveLength(308)
     expect(missing).toEqual([])
+    for (const channel of explicitlyRetired) {
+      expect(declared).toContain(channel)
+      expect(implemented).not.toContain(channel)
+    }
     expect(R8_IPC_CHANNELS.find(item => item.channel === 'audit:purge')?.confirmedByRequired).toBe(true)
     expect(R8_IPC_CHANNELS.find(item => item.channel === 'elevation:execute')?.confirmedByRequired).toBe(true)
     expect(R8_IPC_CHANNELS.find(item => item.channel === 'watchdog-supervisor:install-service')?.confirmedByRequired).toBe(true)
@@ -407,7 +1282,23 @@ describe('R8 runtime contracts', () => {
       'TitleRuleReloadRequest',
       'ToolDetectionState',
       'ToolClearOverrideResponse',
-      'ContractOnlyResponse'
+      'ContractOnlyResponse',
+      // 0602/01-spec — F1 AI window detection hardening schemas (ZOD-SINGLE-SOURCE registry parity).
+      'ContentDetectionSignal',
+      'EverActiveGate',
+      'TerminationReason',
+      'TerminationClassification',
+      'InvariantViolation',
+      'StateFlipLogEntry',
+      // 0602/03-spec — ConsoleBridge utility-process RPC transport schemas.
+      'ConsoleBridgeRpcMethod',
+      'ConsoleBridgeReadParams',
+      'ConsoleBridgeReadResult',
+      'ConsoleBridgeInjectParams',
+      'ConsoleBridgeInjectResult',
+      'ConsoleBridgeProbeResult',
+      'ConsoleBridgeRpcRequest',
+      'ConsoleBridgeRpcResponse'
     ]))
   })
 
@@ -613,9 +1504,21 @@ describe('R8 runtime contracts', () => {
         type: 'state-change',
         at: Date.now(),
         instanceId: 'codex-main',
+        processStartedAt: 1_700_000_000_000,
         data: { prev: 'healthy', next: 'suspect', reason: 'heartbeat-timeout' }
       }]
     }).success).toBe(true)
+
+    expect(watchdogEventStreamPayloadSchema.safeParse({
+      emittedAt: Date.now(),
+      events: [{
+        eventId: 'watchdog-event-missing-generation',
+        type: 'state-change',
+        at: Date.now(),
+        instanceId: 'codex-main',
+        data: { next: 'suspect' }
+      }]
+    }).success).toBe(false)
 
     expect(watchdogEventStreamPayloadSchema.safeParse({
       emittedAt: Date.now(),
@@ -738,7 +1641,7 @@ describe('R8 runtime contracts', () => {
     expect(cursorCopilotSignalSchema.safeParse({ ...signal, titleHash: signal.rawTitle }).success).toBe(false)
   })
 
-  it('validates CLI detection state contracts for five tools without online probes', () => {
+  it('validates CLI detection state contracts for six tools without online probes', () => {
     const checkedAt = 1000
     const result = {
       found: false,
@@ -751,15 +1654,16 @@ describe('R8 runtime contracts', () => {
       error: 'not in PATH',
       checkedAt
     }
+    // source: 01-spec §3.1 — antigravity (agy) is part of the detection set (R7-NO-DELETE keeps the rest).
     const state = toolDetectionStateSchema.parse({
-      results: ['codex', 'claude', 'gemini', 'cursor', 'copilot'].map(tool => ({ ...result, tool })),
+      results: ['codex', 'claude', 'gemini', 'antigravity', 'cursor', 'copilot'].map(tool => ({ ...result, tool })),
       lastFullScanAt: checkedAt,
       scanDurationMs: 42
     })
 
-    expect(state.results).toHaveLength(5)
+    expect(state.results).toHaveLength(6)
     expect(state.results[0].detectedAt).toBe(checkedAt)
-    expect(toolDetectionStateSchema.safeParse({ ...state, results: state.results.slice(0, 4) }).success).toBe(false)
+    expect(toolDetectionStateSchema.safeParse({ ...state, results: state.results.slice(0, 5) }).success).toBe(false)
   })
 
 
@@ -928,6 +1832,21 @@ describe('R8 runtime contracts', () => {
 
     expect(tier.reasons).toContain('public-bind-address')
   })
+  it.each(['process', 'window'] as const)('validates exact drawer detail %s target revision and rejects crossed or weak identities', kind => {
+    const target = kind === 'process'
+      ? { kind: 'process' as const, pid: 4242, processStartedAt: 1_000 }
+      : { kind: 'window' as const, hwnd: 4242, ownerPid: 4321, ownerProcessStartedAt: 1_000, fingerprintHash: 'verified-fingerprint', windowLeaseId: 3 }
+    const detailSelection = { target, selectionRevision: 10 }
+    const state = { slot: 'right', open: true, pinned: false, contentId: `monitor.${kind}-detail`, updatedAt: 100 }
+    expect(drawerDetailSelectionSchema.safeParse(detailSelection).success).toBe(true)
+    expect(popoutHandoffStateSchema.safeParse({ schemaVersion: 1, kind: 'drawer', state, detailSelection }).success).toBe(true)
+    expect(drawerMorphToPopoutRequestSchema.safeParse({ slot: 'right', contentId: state.contentId, detailSelection }).success).toBe(true)
+    expect(popoutHandoffStateSchema.safeParse({ schemaVersion: 1, kind: 'drawer', state: { ...state, contentId: 'settings' }, detailSelection }).success).toBe(false)
+    expect(drawerDetailSelectionSchema.safeParse({ ...detailSelection, snapshot: { secret: 'not transported' } }).success).toBe(false)
+    expect(drawerDetailSelectionSchema.safeParse({ target: { kind, pid: 4242, hwnd: 4242 }, selectionRevision: 10 }).success).toBe(false)
+    expect(drawerDetailSelectionSchema.safeParse({ target, selectionRevision: -1 }).success).toBe(false)
+  })
+
   it('registers DAG editor CSV lock and save schemas in the runtime registry', () => {
     expect(r8RuntimeSchemaRegistry.DagEditorState.parse({
       csvPath: 'D:/tasks.csv',

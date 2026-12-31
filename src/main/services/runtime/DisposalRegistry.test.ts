@@ -68,4 +68,24 @@ describe('DisposalRegistry', () => {
     expect(report.timedOut).toEqual(['hangs'])
     expect(report.remainingAfter).toEqual([])
   })
+
+  it('honours a longer entry budget for tree-first managed terminal cleanup', async () => {
+    const registry = DisposalRegistry.getInstance()
+    registry.register({
+      name: 'ipc-handlers',
+      timeoutMs: 50,
+      dispose: () => new Promise<void>((resolve) => {
+        setTimeout(resolve, 40)
+      })
+    })
+
+    const reportPromise = registry.disposeAll(25)
+    await vi.advanceTimersByTimeAsync(30)
+    expect(registry.remaining()).toEqual(['ipc-handlers'])
+
+    await vi.advanceTimersByTimeAsync(15)
+    const report = await reportPromise
+    expect(report.succeeded).toEqual(['ipc-handlers'])
+    expect(report.timedOut).toEqual([])
+  })
 })

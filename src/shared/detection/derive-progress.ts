@@ -30,10 +30,33 @@ export interface ProgressConfidenceRange {
 }
 
 export interface DeriveProgressContext {
+  /** @deprecated Task progress must not be inferred from elapsed time. */
   elapsedMs?: number
+  /** @deprecated Task progress must not be inferred from historical duration. */
   estimatedTotalMs?: number
   confidence?: number
   explicitPercentage?: number
+}
+
+const ACTIVE_PROGRESS_STATES = new Set<DerivableProgressState>([
+  'initializing',
+  'thinking',
+  'receiving-input',
+  'coding',
+  'compiling',
+  'validating',
+])
+
+function activeProgress(
+  label: string,
+  phase: DerivedProgressPhase,
+  accentColor: DerivedProgress['accentColor'],
+  explicitPercentage: number | undefined,
+  confidence: number | undefined,
+): DerivedProgress {
+  return explicitPercentage === undefined
+    ? { mode: 'indeterminate', label, phase, accentColor, confidence }
+    : { mode: 'determinate', percentage: explicitPercentage, label, phase, accentColor, confidence }
 }
 
 export function toDerivableProgressState(
@@ -77,8 +100,6 @@ export function deriveProgress(
   state: DerivableProgressState,
   ctx: DeriveProgressContext = {},
 ): DerivedProgress {
-  const elapsedMs = normalizeNonNegative(ctx.elapsedMs)
-  const estimatedTotalMs = normalizePositive(ctx.estimatedTotalMs)
   const confidence = normalizeConfidence(ctx.confidence)
   const explicitPercentage = normalizePercentage(ctx.explicitPercentage)
 
@@ -86,74 +107,20 @@ export function deriveProgress(
     case 'idle':
       return { mode: 'hidden', label: '空闲', phase: 'done', accentColor: 'neutral' }
     case 'initializing':
-      {
-        const percentage = clamp(5 + elapsedMs / 200, 5, 15)
-        return {
-          mode: 'determinate',
-          percentage,
-          confidenceRange: buildProgressConfidenceRange(percentage, confidence),
-          label: '初始化',
-          phase: 'initializing',
-          accentColor: 'info',
-          confidence,
-        }
-      }
+      return activeProgress('初始化', 'initializing', 'info', explicitPercentage, confidence)
     case 'thinking':
-      return {
-        mode: 'indeterminate',
-        label: '思考中',
-        phase: 'thinking',
-        accentColor: 'active',
-        confidence,
-      }
+      return activeProgress('思考中', 'thinking', 'active', explicitPercentage, confidence)
     case 'receiving-input':
-      return {
-        mode: 'indeterminate',
-        label: '接收输入',
-        phase: 'thinking',
-        accentColor: 'info',
-        confidence,
-      }
-    case 'coding': {
-      const extraFromTime = estimatedTotalMs
-        ? Math.min(35, (elapsedMs / estimatedTotalMs) * 35)
-        : 20
-      const percentage = explicitPercentage ?? clamp(40 + extraFromTime, 40, 75)
-      return {
-        mode: 'determinate',
-        percentage,
-        confidenceRange: buildProgressConfidenceRange(percentage, confidence),
-        label: '编码中',
-        phase: 'coding',
-        accentColor: 'active',
-        confidence,
-      }
-    }
+      return activeProgress('接收输入', 'thinking', 'info', explicitPercentage, confidence)
+    case 'coding':
+      return activeProgress('编码中', 'coding', 'active', explicitPercentage, confidence)
     case 'compiling':
-      return {
-        mode: 'determinate',
-        percentage: 78,
-        confidenceRange: buildProgressConfidenceRange(78, confidence),
-        label: '编译中',
-        phase: 'compiling',
-        accentColor: 'active',
-        confidence,
-      }
+      return activeProgress('编译中', 'compiling', 'active', explicitPercentage, confidence)
     case 'validating':
-      return {
-        mode: 'determinate',
-        percentage: 92,
-        confidenceRange: buildProgressConfidenceRange(92, confidence),
-        label: '确认中',
-        phase: 'validating',
-        accentColor: 'info',
-        confidence,
-      }
+      return activeProgress('确认中', 'validating', 'info', explicitPercentage, confidence)
     case 'waiting-input':
       return {
-        mode: 'determinate',
-        percentage: 98,
-        confidenceRange: buildProgressConfidenceRange(98, confidence),
+        mode: 'hidden',
         label: '等待输入',
         phase: 'validating',
         accentColor: 'warning',
@@ -161,9 +128,7 @@ export function deriveProgress(
       }
     case 'awaiting-human':
       return {
-        mode: 'determinate',
-        percentage: 98,
-        confidenceRange: buildProgressConfidenceRange(98, confidence),
+        mode: 'hidden',
         label: '等待人工',
         phase: 'validating',
         accentColor: 'warning',
@@ -171,9 +136,7 @@ export function deriveProgress(
       }
     case 'stuck':
       return {
-        mode: 'determinate',
-        percentage: 99,
-        confidenceRange: buildProgressConfidenceRange(99, confidence),
+        mode: 'hidden',
         label: '疑似卡死',
         phase: 'stuck',
         accentColor: 'warning',
@@ -183,7 +146,6 @@ export function deriveProgress(
       return {
         mode: 'determinate',
         percentage: 100,
-        confidenceRange: buildProgressConfidenceRange(100, confidence),
         label: '已完成',
         phase: 'done',
         accentColor: 'success',
@@ -191,9 +153,7 @@ export function deriveProgress(
       }
     case 'error':
       return {
-        mode: 'determinate',
-        percentage: 100,
-        confidenceRange: buildProgressConfidenceRange(100, confidence),
+        mode: 'hidden',
         label: '出错',
         phase: 'failed',
         accentColor: 'error',
@@ -215,43 +175,26 @@ export function assertProgressInvariant(
     }
   }
 
-  if (state === 'thinking' || state === 'receiving-input') {
-    if (progress.mode !== 'indeterminate') {
-      throw new Error(`INVARIANT: ${state} must be indeterminate`)
+  if (ACTIVE_PROGRESS_STATES.has(state)) {
+    if (progress.mode !== 'indeterminate' && progress.mode !== 'determinate') {
+      throw new Error(`INVARIANT: ${state} must be indeterminate or determinate, got ${progress.mode}`)
     }
-    if (progress.percentage != null) {
-      throw new Error(`INVARIANT: ${state} must not expose percentage, got ${progress.percentage}`)
-    }
-  }
-
-  if (state === 'coding') {
-    if (progress.mode !== 'determinate') {
-      throw new Error(`INVARIANT: coding must be determinate, got ${progress.mode}`)
-    }
-    if (progress.percentage == null || progress.percentage < 0 || progress.percentage > 99) {
-      throw new Error(`INVARIANT: coding must be within 0..99, got ${progress.percentage}`)
+    if (progress.mode === 'determinate' && (
+      progress.percentage == null
+      || progress.percentage < 0
+      || progress.percentage > 99
+    )) {
+      throw new Error(`INVARIANT: active progress must be within 0..99, got ${progress.percentage}`)
     }
   }
 
-  if (state === 'validating') {
-    if (progress.mode !== 'determinate' || progress.percentage !== 92) {
-      throw new Error(`INVARIANT: validating must be determinate 92, got ${progress.mode}:${progress.percentage}`)
+  if (state === 'waiting-input' || state === 'awaiting-human' || state === 'stuck' || state === 'error') {
+    if (progress.mode !== 'hidden' || progress.percentage != null) {
+      throw new Error(`INVARIANT: ${state} must have hidden progress`)
     }
   }
 
-  if (state === 'waiting-input' || state === 'awaiting-human') {
-    if (progress.mode !== 'determinate' || progress.percentage !== 98) {
-      throw new Error(`INVARIANT: ${state} must be determinate 98, got ${progress.mode}:${progress.percentage}`)
-    }
-  }
-
-  if (state === 'stuck') {
-    if (progress.mode !== 'determinate' || progress.percentage !== 99) {
-      throw new Error(`INVARIANT: stuck must be determinate 99, got ${progress.mode}:${progress.percentage}`)
-    }
-  }
-
-  if (state === 'completed' || state === 'error') {
+  if (state === 'completed') {
     if (progress.mode !== 'determinate' || progress.percentage !== 100) {
       throw new Error(`INVARIANT: ${state} must be determinate 100, got ${progress.mode}:${progress.percentage}`)
     }
@@ -264,20 +207,6 @@ export function assertProgressInvariant(
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
-}
-
-function normalizeNonNegative(value?: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return 0
-  }
-  return value
-}
-
-function normalizePositive(value?: number): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return undefined
-  }
-  return value
 }
 
 function normalizePercentage(value?: number): number | undefined {

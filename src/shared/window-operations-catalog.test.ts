@@ -30,5 +30,6 @@ describe('WINDOW_OPERATION_CATALOG', () => {
   it('marks destructive operations as danger operations', () => {
     expect(getWindowOperationByKind('close')).toMatchObject({ category: 'danger', danger: true })
     expect(getWindowOperationByKind('kill-process')).toMatchObject({ category: 'danger', danger: true })
+    expect(getWindowOperationByKind('send-safe-keys')).toMatchObject({ category: 'danger', danger: true })
   })
 })

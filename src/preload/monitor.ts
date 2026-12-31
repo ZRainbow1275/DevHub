@@ -2,10 +2,11 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   MonitorPopout,
   MonitorPopoutLayout,
+  MonitorPopoutSnapshotStream,
   MonitorSnapshot,
   MonitorTool,
   MonitorWindowState,
-  ToolMonitorCard
+  PopoutBridgeMessage
 } from '@shared/schemas/r8-runtime'
 
 const monitorApi = {
@@ -26,8 +27,8 @@ const monitorApi = {
     ipcRenderer.on('monitor:snapshot-stream', handler)
     return () => ipcRenderer.removeListener('monitor:snapshot-stream', handler)
   },
-  onPopoutSnapshotStream: (callback: (card: ToolMonitorCard) => void) => {
-    const handler = (_: unknown, card: ToolMonitorCard) => callback(card)
+  onPopoutSnapshotStream: (callback: (payload: MonitorPopoutSnapshotStream) => void) => {
+    const handler = (_: unknown, payload: MonitorPopoutSnapshotStream) => callback(payload)
     ipcRenderer.on('monitor:popout-snapshot-stream', handler)
     return () => ipcRenderer.removeListener('monitor:popout-snapshot-stream', handler)
   }
@@ -35,6 +36,9 @@ const monitorApi = {
 
 contextBridge.exposeInMainWorld('devhub', {
   r8: {
-    monitor: monitorApi
+    monitor: monitorApi,
+    popout: {
+      bridgeMessage: (message: PopoutBridgeMessage) => ipcRenderer.invoke('popout:bridge-message', message)
+    }
   }
 })

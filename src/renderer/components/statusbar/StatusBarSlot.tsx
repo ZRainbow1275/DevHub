@@ -1,5 +1,6 @@
 import type { ComponentType } from 'react'
 import type { StatusTile } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 import {
   AIIcon,
   BellIcon,
@@ -15,6 +16,7 @@ import {
   WindowIcon
 } from '../icons'
 import { StatusBarBadge } from './Badge'
+import { localizeStatusTileLabel, localizeStatusTileTooltip, localizeStatusTileValue } from './statusTileI18n'
 
 interface IconProps {
   className?: string
@@ -50,12 +52,16 @@ interface StatusBarSlotProps {
 }
 
 export function StatusBarSlot({ tile, onAction }: StatusBarSlotProps) {
+  const { t } = useT()
   const Icon = tile.iconToken ? ICONS[tile.iconToken] : undefined
+  const label = localizeStatusTileLabel(tile, t)
+  const tooltip = localizeStatusTileTooltip(tile, t)
+  const value = localizeStatusTileValue(tile, t, document.documentElement.dataset.theme)
   const content = (
     <>
       {Icon && <Icon size={12} className="shrink-0" />}
-      <span className="hidden whitespace-nowrap uppercase tracking-wider text-text-muted sm:inline">{tile.label}</span>
-      <span className="whitespace-nowrap font-mono tabular-nums text-text-primary">{String(tile.value)}</span>
+      <span className="hidden whitespace-nowrap uppercase tracking-wider text-text-muted sm:inline">{label}</span>
+      <span className="whitespace-nowrap font-mono tabular-nums text-text-primary">{value}</span>
       {tile.badgeType && tile.badgeValue !== undefined && (
         <StatusBarBadge type={tile.badgeType} value={tile.badgeValue} />
       )}
@@ -68,7 +74,7 @@ export function StatusBarSlot({ tile, onAction }: StatusBarSlotProps) {
     return (
       <div
         className={className}
-        title={tile.tooltip}
+        title={tooltip}
         data-testid={`status-tile-${tile.id}`}
         data-status-tile-id={tile.id}
         data-status-badge-type={tile.badgeType ?? 'none'}
@@ -84,7 +90,7 @@ export function StatusBarSlot({ tile, onAction }: StatusBarSlotProps) {
     <button
       type="button"
       className={className}
-      title={tile.tooltip}
+      title={tooltip}
       onClick={() => onAction(tile)}
       data-testid={`status-tile-${tile.id}`}
       data-status-tile-id={tile.id}

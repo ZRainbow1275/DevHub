@@ -70,6 +70,21 @@ describe('usePopoutThemeBridge', () => {
     expect(get).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps an isolated promoted port on its boot theme without subscribing to live sync', async () => {
+    const onBridgeMessage = vi.fn(() => () => undefined)
+    const get = vi.fn().mockResolvedValue(themePayload('cyberpunk').settings)
+    Object.assign(window.devhub, {
+      settings: { get },
+      r8: { popout: { onBridgeMessage } }
+    })
+
+    renderHook(() => usePopoutThemeBridge(false))
+
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('cyberpunk'))
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(onBridgeMessage).not.toHaveBeenCalled()
+  })
+
   it('degrades safely when the bridge and settings api are unavailable', () => {
     expect(() => renderHook(() => usePopoutThemeBridge())).not.toThrow()
   })

@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { WindowInfo, WindowOperationKind } from '@shared/types-extended'
 import { ThumbnailWall } from './ThumbnailWall'
 
@@ -39,6 +39,12 @@ const windowFixtures: WindowInfo[] = [
   }
 ]
 
+const originalWindowManager = window.devhub.windowManager
+
+afterEach(() => {
+  Object.assign(window.devhub, { windowManager: originalWindowManager })
+})
+
 function renderWall() {
   const onSelectWindow = vi.fn()
   const onToggleWindowSelection = vi.fn()
@@ -51,6 +57,10 @@ function renderWall() {
       getDisplayName={(windowInfo) => windowInfo.hwnd === 501 ? 'DevHub main' : windowInfo.processName}
       onSelectWindow={onSelectWindow}
       onToggleWindowSelection={onToggleWindowSelection}
+      getExactActionState={(windowInfo) => ({
+        available: windowInfo.hwnd === 501,
+        reason: 'exact target unresolved'
+      })}
       onRunOperation={onRunOperation}
     />
   )
@@ -68,7 +78,7 @@ describe('R8.B ThumbnailWall', () => {
     expect(screen.getAllByText('no-capture')).toHaveLength(3)
     expect(screen.getByText('PID 9001')).toBeInTheDocument()
     expect(screen.getByText('HWND 501')).toBeInTheDocument()
-    expect(screen.getByTestId('vd-monitor-badge-501')).toHaveTextContent('VD current / Mon 1')
+    expect(screen.getByTestId('vd-monitor-badge-501')).toHaveTextContent('虚拟桌面 未知 / 显示器 1')
   })
 
   it('focuses the clicked tile through the existing window operation path', () => {
@@ -78,6 +88,15 @@ describe('R8.B ThumbnailWall', () => {
 
     expect(onSelectWindow).toHaveBeenCalledWith(503)
     expect(onRunOperation).toHaveBeenCalledWith('focus' satisfies WindowOperationKind, windowFixtures[2])
+  })
+
+  it('fails closed for thumbnail danger actions until the exact target is resolved', () => {
+    const { onRunOperation } = renderWall()
+
+    expect(screen.getByTestId('thumbnail-close-502')).toBeDisabled()
+    expect(screen.getByTestId('thumbnail-close-502')).toHaveAttribute('title', 'exact target unresolved')
+    fireEvent.click(screen.getByTestId('thumbnail-close-501'))
+    expect(onRunOperation).toHaveBeenCalledWith('close', windowFixtures[0])
   })
 
   it('supports filter, monitor grouping, refresh interval, and four zoom levels', () => {
@@ -133,5 +152,61 @@ describe('R8.B ThumbnailWall', () => {
     fireEvent.keyDown(secondTile, { key: 'Enter' })
     expect(onSelectWindow).toHaveBeenCalledWith(502)
     expect(onRunOperation).toHaveBeenCalledWith('focus' satisfies WindowOperationKind, windowFixtures[1])
+  })
+
+  it('keeps thumbnail content visible while announcing a typed degraded reason', async () => {
+    const leasedWindow = {
+      ...windowFixtures[0],
+      ownerProcessStartedAt: 1_000,
+      fingerprintHash: '0123456789abcdef',
+      windowLeaseId: 7
+    } as WindowInfo
+    Object.assign(window.devhub, {
+      windowManager: {
+        ...originalWindowManager,
+        getThumbnailsBatch: vi.fn().mockResolvedValue({
+          entries: [{
+            hwnd: leasedWindow.hwnd,
+            fingerprintHash: 'wg_501',
+            thumbnailDataUrl: 'data:image/png;base64,trusted',
+            capturedAt: Date.now(),
+            isStale: true,
+            groupId: null,
+            alias: null,
+            pid: leasedWindow.pid,
+            title: leasedWindow.title,
+            exe: leasedWindow.processName,
+            monitorId: 1,
+            desktopId: 'desktop-current',
+            isOnCurrentDesktop: true
+          }],
+          captured: 0,
+          cacheHits: 1,
+          failed: 1,
+          generatedAt: Date.now(),
+          source: 'cache',
+          unavailableReason: 'E_TIMEOUT:virtual desktop provider'
+        })
+      }
+    })
+
+    render(
+      <ThumbnailWall
+        windows={[leasedWindow]}
+        selectedHwnd={leasedWindow.hwnd}
+        selectedWindows={new Set()}
+        getDisplayName={windowInfo => windowInfo.title}
+        onSelectWindow={vi.fn()}
+        onToggleWindowSelection={vi.fn()}
+        getExactActionState={() => ({ available: true, reason: '' })}
+        onRunOperation={vi.fn()}
+      />
+    )
+
+    expect(await screen.findByTestId('thumbnail-wall-degraded')).toHaveTextContent(
+      'E_TIMEOUT:virtual desktop provider'
+    )
+    expect(screen.getByTestId('thumbnail-tile-501')).toBeInTheDocument()
+    expect(screen.getByTestId('vd-monitor-badge-501')).toHaveAttribute('data-current-desktop', 'true')
   })
 })

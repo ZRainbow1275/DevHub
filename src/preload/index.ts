@@ -1,9 +1,37 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { IPC_CHANNELS, Project, LogEntry, CodingTool, AppSettings, ProjectType, ProjectOpenTarget, type ThemeOption } from '@shared/types'
-import type { GitInfo, ProjectDependencies } from '@shared/types-extended'
+import { drawerMorphToPopoutRequestSchema, drawerMorphToPopoutResultSchema, drawerMorphFromPopoutResultSchema, popoutBridgeMessageSchema } from '@shared/schemas/r8-runtime'
+import { closePreferenceSchema, windowCloseRequestSchema, windowCloseResolveSchema, windowCloseResultSchema, type ClosePreference, type WindowCloseRequest, type WindowCloseResolve, type WindowCloseResult } from '@shared/schemas/window-close'
+import { startupProcessActivationSchema, type StartupProcessActivation } from '@shared/schemas/system-monitor'
+import { osNotificationTestRequestSchema, osNotificationTestResultSchema, resourceNotificationNavigationSchema, type ResourceNotificationNavigation } from '@shared/schemas/notification'
+import {
+  ENVIRONMENT_UPDATE_CHANNELS as updateChannels, environmentUpdateSnapshotSchema as updateSnapshot,
+  environmentUpdatePlanSchema as updatePlan, environmentUpdateOperationSchema as updateOperation,
+  updateCheckRequestSchema, updateAutomaticRequestSchema, updateTargetRequestSchema, updatePrepareRequestSchema,
+  updateVerifyRequestSchema, updateActivateRequestSchema, updateRecheckRequestSchema, updateCancelRequestSchema, updateRecoverRequestSchema,
+  type EnvironmentUpdateApi
+} from '@shared/schemas/environment-update'
+import {
+  IPC_CHANNELS,
+  Project,
+  LogEntry,
+  CodingTool,
+  AppSettings,
+  type AppSettingsUpdate,
+  ProjectOpenTarget,
+  type ProjectScanProgress,
+  type ProjectScanReport,
+  type ProjectScanResult,
+  type ProjectScanStartRequest,
+  type ProjectScanStartResponse,
+  type ProjectWatcherEvent,
+  type ProjectWatcherRuntimeState,
+  type ThemeOption,
+} from '@shared/types'
+import type { GitInfo, ProjectDependencies, ProjectDetailQueryOptions } from '@shared/types-extended'
 import type { FeatureFlagDefinition } from '@shared/feature-flags'
 import type {
   BrowserPopout,
+  BrowserPopoutCreateResult,
   ClaudeCostSummary,
   ClaudeStreamEvent,
   CliOutputEvent,
@@ -27,6 +55,9 @@ import type {
   DashboardSaveLayoutResult,
   DrawerLayoutRecord,
   DrawerState,
+  DrawerTerminalSelection,
+  DrawerDetailSelection,
+  PortDetailTarget,
   FlowEventStreamPayload,
   FlowEventStreamResponse,
   FlowExportResult,
@@ -64,6 +95,26 @@ import type {
   InjectCountdownStreamPayload,
   InjectFirstTimeRequiredPayload,
   InjectResult,
+  ManagedTerminalCapabilities,
+  ManagedTerminalCloseRequest,
+  ManagedTerminalCreateRequest,
+  ManagedTerminalCreateResult,
+  ManagedTerminalExitEvent,
+  ManagedTerminalListResult,
+  ManagedTerminalOperationResult,
+  ManagedTerminalOutputEvent,
+  ManagedTerminalReadRequest,
+  ManagedTerminalReadResult,
+  ManagedTerminalResumeCodexRequest,
+  ManagedTerminalResizeRequest,
+  ManagedTerminalSessionRequest,
+  ManagedTerminalWriteRequest,
+  RequestContinueConfig,
+  RequestContinueConfigSetRequest,
+  RequestContinueArmRequest,
+  RequestContinueArmEntry,
+  RequestContinueDisarmRequest,
+  RequestContinueSchedulerStreamPayload,
   NodeTemplate,
   QueueStats,
   R8IpcChannelDefinition,
@@ -98,10 +149,10 @@ import type {
   MisreportResponse,
   MonitorPopout,
   MonitorPopoutLayout,
+  MonitorPopoutSnapshotStream,
   MonitorSnapshot,
   MonitorTool,
   MonitorWindowState,
-  ToolMonitorCard,
   ResetLearnedWeightsResponse,
   StateAssertionRule,
   StateTransitionEvent,
@@ -152,14 +203,15 @@ import type {
   PermissionExpiryStreamPayload,
   PermissionTtlGrant,
   PanelPopoutSurface,
+  PopoutTarget,
+  PopoutWindowControlRequest,
+  PopoutWindowControlResponse,
   PopoutBridgeMessage,
   PopoutScreenEvent,
   PortPopoutBatchRequest,
   PortPopoutBatchResponse,
   PortPopoutCloseRequest,
   PortPopoutCloseResponse,
-  PortPopoutDemoteRequest,
-  PortPopoutDemoteResponse,
   PortPopoutListResponse,
   PortPopoutOpenRequest,
   PortPopoutOpenResponse,
@@ -177,6 +229,14 @@ import type {
   ZodMigrationStatusResponse,
   ZodValidatePayloadResponse
 } from '@shared/schemas/r8-runtime'
+import type {
+  TabSession,
+  TabGroup,
+  TabBatchEstimate,
+  TabBatchRelaunchResult,
+  TabBatchProgressEvent,
+  TabRecoverableResponse
+} from '@shared/schemas/tab-session'
 import type {
   ExportDiagnosticBundleRequest,
   ExportDiagnosticBundleResponse,
@@ -213,6 +273,9 @@ type R8CommandEvent = {
   uri?: string
   graphKind?: GraphKind
   selectedNodeId?: string
+  scope?: GraphSlice['scope']
+  targetIds?: GraphSlice['targetIds']
+  detail?: Record<string, unknown>
   theme?: ThemeOption
 }
 
@@ -337,8 +400,8 @@ const r8Api = {
       ipcRenderer.on('monitor:snapshot-stream', handler)
       return () => ipcRenderer.removeListener('monitor:snapshot-stream', handler)
     },
-    onPopoutSnapshotStream: (callback: (card: ToolMonitorCard) => void) => {
-      const handler = (_: unknown, card: ToolMonitorCard) => callback(card)
+    onPopoutSnapshotStream: (callback: (payload: MonitorPopoutSnapshotStream) => void) => {
+      const handler = (_: unknown, payload: MonitorPopoutSnapshotStream) => callback(payload)
       ipcRenderer.on('monitor:popout-snapshot-stream', handler)
       return () => ipcRenderer.removeListener('monitor:popout-snapshot-stream', handler)
     }
@@ -356,16 +419,20 @@ const r8Api = {
     savePopoutPosition: (input: PortPopoutPositionSaveRequest): Promise<PortPopoutPositionSaveResponse> => ipcRenderer.invoke('port:popout-position-save', input),
     pinPopout: (input: PortPopoutPinRequest): Promise<PortPopoutPinResponse> => ipcRenderer.invoke('port:popout-pin', input),
     batchPopouts: (input: PortPopoutBatchRequest): Promise<PortPopoutBatchResponse> => ipcRenderer.invoke('port:popout-batch', input),
-    syncPopout: (input: PortPopoutSyncRequest): Promise<PortPopoutSyncResponse> => ipcRenderer.invoke('port:popout-sync', input),
-    demotePopout: (input: PortPopoutDemoteRequest): Promise<PortPopoutDemoteResponse> => ipcRenderer.invoke('port:popout-demote', input)
+    syncPopout: (input: PortPopoutSyncRequest): Promise<PortPopoutSyncResponse> => ipcRenderer.invoke('port:popout-sync', input)
   },
   popout: {
-    create: (request: unknown): Promise<BrowserPopout> => ipcRenderer.invoke('popout:create', request),
+    create: (request: unknown): Promise<BrowserPopoutCreateResult> => ipcRenderer.invoke('popout:create', request),
     close: (windowId: string) => ipcRenderer.invoke('popout:close', { windowId }),
     list: (): Promise<BrowserPopout[]> => ipcRenderer.invoke('popout:list'),
+    getSelfContext: (): Promise<BrowserPopout> => ipcRenderer.invoke('popout:get-self-context'),
+    controlWindow: (windowId: string, action: PopoutWindowControlRequest['action']): Promise<PopoutWindowControlResponse> => ipcRenderer.invoke('popout:window-control', { windowId, action }),
     bridgeMessage: (message: PopoutBridgeMessage) => ipcRenderer.invoke('popout:bridge-message', message),
     onBridgeMessage: (callback: (message: PopoutBridgeMessage) => void) => {
-      const handler = (_: unknown, message: PopoutBridgeMessage) => callback(message)
+      const handler = (_: unknown, message: unknown) => {
+        const parsed = popoutBridgeMessageSchema.safeParse(message)
+        if (parsed.success) callback(parsed.data)
+      }
       ipcRenderer.on('popout:bridge-message', handler)
       return () => ipcRenderer.removeListener('popout:bridge-message', handler)
     },
@@ -376,16 +443,15 @@ const r8Api = {
     },
     pin: (windowId: string, pinned: boolean) => ipcRenderer.invoke('popout:pin', { windowId, pinned }),
     saveBounds: (windowId: string, bounds: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke('popout:save-bounds', { windowId, bounds }),
-    moveToMonitor: (windowId: string, monitorIndex: number) => ipcRenderer.invoke('popout:move-to-monitor', { windowId, monitorIndex }),
-    promoteFromFloating: (floatingId: string, input?: { bounds?: { x: number; y: number; width: number; height: number }; alwaysOnTop?: boolean }) => ipcRenderer.invoke('popout:promote-from-floating', { floatingId, ...input }),
-    demote: (windowId: string) => ipcRenderer.invoke('popout:demote', { windowId })
+    moveToMonitor: (windowId: string, monitorIndex: number) => ipcRenderer.invoke('popout:move-to-monitor', { windowId, monitorIndex })
   },
   panel: {
-    // `target` (kind:value, e.g. `pid:1234`) carries the focused item for detail
-    // surfaces; whole-panel surfaces omit it and use the stable r8-panel target.
-    openPopout: (surface: PanelPopoutSurface, target?: string): Promise<BrowserPopout> => ipcRenderer.invoke('popout:create', {
+    // `targetIdentity` is the canonical Zod identity stored in the sender-bound
+    // BrowserWindow record. `target` is retained only as a legacy display/id hint.
+    openPopout: (surface: PanelPopoutSurface, target?: string, targetIdentity?: PopoutTarget): Promise<BrowserPopout> => ipcRenderer.invoke('popout:create', {
       surface,
       targetId: target ?? `r8-panel-${surface}`,
+      ...(targetIdentity ? { target: targetIdentity } : {}),
       mode: 'browserwindow',
       route: `/panel/${surface}`,
       title: `DevHub ${surface}`
@@ -399,8 +465,22 @@ const r8Api = {
     saveLayout: (name: string, states?: unknown): Promise<DrawerLayoutRecord> => ipcRenderer.invoke('drawer:save-layout', { name, states }),
     loadLayout: (name: string): Promise<DrawerLayoutRecord> => ipcRenderer.invoke('drawer:load-layout', { name }),
     listLayouts: (): Promise<DrawerLayoutRecord[]> => ipcRenderer.invoke('drawer:list-layouts'),
-    morphToPopout: (slot: string, contentId?: string): Promise<{ popoutId: string }> => ipcRenderer.invoke('drawer:morph-to-popout', { slot, contentId }),
-    morphFromPopout: (popoutId: string, slot: string): Promise<{ drawerState: DrawerState }> => ipcRenderer.invoke('drawer:morph-from-popout', { popoutId, slot })
+    morphToPopout: (
+      slot: string,
+      contentId?: string,
+      terminalSelection?: DrawerTerminalSelection,
+      portDetailTarget?: PortDetailTarget,
+      portSelectionRevision?: number,
+      detailSelection?: DrawerDetailSelection
+    ): Promise<{ popoutId: string }> => ipcRenderer.invoke('drawer:morph-to-popout', drawerMorphToPopoutRequestSchema.parse({
+      slot,
+      contentId,
+      terminalSelection,
+      portDetailTarget,
+      portSelectionRevision,
+      detailSelection
+    })).then(result => drawerMorphToPopoutResultSchema.parse(result)),
+    morphFromPopout: (popoutId: string, slot: string): Promise<{ drawerState: DrawerState }> => ipcRenderer.invoke('drawer:morph-from-popout', { popoutId, slot }).then(result => drawerMorphFromPopoutResultSchema.parse(result))
   },
   command: {
     list: (): Promise<CommandPaletteEntry[]> => ipcRenderer.invoke('command:list'),
@@ -591,6 +671,107 @@ const r8Api = {
       const handler = (_: unknown, payload: InjectFirstTimeRequiredPayload) => callback(payload)
       ipcRenderer.on('inject:first-time-required', handler)
       return () => ipcRenderer.removeListener('inject:first-time-required', handler)
+    },
+    // source: 0602/01-spec §3.8 / §4 / §5 — request-continue conservative auto-injection. Extends the
+    // existing R8 inject namespace (window.devhub.r8.inject.requestContinue.*). R9.F1 is default-on, while
+    // config.enabled and first-time consent remain explicit user gates.
+    requestContinue: {
+      getConfig: (): Promise<RequestContinueConfig> => ipcRenderer.invoke('inject:request-continue-config-get'),
+      setConfig: (input: RequestContinueConfigSetRequest): Promise<{ success: boolean; config: RequestContinueConfig }> => ipcRenderer.invoke('inject:request-continue-config-set', input),
+      arm: (input: RequestContinueArmRequest): Promise<{ transition: unknown; entry: RequestContinueArmEntry | null }> => ipcRenderer.invoke('inject:request-continue-arm', input),
+      disarm: (input: RequestContinueDisarmRequest): Promise<{ transition: unknown }> => ipcRenderer.invoke('inject:request-continue-disarm', input),
+      list: (): Promise<{ entries: RequestContinueArmEntry[] }> => ipcRenderer.invoke('inject:request-continue-list'),
+      onSchedulerEvent: (callback: (payload: RequestContinueSchedulerStreamPayload) => void) => {
+        const handler = (_: unknown, payload: RequestContinueSchedulerStreamPayload) => callback(payload)
+        ipcRenderer.on('inject:request-continue-scheduler-stream', handler)
+        return () => ipcRenderer.removeListener('inject:request-continue-scheduler-stream', handler)
+      },
+      // alias for the cancellable-countdown surface: the scheduler-state stream carries the countdown
+      // fields while schedulerState === 'injecting' (countdownTotalMs / countdownRemainingMs / canCancel).
+      onCountdown: (callback: (payload: RequestContinueSchedulerStreamPayload) => void) => {
+        const handler = (_: unknown, payload: RequestContinueSchedulerStreamPayload) => callback(payload)
+        ipcRenderer.on('inject:request-continue-scheduler-stream', handler)
+        return () => ipcRenderer.removeListener('inject:request-continue-scheduler-stream', handler)
+      }
+    }
+  },
+  // source: 0602/03-spec §4 — external-terminal launcher (window.devhub.r8.terminal.*).
+  terminal: {
+    detect: () => ipcRenderer.invoke('terminal:detect'),
+    launch: (spec: unknown) => ipcRenderer.invoke('terminal:launch', spec),
+    openWorkdir: (cwd: string) => ipcRenderer.invoke('terminal:open-workdir', { cwd }),
+    managed: {
+      capabilities: (): Promise<ManagedTerminalCapabilities> => ipcRenderer.invoke('terminal:managed-capabilities'),
+      list: (): Promise<ManagedTerminalListResult> => ipcRenderer.invoke('terminal:managed-list'),
+      subscribe: (input: ManagedTerminalSessionRequest): Promise<ManagedTerminalOperationResult> => ipcRenderer.invoke('terminal:managed-subscribe', input),
+      unsubscribe: (input: ManagedTerminalSessionRequest): Promise<ManagedTerminalOperationResult> => ipcRenderer.invoke('terminal:managed-unsubscribe', input),
+      create: (input: ManagedTerminalCreateRequest): Promise<ManagedTerminalCreateResult> => ipcRenderer.invoke('terminal:managed-create', input),
+      resumeCodex: (input: ManagedTerminalResumeCodexRequest): Promise<ManagedTerminalCreateResult> => ipcRenderer.invoke('terminal:managed-resume-codex', input),
+      read: (input: ManagedTerminalReadRequest): Promise<ManagedTerminalReadResult> => ipcRenderer.invoke('terminal:managed-read', input),
+      write: (input: ManagedTerminalWriteRequest): Promise<ManagedTerminalOperationResult> => ipcRenderer.invoke('terminal:managed-write', input),
+      resize: (input: ManagedTerminalResizeRequest): Promise<ManagedTerminalOperationResult> => ipcRenderer.invoke('terminal:managed-resize', input),
+      close: (input: ManagedTerminalCloseRequest): Promise<ManagedTerminalOperationResult> => ipcRenderer.invoke('terminal:managed-close', input),
+      onOutput: (listener: (payload: ManagedTerminalOutputEvent) => void) => {
+        const wrapped = (_event: Electron.IpcRendererEvent, payload: ManagedTerminalOutputEvent) => listener(payload)
+        ipcRenderer.on('terminal:managed-output', wrapped)
+        return () => ipcRenderer.removeListener('terminal:managed-output', wrapped)
+      },
+      onExit: (listener: (payload: ManagedTerminalExitEvent) => void) => {
+        const wrapped = (_event: Electron.IpcRendererEvent, payload: ManagedTerminalExitEvent) => listener(payload)
+        ipcRenderer.on('terminal:managed-exit', wrapped)
+        return () => ipcRenderer.removeListener('terminal:managed-exit', wrapped)
+      }
+    }
+  },
+  // source: 0602/03-spec §4 — ConsoleBridge read/inject (window.devhub.r8.console.*).
+  console: {
+    readTail: (input: { pid: number; lines?: number; maxChars?: number }) => ipcRenderer.invoke('console:read-tail', input),
+    targetCapability: (input: { pid: number }) => ipcRenderer.invoke('console:target-capability', input),
+    probe: () => ipcRenderer.invoke('console:probe')
+  },
+  // source: 0602/05-spec §4 / §5 — F4 Tab persistence (window.devhub.r8.tab.*). DIRECT sibling under
+  // r8Api (NOT nested under r8.r8). All state round-trips through the main process; no localStorage.
+  tab: {
+    list: (): Promise<TabSession[]> => ipcRenderer.invoke('tab:list'),
+    get: (id: string): Promise<TabSession | null> => ipcRenderer.invoke('tab:get', { id }),
+    upsert: (session: unknown): Promise<TabSession> => ipcRenderer.invoke('tab:upsert', session),
+    delete: (id: string): Promise<{ deleted: boolean }> => ipcRenderer.invoke('tab:delete', { id }),
+    reorder: (order: Array<{ id: string; sortIndex: number }>): Promise<TabSession[]> => ipcRenderer.invoke('tab:reorder', { order }),
+    groupList: (): Promise<TabGroup[]> => ipcRenderer.invoke('tab:group-list'),
+    groupUpsert: (group: unknown): Promise<TabGroup> => ipcRenderer.invoke('tab:group-upsert', group),
+    groupDelete: (id: string): Promise<{ deleted: boolean }> => ipcRenderer.invoke('tab:group-delete', { id }),
+    captureCurrent: (input: unknown): Promise<TabSession> => ipcRenderer.invoke('tab:capture-current', input),
+    relaunch: (input: { id: string; reattachIfRunning?: boolean; confirmedBy: string }): Promise<TabBatchRelaunchResult> => ipcRenderer.invoke('tab:relaunch', input),
+    batchEstimate: (request: unknown): Promise<TabBatchEstimate> => ipcRenderer.invoke('tab:batch-estimate', request),
+    batchRelaunch: (request: unknown): Promise<TabBatchRelaunchResult> => ipcRenderer.invoke('tab:batch-relaunch', request),
+    listRecoverable: (): Promise<TabRecoverableResponse> => ipcRenderer.invoke('tab:list-recoverable'),
+    // recover = pre-recovery snapshot + batch relaunch (05-spec §5.5). Used by the dirty-recovery prompt.
+    recover: (request: unknown): Promise<TabBatchRelaunchResult> => ipcRenderer.invoke('tab:recover', request),
+    onBatchProgress: (callback: (event: TabBatchProgressEvent) => void) => {
+      const handler = (_: unknown, event: TabBatchProgressEvent) => callback(event)
+      ipcRenderer.on('tab:batch-progress', handler)
+      return () => ipcRenderer.removeListener('tab:batch-progress', handler)
+    }
+  },
+  // source: 0602/04-spec §4 — F3 Profile (launch-time injection only; NO global config rewrite).
+  profile: {
+    list: (targetCli?: string) => ipcRenderer.invoke('profile:list', targetCli ? { targetCli } : {}),
+    get: (id: string) => ipcRenderer.invoke('profile:get', { id }),
+    create: (profile: unknown) => ipcRenderer.invoke('profile:create', profile),
+    update: (profile: unknown) => ipcRenderer.invoke('profile:update', profile),
+    remove: (id: string, confirmedBy: string) => ipcRenderer.invoke('profile:delete', { id, confirmedBy }),
+    activate: (id: string) => ipcRenderer.invoke('profile:activate', { id }),
+    getActive: (targetCli: string) => ipcRenderer.invoke('profile:get-active', { targetCli }),
+    safetySummary: (input: { id: string; chosenWorkdir?: string; terminalKind?: string; confirmedBy?: string }) => ipcRenderer.invoke('profile:safety-summary', input),
+    launch: (input: { id: string; chosenWorkdir?: string; terminalKind?: string; title?: string; confirmedBy?: string }) => ipcRenderer.invoke('profile:launch', input),
+    listMcp: (id: string) => ipcRenderer.invoke('profile:list-mcp', { id }),
+    listSkills: (id: string) => ipcRenderer.invoke('profile:list-skills', { id }),
+    l1Unlock: (confirmedBy: string, ttlMs?: number) => ipcRenderer.invoke('profile:l1-unlock', { confirmedBy, ttlMs }),
+    l1Status: () => ipcRenderer.invoke('profile:l1-status'),
+    onChanged: (listener: (payload: { targetCli?: string; profileId?: string; kind: string }) => void) => {
+      const wrapped = (_event: Electron.IpcRendererEvent, payload: { targetCli?: string; profileId?: string; kind: string }) => listener(payload)
+      ipcRenderer.on('profile:changed', wrapped)
+      return () => ipcRenderer.removeListener('profile:changed', wrapped)
     }
   },
   topology: {
@@ -643,6 +824,15 @@ const r8Api = {
     }
   },
   notify: {
+    testOs: (input: { confirm: true }) => ipcRenderer.invoke('notify:test-os', osNotificationTestRequestSchema.parse(input)).then(value => osNotificationTestResultSchema.parse(value)),
+    onResourceNavigation: (callback: (event: ResourceNotificationNavigation) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        const parsed = resourceNotificationNavigationSchema.safeParse(payload)
+        if (parsed.success && parsed.data.expiresAt > Date.now()) callback(parsed.data)
+      }
+      ipcRenderer.on('notification:navigate-resource', handler)
+      return () => ipcRenderer.removeListener('notification:navigate-resource', handler)
+    },
     emit: (notification: unknown): Promise<NotifyEmitResponse> => ipcRenderer.invoke('notify:emit', notification),
     list: (input?: { since?: number; level?: NotificationLevel; includeDismissed?: boolean }): Promise<DevhubNotification[]> => ipcRenderer.invoke('notify:list', input),
     dismiss: (notificationId: string) => ipcRenderer.invoke('notify:dismiss', { notificationId }),
@@ -782,12 +972,13 @@ type R8Api = typeof r8Api
 
 export type { FeatureFlagDefinition, R8Api }
 
-const isDevObservabilityEnabled = process.env.NODE_ENV !== 'production'
-  || process.env.ENABLE_DEV_OBS === '1'
-  || process.argv.includes('--enable-dev-obs')
+// Main passes its actual packaged/opt-in decision to every full-preload window.
+const isDevObservabilityEnabled = process.argv.includes('--enable-dev-obs')
 
 const PROJECT_GIT_INFO_TTL_MS = 60_000
 const PROJECT_GIT_INFO_BATCH_DELAY_MS = 100
+const PROJECT_GIT_INFO_BATCH_LIMIT = 64
+const ASYNC_CACHE_LIMIT = 128
 const TAGS_LIST_TTL_MS = 15_000
 const GROUPS_LIST_TTL_MS = 15_000
 const TOOL_STATUS_TTL_MS = 10_000
@@ -798,14 +989,9 @@ interface AsyncCacheEntry<T> {
   value: T | undefined
 }
 
-interface GitInfoRequestOptions {
-  force?: boolean
-}
-
-interface GitInfoBatchResult {
-  path: string
-  info: GitInfo | null
-}
+type GitInfoBatchResult =
+  | { path: string; ok: true; info: GitInfo | null }
+  | { path: string; ok: false; error: string }
 
 interface PendingGitInfoRequest {
   path: string
@@ -830,13 +1016,27 @@ function getAsyncCacheEntry<T>(
   return cache.get(key)
 }
 
+function setBoundedAsyncCacheEntry<T>(
+  cache: Map<string, AsyncCacheEntry<T>>,
+  key: string,
+  entry: AsyncCacheEntry<T>
+): void {
+  cache.delete(key)
+  cache.set(key, entry)
+  while (cache.size > ASYNC_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
+
 function setAsyncCacheValue<T>(
   cache: Map<string, AsyncCacheEntry<T>>,
   key: string,
   value: T,
   ttlMs: number
 ): void {
-  cache.set(key, {
+  setBoundedAsyncCacheEntry(cache, key, {
     expiresAt: Date.now() + ttlMs,
     promise: null,
     value
@@ -861,8 +1061,9 @@ function updateCachedStringList(
 }
 
 function flushGitInfoBatch(): void {
-  const requests = Array.from(pendingGitInfoBatch.values())
-  pendingGitInfoBatch.clear()
+  const batch = Array.from(pendingGitInfoBatch.entries()).slice(0, PROJECT_GIT_INFO_BATCH_LIMIT)
+  const requests = batch.map(([, request]) => request)
+  for (const [key] of batch) pendingGitInfoBatch.delete(key)
   gitInfoBatchTimer = null
 
   if (requests.length === 0) {
@@ -872,16 +1073,29 @@ function flushGitInfoBatch(): void {
   void ipcRenderer.invoke('project:get-git-info-batch', requests.map((request) => request.path))
     .then((results: GitInfoBatchResult[]) => {
       const resultsByKey = new Map(
-        results.map((result) => [getCacheKey(result.path), result.info] as const)
+        results.map((result) => [getCacheKey(result.path), result] as const)
       )
 
       for (const request of requests) {
-        request.resolve(resultsByKey.get(getCacheKey(request.path)) ?? null)
+        const result = resultsByKey.get(getCacheKey(request.path))
+        if (!result) {
+          request.reject(Object.assign(new Error('E_GIT_INFO_UNAVAILABLE'), { code: 'E_GIT_INFO_UNAVAILABLE' }))
+        } else if (result.ok) {
+          request.resolve(result.info)
+        } else {
+          const code = /^E_[A-Z0-9_]+$/.test(result.error) ? result.error : 'E_GIT_INFO_UNAVAILABLE'
+          request.reject(Object.assign(new Error(code), { code }))
+        }
       }
     })
     .catch((error: unknown) => {
       for (const request of requests) {
         request.reject(error)
+      }
+    })
+    .finally(() => {
+      if (pendingGitInfoBatch.size > 0 && gitInfoBatchTimer === null) {
+        gitInfoBatchTimer = setTimeout(flushGitInfoBatch, 0)
       }
     })
 }
@@ -916,28 +1130,33 @@ async function loadCachedValue<T>(
     return current.value
   }
 
-  if (current?.promise) {
+  if (!force && current?.promise) {
     return current.promise
   }
 
   const pending = loader()
     .then((value) => {
-      setAsyncCacheValue(cache, key, value, ttlMs)
+      if (cache.get(key)?.promise === pending) {
+        setAsyncCacheValue(cache, key, value, ttlMs)
+      }
       return value
     })
     .catch((error) => {
-      if (current?.value !== undefined) {
-        cache.set(key, {
-          ...current,
-          promise: null
-        })
-      } else {
-        cache.delete(key)
+      if (cache.get(key)?.promise === pending) {
+        if (current?.value !== undefined) {
+          setBoundedAsyncCacheEntry(cache, key, {
+            ...current,
+            expiresAt: 0,
+            promise: null
+          })
+        } else {
+          cache.delete(key)
+        }
       }
       throw error
     })
 
-  cache.set(key, {
+  setBoundedAsyncCacheEntry(cache, key, {
     expiresAt: current?.expiresAt ?? 0,
     promise: pending,
     value: current?.value
@@ -964,6 +1183,18 @@ const devObsApi = {
 
 // Expose protected methods to renderer
 contextBridge.exposeInMainWorld('devhub', {
+  environmentUpdates: {
+    inventory: () => ipcRenderer.invoke(updateChannels.inventory).then(value => updateSnapshot.parse(value)),
+    check: request => ipcRenderer.invoke(updateChannels.check, updateCheckRequestSchema.parse(request)).then(value => updateSnapshot.parse(value)),
+    setAutomatic: request => ipcRenderer.invoke(updateChannels.setAutomatic, updateAutomaticRequestSchema.parse(request)).then(value => updateSnapshot.parse(value)),
+    plan: request => ipcRenderer.invoke(updateChannels.plan, updateTargetRequestSchema.parse(request)).then(value => updatePlan.parse(value)),
+    prepare: request => ipcRenderer.invoke(updateChannels.prepare, updatePrepareRequestSchema.parse(request)).then(value => updateOperation.parse(value)),
+    verify: request => ipcRenderer.invoke(updateChannels.verify, updateVerifyRequestSchema.parse(request)).then(value => updateOperation.parse(value)),
+    activate: request => ipcRenderer.invoke(updateChannels.activate, updateActivateRequestSchema.parse(request)).then(value => updateOperation.parse(value)),
+    recheck: request => ipcRenderer.invoke(updateChannels.recheck, updateRecheckRequestSchema.parse(request)).then(value => updateSnapshot.parse(value)),
+    cancel: request => ipcRenderer.invoke(updateChannels.cancel, updateCancelRequestSchema.parse(request)).then(value => updateSnapshot.parse(value)),
+    recover: request => ipcRenderer.invoke(updateChannels.recover, updateRecoverRequestSchema.parse(request)).then(value => updateSnapshot.parse(value))
+  } satisfies EnvironmentUpdateApi,
   // ==================== Projects ====================
   projects: {
     list: (): Promise<Project[]> => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
@@ -980,57 +1211,81 @@ contextBridge.exposeInMainWorld('devhub', {
     update: (id: string, updates: Partial<Project>): Promise<Project | undefined> =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_UPDATE, id, updates),
 
-    scan: (scanPath?: string): Promise<Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>> =>
+    scan: (scanPath?: string): Promise<ProjectScanResult[]> =>
       ipcRenderer.invoke('projects:scan', scanPath),
 
-    scanDirectory: (dirPath: string): Promise<Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>> =>
+    scanDirectory: (dirPath: string): Promise<ProjectScanResult[]> =>
       ipcRenderer.invoke('projects:scan-directory', dirPath),
 
     // 智能项目发现（包括 VSCode 最近打开、pnpm/npm 链接等）
-    discover: (): Promise<Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>> =>
+    discover: (): Promise<ProjectScanResult[]> =>
       ipcRenderer.invoke('projects:discover'),
+
+    startScan: (request: ProjectScanStartRequest): Promise<ProjectScanStartResponse> =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SCAN_START, request),
+
+    cancelScan: (jobId: string): Promise<{ cancelled: boolean }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SCAN_CANCEL, { jobId }),
+
+    getScanStatus: (): Promise<ProjectScanProgress> =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SCAN_STATUS),
+
+    onScanProgress: (callback: (progress: ProjectScanProgress) => void) => {
+      const handler = (_: unknown, progress: ProjectScanProgress) => callback(progress)
+      ipcRenderer.on(IPC_CHANNELS.PROJECTS_SCAN_PROGRESS, handler)
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.PROJECTS_SCAN_PROGRESS, handler)
+    },
+
+    onScanFinished: (callback: (report: ProjectScanReport) => void) => {
+      const handler = (_: unknown, report: ProjectScanReport) => callback(report)
+      ipcRenderer.on(IPC_CHANNELS.PROJECTS_SCAN_FINISHED, handler)
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.PROJECTS_SCAN_FINISHED, handler)
+    },
 
     // Git info and dependency parsing
     getGitInfo: (
       projectPath: string,
-      options?: GitInfoRequestOptions
+      options?: ProjectDetailQueryOptions
     ): Promise<GitInfo | null> =>
       loadCachedValue(
         projectGitInfoCache,
         getCacheKey(projectPath),
         PROJECT_GIT_INFO_TTL_MS,
         () => options?.force === true
-          ? ipcRenderer.invoke('project:get-git-info', projectPath)
+          ? ipcRenderer.invoke('project:get-git-info', projectPath, options)
           : loadBatchedGitInfo(projectPath),
         options?.force === true
       ),
 
-    getDependencies: (projectPath: string): Promise<ProjectDependencies | null> =>
-      ipcRenderer.invoke('project:get-dependencies', projectPath),
+    getDependencies: (projectPath: string, options?: ProjectDetailQueryOptions): Promise<ProjectDependencies | null> =>
+      ipcRenderer.invoke('project:get-dependencies', projectPath, options),
 
     openIn: (projectPath: string, target: ProjectOpenTarget): Promise<boolean> =>
       ipcRenderer.invoke('project:open-in-editor', { projectPath, target }),
 
     // 监听首次启动自动发现结果
-    onAutoDiscovered: (callback: (projects: Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>) => void) => {
-      const handler = (_: unknown, projects: Array<{ path: string; name: string; scripts: string[]; projectType: ProjectType }>) => callback(projects)
+    onAutoDiscovered: (callback: (projects: ProjectScanResult[]) => void) => {
+      const handler = (_: unknown, projects: ProjectScanResult[]) => callback(projects)
       ipcRenderer.on('projects:auto-discovered', handler)
       return () => ipcRenderer.removeListener('projects:auto-discovered', handler)
     },
 
     // Project watcher API
     watcher: {
-      start: (watchPaths?: string[]): Promise<{ running: boolean }> =>
+      start: (watchPaths?: string[]): Promise<ProjectWatcherRuntimeState> =>
         ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_WATCHER_START, watchPaths),
 
-      stop: (): Promise<{ running: boolean }> =>
+      stop: (): Promise<ProjectWatcherRuntimeState> =>
         ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_WATCHER_STOP),
 
-      status: (): Promise<{ running: boolean }> =>
+      status: (): Promise<ProjectWatcherRuntimeState> =>
         ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_WATCHER_STATUS),
 
-      onDetected: (callback: (events: Array<{ type: 'added' | 'removed'; dirPath: string; detections: Array<{ projectType: ProjectType; name: string; scripts: string[] }> }>) => void) => {
-        const handler = (_: unknown, events: Array<{ type: 'added' | 'removed'; dirPath: string; detections: Array<{ projectType: ProjectType; name: string; scripts: string[] }> }>) => callback(events)
+      revalidate: (): Promise<ProjectWatcherEvent[]> =>
+        ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_WATCHER_REVALIDATE),
+
+      onDetected: (callback: (events: ProjectWatcherEvent[]) => void) => {
+        const handler = (_: unknown, events: ProjectWatcherEvent[]) => callback(events)
         ipcRenderer.on(IPC_CHANNELS.PROJECTS_WATCHER_DETECTED, handler)
         return () => ipcRenderer.removeListener(IPC_CHANNELS.PROJECTS_WATCHER_DETECTED, handler)
       }
@@ -1062,6 +1317,10 @@ contextBridge.exposeInMainWorld('devhub', {
   logs: {
     subscribe: (projectId: string): void => {
       ipcRenderer.send('log:subscribe', projectId)
+    },
+
+    unsubscribe: (projectId: string): void => {
+      ipcRenderer.send('log:unsubscribe', projectId)
     },
 
     onEntry: (callback: (entry: LogEntry) => void) => {
@@ -1097,9 +1356,10 @@ contextBridge.exposeInMainWorld('devhub', {
 
   // ==================== Settings ====================
   settings: {
+    lowMemoryRenderingSupported: process.platform === 'win32' && process.arch === 'x64',
     get: (): Promise<AppSettings> => ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_GET),
 
-    update: (updates: Partial<AppSettings>): Promise<AppSettings> =>
+    update: (updates: AppSettingsUpdate): Promise<AppSettings> =>
       ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_UPDATE, updates)
   },
 
@@ -1168,16 +1428,46 @@ contextBridge.exposeInMainWorld('devhub', {
 
   // ==================== Window Controls ====================
   window: {
+    takeStartupProcess: (): Promise<StartupProcessActivation> => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_TAKE_STARTUP_PROCESS)
+      .then(value => startupProcessActivationSchema.parse(value)),
+    setClosePreference: (input: ClosePreference): Promise<AppSettings> => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_SET_CLOSE_PREFERENCE, closePreferenceSchema.parse(input)),
     minimize: (): void => ipcRenderer.send(IPC_CHANNELS.WINDOW_MINIMIZE),
     maximize: (): void => ipcRenderer.send(IPC_CHANNELS.WINDOW_MAXIMIZE),
     close: (): void => ipcRenderer.send(IPC_CHANNELS.WINDOW_CLOSE),
     hideToTray: (): void => ipcRenderer.send(IPC_CHANNELS.WINDOW_HIDE_TO_TRAY),
     forceClose: (): void => ipcRenderer.send(IPC_CHANNELS.WINDOW_FORCE_CLOSE),
-    onCloseConfirm: (callback: () => void) => {
-      const handler = () => callback()
+    resolveClose: (input: WindowCloseResolve): Promise<WindowCloseResult> => ipcRenderer
+      .invoke(IPC_CHANNELS.WINDOW_RESOLVE_CLOSE, windowCloseResolveSchema.parse(input))
+      .then(value => windowCloseResultSchema.parse(value)),
+    onCloseConfirm: (callback: (request: WindowCloseRequest) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, input: unknown) => {
+        const parsed = windowCloseRequestSchema.safeParse(input)
+        if (parsed.success) callback(parsed.data)
+      }
       ipcRenderer.on(IPC_CHANNELS.WINDOW_CLOSE_CONFIRM, handler)
       return () => ipcRenderer.removeListener(IPC_CHANNELS.WINDOW_CLOSE_CONFIRM, handler)
-    }
+    },
+    onCloseResult: (callback: (result: WindowCloseResult) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, input: unknown) => {
+        const parsed = windowCloseResultSchema.safeParse(input)
+        if (parsed.success) callback(parsed.data)
+      }
+      ipcRenderer.on(IPC_CHANNELS.WINDOW_CLOSE_RESULT, handler)
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.WINDOW_CLOSE_RESULT, handler)
+    },
+    onWorkbenchCheckout: (canRelease: () => boolean) => {
+      const handler = (event: Electron.IpcRendererEvent) => {
+        if (!process.isMainFrame || event.ports.length !== 1) {
+          for (const port of event.ports) port.close()
+          return
+        }
+        let ready = false
+        try { ready = canRelease() === true } catch { /* an unreadable owner retains the workbench */ }
+        event.ports[0].postMessage(ready)
+      }
+      ipcRenderer.on(IPC_CHANNELS.WINDOW_WORKBENCH_CHECKOUT, handler)
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.WINDOW_WORKBENCH_CHECKOUT, handler)
+    },
   },
 
   // ==================== Extended APIs ====================

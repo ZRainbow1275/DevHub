@@ -5,8 +5,8 @@ import { Command } from '../../integrations/cmdk-bridge'
 import { Icon } from '../icon'
 import { KeyboardNavGroup } from '../a11y/KeyboardNavGroup'
 import type { CommandHistoryEntry, CommandPaletteEntry } from '@shared/schemas/r8-runtime'
-import { dispatchPortPopoutRequest } from '../popout/port-popout-events'
 import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 import {
   buildCommandItemValue,
   buildCommandSearchText,
@@ -21,16 +21,16 @@ interface R8CommandPaletteProps {
   returnFocusTo?: HTMLElement | null
 }
 
-const CATEGORY_LABELS: Record<CommandPaletteEntry['category'], string> = {
-  'ai-action': 'AI 动作',
-  diagnostics: '诊断',
-  history: '最近',
-  monitor: '命令',
-  navigation: '跳转',
-  port: '端口',
-  process: '进程',
-  settings: '设置',
-  window: '窗口'
+const CATEGORY_LABEL_KEYS: Record<CommandPaletteEntry['category'], TranslationKey> = {
+  'ai-action': 'cmdk.categories.aiAction',
+  diagnostics: 'cmdk.categories.diagnostics',
+  history: 'cmdk.categories.history',
+  monitor: 'cmdk.categories.monitor',
+  navigation: 'cmdk.categories.navigation',
+  port: 'cmdk.categories.port',
+  process: 'cmdk.categories.process',
+  settings: 'cmdk.categories.settings',
+  window: 'cmdk.categories.window'
 }
 
 const CATEGORY_ICONS: Record<CommandPaletteEntry['category'], string> = {
@@ -48,8 +48,8 @@ const CATEGORY_ICONS: Record<CommandPaletteEntry['category'], string> = {
 type CommandScopePrefix = '>' | '@' | '#' | '!'
 
 interface CommandScopeFilter {
-  label: string
-  description: string
+  labelKey: TranslationKey
+  descriptionKey: TranslationKey
   matches: (entry: CommandPaletteEntry) => boolean
 }
 
@@ -69,32 +69,85 @@ function isAiCommandEntry(entry: CommandPaletteEntry): boolean {
 
 const COMMAND_SCOPE_FILTERS: Record<CommandScopePrefix, CommandScopeFilter> = {
   '>': {
-    label: '动作范围',
-    description: '导航、监控与诊断命令',
+    labelKey: 'cmdk.scopes.action.label',
+    descriptionKey: 'cmdk.scopes.action.description',
     matches: (entry) => COMMAND_ACTION_CATEGORIES.has(entry.category)
   },
   '@': {
-    label: 'AI 范围',
-    description: 'AI、模型与代理相关命令',
+    labelKey: 'cmdk.scopes.ai.label',
+    descriptionKey: 'cmdk.scopes.ai.description',
     matches: isAiCommandEntry
   },
   '#': {
-    label: '对象范围',
-    description: '端口、进程与窗口对象命令',
+    labelKey: 'cmdk.scopes.object.label',
+    descriptionKey: 'cmdk.scopes.object.description',
     matches: (entry) => COMMAND_OBJECT_CATEGORIES.has(entry.category)
   },
   '!': {
-    label: '确认范围',
-    description: '需要确认的高风险命令',
+    labelKey: 'cmdk.scopes.confirm.label',
+    descriptionKey: 'cmdk.scopes.confirm.description',
     matches: (entry) => entry.requiresConfirmation
   }
 }
 
-function parsePortPopoutCommand(query: string): number | null {
-  const match = query.trim().match(/^popout\s+(\d{1,5})$/i)
-  if (!match) return null
-  const port = Number(match[1])
-  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
+interface CommandTranslationSpec {
+  title: TranslationKey
+  description?: TranslationKey
+}
+
+const COMMAND_TRANSLATIONS: Readonly<Record<string, CommandTranslationSpec>> = {
+  'popout.port': { title: 'cmdk.commands.popoutPort' },
+  'topology.global': { title: 'cmdk.commands.topologyGlobal' },
+  'topology.flow': { title: 'cmdk.commands.topologyFlow' },
+  'drawer.notifications': { title: 'cmdk.commands.drawerNotifications' },
+  'drawer.observability': { title: 'cmdk.commands.drawerObservability' },
+  'drawer.statusbar': { title: 'cmdk.commands.drawerStatusbar' },
+  'dashboard.open': { title: 'cmdk.commands.dashboardOpen' },
+  'dashboard.layout.default': { title: 'cmdk.commands.dashboardDefault' },
+  'dashboard.layout.minimal': { title: 'cmdk.commands.dashboardMinimal' },
+  'dashboard.layout.monitor-focus': { title: 'cmdk.commands.dashboardMonitorFocus' },
+  'dashboard.layout.ai-focus': { title: 'cmdk.commands.dashboardAiFocus' },
+  'theme.apply.constructivism': { title: 'cmdk.commands.themeConstructivism' },
+  'theme.apply.modern-light': { title: 'cmdk.commands.themeModernLight' },
+  'theme.apply.warm-light': { title: 'cmdk.commands.themeWarmLight' },
+  'theme.apply.cyberpunk': { title: 'cmdk.commands.themeCyberpunk' },
+  'theme.apply.swiss': { title: 'cmdk.commands.themeSwiss' },
+  'theme.apply.dark': { title: 'cmdk.commands.themeDark' },
+  'theme.apply.light': { title: 'cmdk.commands.themeLight' },
+  'process.view.tree': { title: 'cmdk.commands.processTree' },
+  'process.view.treemap': { title: 'cmdk.commands.processTreemap' },
+  'process.batch.tag': { title: 'cmdk.commands.processBatchTag' },
+  'process.scan-mode.toggle': { title: 'cmdk.commands.processScanMode' },
+  'window.batch.focus-filtered': { title: 'cmdk.commands.windowFocusFiltered' },
+  'profile.open': { title: 'cmdk.commands.profileOpen' },
+  'profile.new': { title: 'cmdk.commands.profileNew' },
+  'profile.launch': { title: 'cmdk.commands.profileLaunch' },
+  'tabs.batch-relaunch': { title: 'cmdk.commands.tabsBatchRelaunch' },
+  'tabs.capture-current': { title: 'cmdk.commands.tabsCaptureCurrent' },
+  'tabs.relaunch-this': { title: 'cmdk.commands.tabsRelaunchThis' },
+  'request-continue.arm': {
+    title: 'cmdk.commands.requestContinueArm',
+    description: 'cmdk.commands.requestContinueArmDescription',
+  },
+  'request-continue.disarm': {
+    title: 'cmdk.commands.requestContinueDisarm',
+    description: 'cmdk.commands.requestContinueDisarmDescription',
+  },
+}
+
+function localizeCommandEntry(
+  entry: CommandPaletteEntry,
+  translate: (key: TranslationKey, fallback?: string) => string,
+): CommandPaletteEntry {
+  const translation = COMMAND_TRANSLATIONS[entry.id]
+  if (!translation) return entry
+  return {
+    ...entry,
+    title: translate(translation.title, entry.title),
+    description: translation.description
+      ? translate(translation.description, entry.description)
+      : entry.description,
+  }
 }
 
 function parseCommandScopePrefix(query: string): ParsedCommandScopePrefix | null {
@@ -153,7 +206,8 @@ function HighlightedCommandTitle({ title, ranges }: { title: string; ranges: rea
 }
 
 function CommandGroupHeading({ category, count }: { category: CommandPaletteEntry['category']; count: number }) {
-  const label = CATEGORY_LABELS[category]
+  const { t } = useT()
+  const label = t(CATEGORY_LABEL_KEYS[category])
   return (
     <span className="flex items-center justify-between gap-3 text-xs text-text-muted" data-testid={`cmdk-group-${category}-heading`}>
       <span className="inline-flex min-w-0 items-center gap-2">
@@ -171,24 +225,37 @@ function CommandGroupHeading({ category, count }: { category: CommandPaletteEntr
 }
 
 export function R8CommandPalette({ open, onClose, returnFocusTo = null }: R8CommandPaletteProps) {
-  const { t } = useT()
+  const { t, locale } = useT()
   const [entries, setEntries] = useState<CommandPaletteEntry[]>([])
   const [historyEntries, setHistoryEntries] = useState<CommandHistoryEntry[]>([])
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const uriQuery = query.trim()
   const canResolveUri = /^devhub:\/\/[a-z-]+\/[^?]+(?:\?.*)?$/i.test(uriQuery)
-  const cmdkPopoutPort = useMemo(() => parsePortPopoutCommand(uriQuery), [uriQuery])
   const scopePrefix = useMemo(() => parseCommandScopePrefix(query), [query])
+  const localizedEntries = useMemo(
+    () => entries.map(entry => localizeCommandEntry(entry, t)),
+    [entries, t],
+  )
   const grouped = useMemo(() => {
     const groups = new Map<CommandPaletteEntry['category'], CommandRenderEntry[]>()
-    const scopedEntries = scopePrefix ? entries.filter(entry => commandMatchesScopePrefix(entry, scopePrefix)) : entries
+    const scopedEntries = scopePrefix
+      ? localizedEntries.filter(entry => commandMatchesScopePrefix(entry, scopePrefix))
+      : localizedEntries
     const searchedEntries = searchCommandEntries(scopedEntries, scopePrefix?.search ?? query, historyEntries)
-    for (const item of [...buildRecentCommandEntries(searchedEntries, historyEntries), ...searchedEntries]) {
+    const formatRecentDescription = (historyEntry: CommandHistoryEntry) => (
+      t('cmdk.recentSummary')
+        .replace('{{count}}', String(historyEntry.useCount))
+        .replace('{{time}}', new Date(historyEntry.invokedAt).toLocaleString(locale))
+    )
+    for (const item of [
+      ...buildRecentCommandEntries(searchedEntries, historyEntries, formatRecentDescription),
+      ...searchedEntries,
+    ]) {
       groups.set(item.entry.category, [...(groups.get(item.entry.category) ?? []), item])
     }
     return Array.from(groups.entries())
-  }, [entries, historyEntries, query, scopePrefix])
+  }, [historyEntries, locale, localizedEntries, query, scopePrefix, t])
 
   const closePalette = useCallback(() => {
     onClose()
@@ -239,10 +306,10 @@ export function R8CommandPalette({ open, onClose, returnFocusTo = null }: R8Comm
       const sizer = document.querySelector<HTMLElement>('[data-testid="command-palette"] [cmdk-list-sizer]')
       if (!sizer) return
       sizer.setAttribute('role', 'group')
-      sizer.setAttribute('aria-label', 'R8 command suggestion groups')
+      sizer.setAttribute('aria-label', t('cmdk.suggestionGroups'))
     })
     return () => window.cancelAnimationFrame(frame)
-  }, [grouped.length, open, query])
+  }, [grouped.length, open, query, t])
 
   if (!open) return null
 
@@ -257,30 +324,12 @@ export function R8CommandPalette({ open, onClose, returnFocusTo = null }: R8Comm
     closePalette()
   }
 
-  const requestPortPopout = async () => {
-    if (cmdkPopoutPort === null) return
-    try {
-      await window.devhub.r8.command.invoke('popout.port', { port: cmdkPopoutPort })
-      closePalette()
-      return
-    } catch {
-      await window.devhub.r8.command.invoke('monitor.port').catch(() => undefined)
-    }
-    window.setTimeout(() => {
-      dispatchPortPopoutRequest({
-        port: cmdkPopoutPort,
-        trigger: 'cmdk'
-      })
-    }, 0)
-    closePalette()
-  }
-
   return (
     <div
       className="fixed inset-0 z-[6000] bg-black/50 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
-      aria-label="R8 命令面板"
+      aria-label={t('cmdk.dialogLabel')}
       data-testid="command-palette"
       onMouseDown={(event) => { if (event.target === event.currentTarget) closePalette() }}
     >
@@ -299,9 +348,9 @@ export function R8CommandPalette({ open, onClose, returnFocusTo = null }: R8Comm
               <span
                 className="shrink-0 border border-accent/40 bg-accent/10 px-2 py-1 text-[10px] uppercase tracking-wider text-accent radius-sm"
                 data-testid="cmdk-scope-filter"
-                title={scopePrefix.filter.description}
+                title={t(scopePrefix.filter.descriptionKey)}
               >
-                {scopePrefix.prefix} {scopePrefix.filter.label}
+                {scopePrefix.prefix} {t(scopePrefix.filter.labelKey)}
               </span>
             )}
             <span className="text-[10px] uppercase tracking-wider text-text-muted">Ctrl+K</span>
@@ -317,31 +366,16 @@ export function R8CommandPalette({ open, onClose, returnFocusTo = null }: R8Comm
               >
                 <Icon token="lucide:Terminal" decorative size={14} className="text-accent" />
                 <div className="min-w-0 flex-1">
-                  <div className="font-medium text-text-primary">解析并跳转 URI</div>
+                  <div className="font-medium text-text-primary">{t('cmdk.resolveUri')}</div>
                   <div className="truncate text-xs text-text-muted">{uriQuery}</div>
                 </div>
               </Command.Item>
             )}
-            {cmdkPopoutPort !== null && (
-              <Command.Item
-                key={`port-popout-${cmdkPopoutPort}`}
-                value={`popout ${cmdkPopoutPort}`}
-                onSelect={() => { void requestPortPopout() }}
-                data-testid="cmdk-port-popout-trigger"
-                className="mb-3 flex cursor-pointer items-center gap-3 border-l-2 border-accent bg-accent/10 px-3 py-2 text-sm text-text-primary hover:bg-accent/20 data-[selected=true]:bg-accent/20 radius-sm"
-              >
-                <Icon token="lucide:ExternalLink" decorative size={14} className="text-accent" />
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium text-text-primary">打开端口 {cmdkPopoutPort} 浮卡</div>
-                  <div className="truncate text-xs text-text-muted">仅当当前 renderer 端口列表存在该端口时才会创建真实 floating popout</div>
-                </div>
-              </Command.Item>
-            )}
-            {grouped.length === 0 && <div className="px-3 py-6 text-center text-sm text-text-muted">没有匹配命令</div>}
+            {grouped.length === 0 && <div className="px-3 py-6 text-center text-sm text-text-muted">{t('cmdk.empty')}</div>}
             {grouped.map(([category, items]) => (
               <Command.Group key={category} heading={<CommandGroupHeading category={category} count={items.length} />} className="mb-3 text-xs text-text-muted" data-testid={`cmdk-group-${category}`}>
                 <KeyboardNavGroup
-                  ariaLabel={`${CATEGORY_LABELS[category]} commands`}
+                  ariaLabel={t('cmdk.groupAria').replace('{{category}}', t(CATEGORY_LABEL_KEYS[category]))}
                   role="listbox"
                   orientation="vertical"
                   className="space-y-1"
@@ -361,7 +395,7 @@ export function R8CommandPalette({ open, onClose, returnFocusTo = null }: R8Comm
                         </div>
                         {entry.description && <div className="truncate text-xs text-text-muted">{entry.description}</div>}
                       </div>
-                      {entry.requiresConfirmation && <span className="text-[10px] text-warning">确认</span>}
+                      {entry.requiresConfirmation && <span className="text-[10px] text-warning">{t('cmdk.confirm')}</span>}
                     </Command.Item>
                   ))}
                 </KeyboardNavGroup>

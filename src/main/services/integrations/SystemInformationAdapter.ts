@@ -4,6 +4,8 @@ import { importOptionalNativeModule, toRecord } from './nativeImport'
 
 type SystemInformationLoader = () => Promise<unknown | null>
 
+const NETWORK_PORTS_TIMEOUT_MS = 2_500
+
 interface SystemInformationRuntime {
   networkConnections: () => Promise<unknown>
   processes: () => Promise<unknown>
@@ -121,12 +123,41 @@ function mapProcess(value: unknown): ProcessInfo | null {
 }
 
 export class SystemInformationAdapter {
+  private networkPortsInFlight: Promise<ServiceResult<PortInfo[]>> | null = null
+
   constructor(private readonly loadModule: SystemInformationLoader = () => importOptionalNativeModule('systeminformation')) {}
 
-  async listNetworkPorts(): Promise<ServiceResult<PortInfo[]>> {
-    const runtime = toRuntime(await this.loadModule())
-    if (!runtime) return { success: false, error: 'SYSTEMINFORMATION_UNAVAILABLE' }
+  listNetworkPorts(): Promise<ServiceResult<PortInfo[]>> {
+    if (this.networkPortsInFlight) return this.networkPortsInFlight
+
+    const controller = new AbortController()
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    const operation = Promise.resolve().then(() => this.readNetworkPorts(controller.signal))
+    const wait = Promise.race([
+      operation,
+      new Promise<ServiceResult<PortInfo[]>>(resolve => {
+        timeout = setTimeout(() => {
+          controller.abort()
+          resolve({ success: false, error: 'SYSTEMINFORMATION_NETWORK_TIMEOUT' })
+        }, NETWORK_PORTS_TIMEOUT_MS)
+        timeout.unref?.()
+      })
+    ])
+    this.networkPortsInFlight = wait
+    const release = (): void => {
+      if (timeout) clearTimeout(timeout)
+      if (this.networkPortsInFlight === wait) this.networkPortsInFlight = null
+    }
+    // A deadline releases readers, not the uncancellable underlying query.
+    void operation.then(release, release)
+    return wait
+  }
+
+  private async readNetworkPorts(signal: AbortSignal): Promise<ServiceResult<PortInfo[]>> {
     try {
+      const runtime = toRuntime(await this.loadModule())
+      if (signal.aborted) return { success: false, error: 'SYSTEMINFORMATION_NETWORK_TIMEOUT' }
+      if (!runtime) return { success: false, error: 'SYSTEMINFORMATION_UNAVAILABLE' }
       const rows = await runtime.networkConnections()
       if (!Array.isArray(rows)) return { success: false, error: 'SYSTEMINFORMATION_NETWORK_SHAPE' }
       return { success: true, data: rows.map(mapNetworkConnection).filter((port): port is PortInfo => port !== null) }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   __resetBetterSqliteLoaderForTests,
+  isConfirmedSqliteCorruptionError,
   isBetterSqliteAvailable,
   loadBetterSqlite
 } from './betterSqliteLoader'
@@ -30,6 +31,20 @@ describe('betterSqliteLoader', () => {
     const second = loadBetterSqlite()
     expect(second).toBe(first)
   })
+
+  it.each(['SQLITE_CORRUPT', 'SQLITE_CORRUPT_VTAB', 'SQLITE_NOTADB'])(
+    'classifies %s as confirmed corruption',
+    code => {
+      expect(isConfirmedSqliteCorruptionError(Object.assign(new Error(code), { code }))).toBe(true)
+    }
+  )
+
+  it.each(['SQLITE_BUSY', 'SQLITE_IOERR', 'SQLITE_CANTOPEN', 'SQLITE_READONLY', 'ERR_DLOPEN_FAILED'])(
+    'does not classify transient or runtime error %s as corruption',
+    code => {
+      expect(isConfirmedSqliteCorruptionError(Object.assign(new Error(code), { code }))).toBe(false)
+    }
+  )
 })
 
 describe('ProcessHistoryStore fallback when SQLite is unavailable', () => {

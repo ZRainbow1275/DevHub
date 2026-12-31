@@ -30,7 +30,7 @@ export const LEGACY_ICON_TOKENS = {
   GitBranchIcon: 'lucide:GitBranch',
   GlobeIcon: 'lucide:Globe',
   GridIcon: 'lucide:Grid2X2',
-  GroupIcon: 'lucide:Grid2X2',
+  GroupIcon: 'lucide:Layers3',
   InfoIcon: 'lucide:Info',
   KillIcon: 'lucide:Skull',
   LayoutIcon: 'lucide:LayoutDashboard',

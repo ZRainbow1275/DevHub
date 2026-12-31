@@ -14,6 +14,6 @@ This creates a CycloneDX SBOM at sbom.cyclonedx.json. CI uses:
 
     pnpm check:sbom
 
-Current accepted production license families are MIT, ISC, BSD-2-Clause, BSD-3-Clause, Apache-2.0, MPL-2.0, Python-2.0, AFL-2.1, Zlib, BlueOak-1.0.0, CC0-1.0, 0BSD, and Unlicense, plus documented EPL-2.0 exceptions in src/shared/integration-manifest.ts.
+Current accepted production license families are MIT, ISC, BSD-2-Clause, BSD-3-Clause, Apache-2.0, MPL-2.0, OFL-1.1, Python-2.0, AFL-2.1, Zlib, BlueOak-1.0.0, CC0-1.0, 0BSD, and Unlicense, plus documented EPL-2.0 exceptions in src/shared/integration-manifest.ts.
 
 Brand names and logos shown in the UI or documentation are used for identification of user-installed tools, integrations, or compatibility targets. They remain property of their respective owners.

@@ -1,4 +1,5 @@
 import type { PortInfo } from '@shared/types-extended'
+import { ModuleTourFrame } from '../ModuleTourFrame'
 import { AlertIcon, CheckIcon, CloseIcon, InfoIcon, NetworkIcon, WindowIcon } from '../../icons'
 
 export const PORT_MODULE_TOUR_STORAGE_KEY = 'devhub:port-module-tour:v1'
@@ -38,10 +39,10 @@ interface PortModuleTourProps {
 const PORT_MODULE_TOUR_STEPS: readonly PortModuleTourStep[] = [
   {
     id: 'popout',
-    title: 'Pop-out 浮窗',
-    description: '端口卡片可以通过按钮、右键、拖拽或长按菜单摘出，浮窗仍绑定当前真实端口状态。',
+    title: '独立窗口',
+    description: '导览动作会通过现有 BrowserWindow 路径打开当前端口，并继续绑定真实端口状态。',
     action: 'popout',
-    actionLabel: '打开当前端口浮窗',
+    actionLabel: '打开当前端口独立窗口',
   },
   {
     id: 'security',
@@ -139,18 +140,14 @@ export function PortModuleTour({
   }
 
   return (
-    <section
+    <ModuleTourFrame
+      onDismiss={onDismiss}
       data-testid="port-module-tour"
       data-tour-step-id={step.id}
       data-tour-step-index={normalizedStepIndex}
       data-tour-total-steps={PORT_MODULE_TOUR_STEPS.length}
       data-tour-real-port-count={portCount}
       aria-label="端口模块导览"
-      aria-live="polite"
-      className="mx-5 mt-3 max-h-28 overflow-y-auto border-l-4 border-accent bg-accent/10 px-4 py-3 text-sm text-text-primary radius-sm"
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') onDismiss()
-      }}
     >
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
@@ -233,6 +230,6 @@ export function PortModuleTour({
           </button>
         </div>
       </div>
-    </section>
+    </ModuleTourFrame>
   )
 }

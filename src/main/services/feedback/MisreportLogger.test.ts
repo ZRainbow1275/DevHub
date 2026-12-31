@@ -27,7 +27,10 @@ function snapshot(instanceId: string): SignalContributionSnapshot {
       process_cpu_io: source(0.1, 0.05),
       task_queue: source(0.1, 0.05),
       watchdog: source(0.05, 0.02),
-      user_feedback: source(0.15, 0.08)
+      user_feedback: source(0.15, 0.08),
+      console_content: source(0.4, 0.7),
+      spinner_present: source(0, 0),
+      ever_active: source(0, 0)
     },
     fusedProgress: { instanceId, percent: 0.2, source: 'fusion', confidence: 0.85, observedAt: 10 },
     fusedAt: 10,

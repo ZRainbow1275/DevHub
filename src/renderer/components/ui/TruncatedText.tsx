@@ -17,7 +17,8 @@ interface TruncatedTextProps {
 
 /**
  * Renders text with ellipsis truncation.
- * Shows a native title tooltip on hover only when the text is actually truncated.
+ * Uses native CSS truncation and a native title tooltip without measuring every
+ * passive row. Marquee geometry is measured only while the user activates it.
  */
 export const TruncatedText = memo(function TruncatedText({
   text,
@@ -32,7 +33,6 @@ export const TruncatedText = memo(function TruncatedText({
   const ref = useRef<HTMLElement>(null)
   const lastClickDetailToggleAtRef = useRef(0)
   const lastPlainClickAtRef = useRef(0)
-  const [isTruncated, setIsTruncated] = useState(false)
   const [isMarquee, setIsMarquee] = useState(false)
   const [marqueeDistance, setMarqueeDistance] = useState(0)
 
@@ -41,45 +41,34 @@ export const TruncatedText = memo(function TruncatedText({
     ? `${text.slice(0, maxChars)}${ELLIPSIS}`
     : text
 
-  const checkTruncation = useCallback(() => {
+  const isOverflowing = useCallback(() => {
     const el = ref.current
-    if (!el) return
-    const overflow = el.scrollWidth > el.clientWidth
-    setIsTruncated(overflow)
-    setMarqueeDistance(overflow ? el.scrollWidth - el.clientWidth : 0)
-  }, [])
+    return isCharTruncated || Boolean(el && el.scrollWidth > el.clientWidth)
+  }, [isCharTruncated])
 
   useEffect(() => {
-    checkTruncation()
-  }, [displayText, checkTruncation])
-
-  // Re-check on resize since container width can change
-  useEffect(() => {
+    if (!isMarquee) return
     const el = ref.current
     if (!el) return
-    const observer = new ResizeObserver(checkTruncation)
+    const updateDistance = () => {
+      setMarqueeDistance(Math.max(0, el.scrollWidth - el.clientWidth))
+    }
+    updateDistance()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(updateDistance)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [checkTruncation])
-
-  useEffect(() => {
-    if (!enableMarquee || (!isCharTruncated && !isTruncated)) {
-      setIsMarquee(false)
-    }
-  }, [enableMarquee, isCharTruncated, isTruncated])
-
-  const shouldShowTooltip = isCharTruncated || isTruncated
-  const canToggleMarquee = enableMarquee && (isCharTruncated || isTruncated)
+  }, [isMarquee, text])
 
   const toggleMarquee = useCallback((event: MouseEvent<HTMLElement>) => {
-    if (!canToggleMarquee) return false
+    if (!enableMarquee || (!isMarquee && !isOverflowing())) return false
     event.stopPropagation()
     setIsMarquee((current) => !current)
     return true
-  }, [canToggleMarquee])
+  }, [enableMarquee, isMarquee, isOverflowing])
 
   const handleClick = useCallback((event: MouseEvent<HTMLElement>) => {
-    if (!canToggleMarquee) return
+    if (!enableMarquee || (!isMarquee && !isOverflowing())) return
     event.stopPropagation()
     const isSecondPlainClick = lastPlainClickAtRef.current > 0 && event.timeStamp - lastPlainClickAtRef.current <= 500
     if (event.detail !== 2 && !isSecondPlainClick) {
@@ -90,13 +79,14 @@ export const TruncatedText = memo(function TruncatedText({
     if (toggleMarquee(event)) {
       lastClickDetailToggleAtRef.current = event.timeStamp
     }
-  }, [canToggleMarquee, toggleMarquee])
+  }, [enableMarquee, isMarquee, isOverflowing, toggleMarquee])
 
   const handleDoubleClick = useCallback((event: MouseEvent<HTMLElement>) => {
+    if (!enableMarquee || (!isMarquee && !isOverflowing())) return
     event.stopPropagation()
     if (Math.abs(event.timeStamp - lastClickDetailToggleAtRef.current) < 50) return
     toggleMarquee(event)
-  }, [toggleMarquee])
+  }, [enableMarquee, isMarquee, isOverflowing, toggleMarquee])
 
   const style: CSSProperties & { '--truncated-text-marquee-distance'?: string } = {
     ...(maxWidth ? { maxWidth } : {}),
@@ -108,7 +98,7 @@ export const TruncatedText = memo(function TruncatedText({
       ref={ref as RefObject<never>}
       className={`block ${isMarquee ? 'overflow-hidden whitespace-nowrap' : 'truncate'} ${className}`}
       style={style}
-      title={shouldShowTooltip ? text : undefined}
+      title={text}
       onClick={handleClick}
       onDoubleClick={handleDoubleClick}
       data-testid={testId}

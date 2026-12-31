@@ -72,7 +72,7 @@ export const THEME_PRESETS: ThemePreset[] = [
   {
     id: 'constructivism-command',
     name: 'Constructivism Command',
-    description: '暗色红金、硬边几何、工业装饰与均衡动效',
+    description: '日照暖白、红金重点、硬边几何与秩序化信息层级',
     state: { palette: 'constructivism', density: 'compact', radiusFamily: 'sharp', motionLevel: 'balanced' }
   },
   {
@@ -215,8 +215,8 @@ export const HOLIDAY_THEME_DEFINITIONS: HolidayThemeDefinition[] = [
 ]
 
 const LEGACY_THEME_MAP: Record<string, ThemeOption> = {
-  dark: 'cyberpunk',
-  light: 'swiss',
+  dark: 'dark',
+  light: 'light',
   constructivism: 'constructivism',
   'modern-light': 'modern-light',
   'warm-light': 'warm-light',
@@ -460,28 +460,37 @@ export function resolveEffectiveThemeDecoration(
   return resolveThemeDecoration(settings)
 }
 
+function writeThemeData(root: HTMLElement, values: Record<string, string | undefined>): void {
+  for (const [key, value] of Object.entries(values)) {
+    if (root.dataset[key] === value) continue
+    if (value === undefined) delete root.dataset[key]
+    else root.dataset[key] = value
+  }
+}
+
+function writeThemeVariable(root: HTMLElement, property: string, value: string): void {
+  if (root.style.getPropertyValue(property) === value) return
+  if (value) root.style.setProperty(property, value)
+  else root.style.removeProperty(property)
+}
+
 export function applyHolidayThemeToDocument(resolution: HolidayThemeResolution, doc: Document = document): void {
   const root = doc.documentElement
-  root.dataset.holidayThemesEnabled = String(resolution.enabled)
-  root.dataset.holidayFocusMode = String(resolution.suppressedByFocusMode)
-
-  if (resolution.promptTheme) {
-    root.dataset.holidayPrompt = resolution.promptTheme.id
-  } else {
-    delete root.dataset.holidayPrompt
-  }
-
+  writeThemeData(root, {
+    holidayThemesEnabled: String(resolution.enabled),
+    holidayFocusMode: String(resolution.suppressedByFocusMode),
+    holidayPrompt: resolution.promptTheme?.id,
+    holidayTheme: resolution.activeTheme?.id
+  })
   if (!resolution.activeTheme) {
-    delete root.dataset.holidayTheme
-    root.style.removeProperty('--holiday-accent')
-    root.style.removeProperty('--holiday-secondary')
-    root.style.removeProperty('--holiday-surface')
+    writeThemeVariable(root, '--holiday-accent', '')
+    writeThemeVariable(root, '--holiday-secondary', '')
+    writeThemeVariable(root, '--holiday-surface', '')
     return
   }
 
-  root.dataset.holidayTheme = resolution.activeTheme.id
   for (const [property, value] of Object.entries(resolution.activeTheme.cssVars)) {
-    root.style.setProperty(property, value)
+    writeThemeVariable(root, property, value)
   }
 }
 
@@ -504,11 +513,10 @@ export function promptHolidayThemeIfNeeded(
 
 export function applyThemeDecorationToDocument(config: ThemeDecorationConfig, doc: Document = document): void {
   const root = doc.documentElement
-  root.dataset.decorationKind = config.kind
-  root.dataset.decorationPositions = config.positions.join(' ')
-  root.style.setProperty('--theme-decoration-opacity', String(config.opacity))
-  root.style.setProperty('--theme-decoration-blend-mode', config.blendMode)
-  root.style.setProperty('--theme-decoration-scale', String(config.scale))
+  writeThemeData(root, { decorationKind: config.kind, decorationPositions: config.positions.join(' ') })
+  writeThemeVariable(root, '--theme-decoration-opacity', String(config.opacity))
+  writeThemeVariable(root, '--theme-decoration-blend-mode', config.blendMode)
+  writeThemeVariable(root, '--theme-decoration-scale', String(config.scale))
 }
 
 export function getPresetState(id: string): ThemeState | null {
@@ -525,12 +533,17 @@ export function getPaletteDesignState(palette: ThemeOption, density: Information
   })
 }
 
-export function applyThemeStateToDocument(state: ThemeState, doc: Document = document): void {
-  const root = doc.documentElement
-  root.dataset.theme = state.palette
-  root.dataset.palette = state.palette
-  root.dataset.density = state.density
-  root.dataset.radiusFamily = state.radiusFamily
-  root.dataset.motionLevel = state.motionLevel
-  applyThemeDecorationToDocument(getPaletteDecorationConfig(state.palette), doc)
+export function applyThemeStateToDocument(
+  state: ThemeState,
+  doc: Document = document,
+  decoration: ThemeDecorationConfig = getPaletteDecorationConfig(state.palette)
+): void {
+  writeThemeData(doc.documentElement, {
+    theme: state.palette,
+    palette: state.palette,
+    density: state.density,
+    radiusFamily: state.radiusFamily,
+    motionLevel: state.motionLevel
+  })
+  applyThemeDecorationToDocument(decoration, doc)
 }

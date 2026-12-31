@@ -1,4 +1,5 @@
 import type { WindowInfo } from '@shared/types-extended'
+import i18n from '../i18n'
 import {
   thumbnailWallEntrySchema,
   type ThumbnailWallEntry,
@@ -90,7 +91,8 @@ export function buildThumbnailWallEntries(
       cwd,
       launchOrder,
       monitorId: inferMonitorId(windowInfo.rect),
-      desktopId: null
+      desktopId: null,
+      isOnCurrentDesktop: false
     })
   })
 }
@@ -102,16 +104,26 @@ export interface ThumbnailEntryGroup {
 }
 
 function groupLabel(entry: ThumbnailWallEntry, groupBy: ThumbnailWallViewport['groupBy']): string {
-  if (groupBy === 'monitor') return `显示器 ${entry.monitorId + 1}`
-  if (groupBy === 'desktop') return entry.desktopId ? `桌面 ${entry.desktopId}` : '当前桌面'
+  if (groupBy === 'monitor') {
+    return String(i18n.t('monitor.window.thumbnailGroups.monitor', { index: entry.monitorId + 1 }))
+  }
+  if (groupBy === 'desktop') {
+    if (entry.desktopId) return String(i18n.t('monitor.window.thumbnailGroups.desktop', { id: entry.desktopId }))
+    return entry.isOnCurrentDesktop
+      ? String(i18n.t('monitor.window.thumbnailGroups.currentDesktop'))
+      : String(i18n.t('common.unknown'))
+  }
   if (groupBy === 'exe') return entry.exe
-  if (groupBy === 'group') return entry.alias ?? `${entry.exe} / ${normalizeWindowTitlePattern(entry.title) || 'untitled'}`
-  return '全部窗口'
+  if (groupBy === 'group') {
+    return entry.alias
+      ?? `${entry.exe} / ${normalizeWindowTitlePattern(entry.title) || String(i18n.t('monitor.window.thumbnailGroups.untitled'))}`
+  }
+  return String(i18n.t('monitor.window.thumbnailGroups.all'))
 }
 
 function groupId(entry: ThumbnailWallEntry, groupBy: ThumbnailWallViewport['groupBy']): string {
   if (groupBy === 'monitor') return `monitor-${entry.monitorId}`
-  if (groupBy === 'desktop') return `desktop-${entry.desktopId ?? 'current'}`
+  if (groupBy === 'desktop') return `desktop-${entry.desktopId ?? (entry.isOnCurrentDesktop ? 'current' : 'unknown')}`
   if (groupBy === 'exe') return `exe-${entry.exe.toLowerCase()}`
   if (groupBy === 'group') return entry.groupId ?? entry.fingerprintHash
   return 'all'

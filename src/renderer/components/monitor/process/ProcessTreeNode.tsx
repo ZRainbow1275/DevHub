@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { ProcessTag, ProcessTreeNode as ProcessTreeNodeModel } from '@shared/schemas/r8-runtime'
 import { ChevronDownIcon, TreeIcon } from '../../icons'
 import { formatBytes } from '../../../utils/formatNumber'
+import { useT } from '../../../hooks/useT'
 import { ProcessTagBadge } from './ProcessTagBadge'
 
 export function flattenTree(node: ProcessTreeNodeModel, expanded: Set<number>): ProcessTreeNodeModel[] {
@@ -33,6 +34,7 @@ export function ProcessTreeNode({
   onSelect: (pid: number) => void
   onShowDetail: (pid: number) => void
 }) {
+  const { t } = useT()
   const [hovered, setHovered] = useState(false)
   const hasChildren = node.children.length > 0 || hasLazyChildren
 
@@ -67,7 +69,7 @@ export function ProcessTreeNode({
       <span className="tabular-nums text-text-muted">{node.pid}</span>
       <span className="tabular-nums text-text-muted">{formatBytes(node.rss)}</span>
       <span className={node.isAiTool ? 'text-warning' : childLoadError ? 'text-error' : 'text-text-muted'}>
-        {loadingChildren ? '加载中' : childLoadError ? '子节点失败' : node.isAiTool ? 'AI' : `${node.cpu.toFixed(1)}%`}
+        {loadingChildren ? t('common.loading', 'Loading') : childLoadError ? t('common.failed', 'Failed') : node.isAiTool ? 'AI' : `${node.cpu.toFixed(1)}%`}
       </span>
     </div>
   )

@@ -2,81 +2,81 @@
    DevHub Multi-Theme Color Token System
    ======================================== */
 
-/* ---- Default Theme = Constructivism ---- */
+/* ---- Default Theme = Bright Constructivism ---- */
 :root,
 [data-theme="constructivism"] {
-  /* ---- Background Layers (Warm Gray) ---- */
-  --surface-50:  #f5f0e8;  /* Lightest - for inverted contexts */
-  --surface-100: #e8e0d4;
-  --surface-200: #d4cbbe;
-  --surface-300: #b5aa9a;
-  --surface-400: #8a8078;
-  --surface-500: #6b635a;  /* Muted elements */
-  --surface-600: #5a534b;  /* Secondary borders */
-  --surface-700: #443f39;  /* Borders/dividers */
-  --surface-750: #3b3632;  /* Hover state */
-  --surface-800: #322e2a;  /* Cards/panels */
-  --surface-850: #2b2825;  /* Mid layer */
-  --surface-900: #252220;  /* Main container */
-  --surface-950: #1a1814;  /* Deepest - warm charcoal */
+  /* ---- Sunlit paper and structural ink ---- */
+  --surface-50:  #ffffff;  /* Inverted / highest-contrast contexts */
+  --surface-100: #fffaf0;
+  --surface-200: #f8edd9;
+  --surface-300: #ead8bb;
+  --surface-400: #d2b792;
+  --surface-500: #6d5f51;  /* Muted elements */
+  --surface-600: #9b8872;  /* Secondary borders */
+  --surface-700: #cbb89a;  /* Structural dividers */
+  --surface-750: #dfcfb5;  /* Hover state */
+  --surface-800: #efe1c9;  /* Cards/panels */
+  --surface-850: #f5ead8;  /* Mid layer */
+  --surface-900: #fbf3e5;  /* Main container */
+  --surface-950: #fff9ef;  /* Sunlit canvas */
 
-  /* ---- Text Layers (Ivory/Cream) ---- */
-  --text-primary: #f5f0e8;    /* Ivory white */
-  --text-secondary: #c4bdb3;  /* Secondary */
-  --text-tertiary: #9a938a;   /* Tertiary */
-  --text-muted: #8a8279;      /* Muted */
-  --text-accent: #e8e0d4;     /* Warm white accent */
+  /* ---- Text Layers (Ink/Brown) ---- */
+  --text-primary: #211914;
+  --text-secondary: #4b3d32;
+  --text-tertiary: #675647;
+  --text-muted: #706052;
+  --text-accent: #7f1d1d;
 
   /* ---- Revolutionary Red (Primary) ---- */
-  --red-300: #f28b8b;
-  --red-400: #e85d5d;
-  --red-500: #d64545;  /* Primary accent */
-  --red-600: #b83a3a;
-  --red-700: #9a2f2f;
+  --red-300: #ef8178;
+  --red-400: #df5349;
+  --red-500: #bd2d2a;  /* Primary accent; AA on the light card surface */
+  --red-600: #a92725;
+  --red-700: #7f1d1d;
 
   /* ---- Industrial Gold (Secondary) ---- */
-  --gold-300: #e8cf6a;
-  --gold-400: #dab948;
-  --gold-500: #c9a227;  /* Secondary accent */
-  --gold-600: #a68619;
-  --gold-700: #856b14;
+  --gold-300: #e2b34a;
+  --gold-400: #c98d16;
+  --gold-500: #875500;  /* AA on the light card surface */
+  --gold-600: #714600;
+  --gold-700: #593700;
 
   /* ---- Steel Gray (Tertiary) ---- */
-  --steel-300: #9fb0be;
-  --steel-400: #8499a8;
-  --steel-500: #6b7d8a;
-  --steel-600: #4a5966;
-  --steel-700: #3a464f;
+  --steel-300: #9bb5c7;
+  --steel-400: #7196ad;
+  --steel-500: #486f89;
+  --steel-600: #36576e;
+  --steel-700: #294455;
 
   /* ---- Semantic Colors ---- */
-  --success: #5a9a6b;
-  --success-light: #6db37e;
-  --success-dark: #4a8259;
-  --warning: #c9a227;
-  --warning-light: #dab948;
-  --warning-dark: #a68619;
-  --error: #d64545;
-  --error-light: #e85d5d;
-  --error-dark: #b83a3a;
-  --info: #6b7d8a;
-  --info-light: #8499a8;
-  --info-dark: #4a5966;
+  --success: #1f5c35;
+  --success-light: #3f9259;
+  --success-dark: #236338;
+  --warning: #875500;
+  --warning-light: #c98d16;
+  --warning-dark: #714600;
+  --error: #bd2d2a;
+  --error-light: #df5349;
+  --error-dark: #a92725;
+  --info: #486f89;
+  --info-light: #7196ad;
+  --info-dark: #36576e;
 
   /* ---- Transparency Layers ---- */
-  --overlay-light: rgba(245, 240, 232, 0.05);
-  --overlay-medium: rgba(245, 240, 232, 0.10);
-  --overlay-heavy: rgba(245, 240, 232, 0.15);
-  --red-overlay: rgba(214, 69, 69, 0.15);
-  --gold-overlay: rgba(201, 162, 39, 0.15);
-  --success-overlay: rgba(90, 154, 107, 0.15);
+  --overlay-light: rgba(33, 25, 20, 0.035);
+  --overlay-medium: rgba(33, 25, 20, 0.07);
+  --overlay-heavy: rgba(33, 25, 20, 0.12);
+  --red-overlay: rgba(189, 45, 42, 0.12);
+  --gold-overlay: rgba(135, 85, 0, 0.12);
+  --success-overlay: rgba(47, 125, 72, 0.12);
 
   /* ---- Decorative ---- */
   --diagonal-stripe: repeating-linear-gradient(
     -12deg,
     transparent,
     transparent 40px,
-    rgba(214, 69, 69, 0.03) 40px,
-    rgba(214, 69, 69, 0.03) 42px
+    rgba(189, 45, 42, 0.045) 40px,
+    rgba(189, 45, 42, 0.045) 42px
   );
 
   /* ---- Layout / Effects ---- */
@@ -91,9 +91,9 @@
   --border-width-default: 2px;
   --border-width-thick: 3px;
 
-  --shadow-glow: 0 0 20px rgba(214, 69, 69, 0.4);
-  --shadow-glow-accent: 0 0 15px rgba(201, 162, 39, 0.3);
-  --shadow-inner: inset 0 1px 0 0 rgba(245, 240, 232, 0.05);
+  --shadow-glow: 0 0 20px rgba(189, 45, 42, 0.2);
+  --shadow-glow-accent: 0 0 15px rgba(135, 85, 0, 0.18);
+  --shadow-inner: inset 0 1px 0 0 rgba(255, 255, 255, 0.55);
 
   /* ---- Typography (theme-variant) ---- */
   /* NOTE: Heading/body typography tokens are now in theme-tokens.css */
@@ -125,8 +125,8 @@
 
   --text-primary: #212529;
   --text-secondary: #495057;
-  --text-tertiary: #868e96;
-  --text-muted: #adb5bd;
+  --text-tertiary: #555c63;
+  --text-muted: #5d646b;
   --text-accent: #343a40;
 
   --red-300: #93c5fd;
@@ -147,7 +147,7 @@
   --steel-600: #2563eb;
   --steel-700: #1d4ed8;
 
-  --success: #22c55e;
+  --success: #14532d;
   --success-light: #4ade80;
   --success-dark: #16a34a;
   --warning: #f59e0b;
@@ -224,8 +224,8 @@
   /* ---- Text Layers ---- */
   --text-primary: #e0f0ff;
   --text-secondary: #a0b4cc;
-  --text-tertiary: #6a80a0;
-  --text-muted: #4a6080;
+  --text-tertiary: #8298b6;
+  --text-muted: #7187a5;
   --text-accent: #00ffff;
 
   /* ---- Neon Cyan (Primary) ---- */
@@ -327,8 +327,8 @@
   /* ---- Text Layers ---- */
   --text-primary: #1a1a1a;
   --text-secondary: #404040;
-  --text-tertiary: #737373;
-  --text-muted: #a3a3a3;
+  --text-tertiary: #626262;
+  --text-muted: #6b6b6b;
   --text-accent: #1a1a1a;
 
   /* ---- Swiss Black (Primary — uses red slot) ---- */
@@ -353,7 +353,7 @@
   --steel-700: #262626;
 
   /* ---- Semantic Colors ---- */
-  --success: #16a34a;
+  --success: #166534;
   --success-light: #22c55e;
   --success-dark: #15803d;
   --warning: #d97706;
@@ -421,8 +421,8 @@
 
   --text-primary: #3d2c1e;
   --text-secondary: #5c4a3a;
-  --text-tertiary: #8a7c6c;
-  --text-muted: #a69885;
+  --text-tertiary: #665849;
+  --text-muted: #6c5e4f;
   --text-accent: #4a3828;
 
   --red-300: #d4957a;
@@ -443,7 +443,7 @@
   --steel-600: #4a5966;
   --steel-700: #3a464f;
 
-  --success: #5a9a6b;
+  --success: #2c5037;
   --success-light: #6db37e;
   --success-dark: #4a8259;
   --warning: #c9a227;
@@ -520,7 +520,7 @@
   --text-primary: #f8fafc;
   --text-secondary: #cbd5e1;
   --text-tertiary: #94a3b8;
-  --text-muted: #64748b;
+  --text-muted: #7b8ca4;
   --text-accent: #bfdbfe;
 
   --red-300: #93c5fd;
@@ -613,8 +613,8 @@
 
   --text-primary: #111827;
   --text-secondary: #374151;
-  --text-tertiary: #6b7280;
-  --text-muted: #9ca3af;
+  --text-tertiary: #596273;
+  --text-muted: #626b7b;
   --text-accent: #312e81;
 
   --red-300: #a5b4fc;
@@ -635,7 +635,7 @@
   --steel-600: #475569;
   --steel-700: #334155;
 
-  --success: #10b981;
+  --success: #065f46;
   --success-light: #34d399;
   --success-dark: #059669;
   --warning: #f59e0b;

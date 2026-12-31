@@ -1,0 +1,41 @@
+import { describe, expect, it } from 'vitest'
+import { PowerShellActivity } from './PowerShellActivity'
+
+describe('owned PowerShell command lifecycle', () => {
+  it('requires exact accepted-command/prompt markers, strips fragmented markers and bounds malformed output', () => {
+    const activity = new PowerShellActivity('nonce-test')
+    const marker = (state: string) => `\x1b]633;DevHub;nonce-test;${state}\x07`
+    expect(activity.state).toBe('unknown')
+    expect(activity.consume('PS> ordinary prompt text')).toBe('PS> ordinary prompt text')
+    expect(activity.state).toBe('unknown')
+    const idle = marker('idle')
+    expect(activity.consume('before' + idle.slice(0, 10))).toBe('before')
+    expect(activity.consume(idle.slice(10) + 'after')).toBe('after')
+    expect(activity.state).toBe('idle')
+    activity.invalidateInput('Start-Sleep 3\r')
+    expect(activity.state).toBe('unknown')
+    expect(activity.consume(marker('active'))).toBe('')
+    expect(activity.state).toBe('active')
+    const generation = activity.generation
+    activity.invalidateInput('\r')
+    expect(activity.state).toBe('active')
+    expect(activity.consume(marker('idle'))).toBe('')
+    expect(activity.state).toBe('idle')
+    expect(activity.consume(marker('active'))).toBe('')
+    expect(activity.generation).toBe(generation + 1)
+    const forged = marker('idle').replace('nonce-test', 'different')
+    expect(activity.consume(forged)).toBe(forged)
+    expect(activity.state).toBe('active')
+    const malformed = marker('other')
+    expect(activity.consume(malformed)).toBe(malformed)
+    expect(activity.state).toBe('unknown')
+    const overlong = '\x1b]633;DevHub;nonce-test;' + 'x'.repeat(1000)
+    expect(activity.consume(overlong)).toBe(overlong)
+    expect(activity.consume('next')).toBe('next')
+    const args = activity.launchArgs()
+    const script = Buffer.from(args[3], 'base64').toString('utf16le')
+    expect(script).toContain('PSConsoleHostReadLine')
+    expect(script).toContain('& $dhOriginal')
+    expect(script).not.toContain('AddToHistoryHandler')
+  })
+})

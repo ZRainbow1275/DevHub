@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { createPortal } from 'react-dom'
+import { useT } from '../../hooks/useT'
 import { ChevronDownIcon, PlayIcon } from '../icons'
 
 interface ScriptSelectorProps {
@@ -10,6 +11,7 @@ interface ScriptSelectorProps {
 }
 
 export function ScriptSelector({ scripts, defaultScript, onSelect, disabled }: ScriptSelectorProps) {
+  const { t } = useT()
   const [isOpen, setIsOpen] = useState(false)
   const [menuStyle, setMenuStyle] = useState<{ left: number; top: number; width: number } | null>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -66,7 +68,7 @@ export function ScriptSelector({ scripts, defaultScript, onSelect, disabled }: S
         onClick={() => onSelect(defaultScript)}
         disabled={disabled}
         className="btn-icon text-text-muted hover:text-success disabled:opacity-50"
-        title={`启动 (${defaultScript})`}
+        title={t('project.card.startScript').replace('{{script}}', defaultScript)}
       >
         <PlayIcon size={16} />
       </button>
@@ -80,7 +82,8 @@ export function ScriptSelector({ scripts, defaultScript, onSelect, disabled }: S
         onClick={() => setIsOpen(!isOpen)}
         disabled={disabled}
         className="btn-icon text-text-muted hover:text-success disabled:opacity-50 flex items-center gap-1"
-        title="选择脚本"
+        title={t('project.card.selectScript')}
+        aria-label={t('project.card.selectScript')}
         aria-haspopup="menu"
         aria-expanded={isOpen}
         data-testid="script-selector-trigger"
@@ -126,7 +129,7 @@ export function ScriptSelector({ scripts, defaultScript, onSelect, disabled }: S
             >
               <span className="font-mono">{script}</span>
               {script === defaultScript && (
-                <span className="text-[10px] text-text-muted">(默认)</span>
+                <span className="text-[10px] text-text-muted">({t('project.card.defaultScript')})</span>
               )}
             </button>
           ))}

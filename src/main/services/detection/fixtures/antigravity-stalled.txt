@@ -1,0 +1,8 @@
+agy> build the deployment pipeline
+
+analyzing repository structure
+The task has stalled 任务停滞 with no progress.
+RECOVERING 仍未就绪 after retry
+
+等待输入
+agy>

@@ -1,13 +1,18 @@
 import type { ThemeDecorationConfig } from '@shared/types'
-import { GearIcon, MinimizeIcon, MaximizeIcon, CloseIcon } from '../icons'
+import { GlobeIcon, MinimizeIcon, MaximizeIcon, CloseIcon } from '../icons'
+import { DevHubBrandMark } from '../brand/DevHubBrandMark'
 import { ThemeDecoration } from '../ui/ThemeDecoration'
 import { NotificationCenter } from '../notify/NotificationCenter'
+import { useLocale } from '../i18n/LocaleProvider'
+import { useT } from '../../hooks/useT'
 
 interface TitleBarProps {
   decorationConfig?: ThemeDecorationConfig
 }
 
 export function TitleBar({ decorationConfig }: TitleBarProps) {
+  const { locale, changeLocale } = useLocale()
+  const { t } = useT()
   const handleMinimize = () => {
     const devhub = window.devhub
     if (devhub?.window?.minimize) {
@@ -38,10 +43,7 @@ export function TitleBar({ decorationConfig }: TitleBarProps) {
 
       {/* Logo and Title */}
       <div className="flex items-center gap-3 pl-4 no-drag relative z-10 flex-shrink-0 min-w-0">
-        {/* Industrial Gear Logo */}
-        <div className="text-accent flex-shrink-0">
-          <GearIcon size={18} className="animate-gear-spin" style={{ animationDuration: '8s' }} />
-        </div>
+        <DevHubBrandMark size={24} className="h-6 w-6 flex-shrink-0" />
 
         {/* Tilted Title - Constructivist Style */}
         <div className="flex items-baseline gap-2 overflow-visible">
@@ -70,30 +72,41 @@ export function TitleBar({ decorationConfig }: TitleBarProps) {
       </div>
 
       {/* Window Controls */}
-      <div className="flex items-center no-drag relative z-10 flex-shrink-0">
+      <div className="flex items-center no-drag relative z-10 flex-shrink-0" data-testid="titlebar-actions">
+        <button
+          type="button"
+          data-testid="titlebar-locale-toggle"
+          onClick={() => { void changeLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN') }}
+          className="flex h-[2.25rem] min-w-[2.75rem] flex-shrink-0 items-center justify-center gap-1 px-2 text-text-tertiary transition-colors hover:bg-surface-800 hover:text-text-primary"
+          title={t('titlebar.switchLanguage').replace('{{language}}', locale === 'zh-CN' ? 'English' : '简体中文')}
+          aria-label={t('titlebar.switchLanguage').replace('{{language}}', locale === 'zh-CN' ? 'English' : '简体中文')}
+        >
+          <GlobeIcon size={13} />
+          <span className="text-[10px] font-bold tracking-wide">{locale === 'zh-CN' ? '中' : 'EN'}</span>
+        </button>
         <NotificationCenter />
         <div className="mx-0.5 h-4 w-px bg-surface-700" aria-hidden="true" />
         <button
           onClick={handleMinimize}
           className="w-[2.25rem] h-[2.25rem] flex-shrink-0 flex items-center justify-center text-text-tertiary hover:bg-surface-800 hover:text-text-primary transition-colors"
-          title="最小化窗口"
-          aria-label="最小化窗口"
+          title={t('titlebar.window.minimize')}
+          aria-label={t('titlebar.window.minimize')}
         >
           <MinimizeIcon size={13} />
         </button>
         <button
           onClick={handleMaximize}
           className="w-[2.25rem] h-[2.25rem] flex-shrink-0 flex items-center justify-center text-text-tertiary hover:bg-surface-800 hover:text-text-primary transition-colors"
-          title="最大化/还原"
-          aria-label="最大化或还原窗口"
+          title={t('titlebar.window.maximizeOrRestore')}
+          aria-label={t('titlebar.window.maximizeOrRestore')}
         >
           <MaximizeIcon size={13} />
         </button>
         <button
           onClick={handleClose}
           className="w-[2.25rem] h-[2.25rem] flex-shrink-0 flex items-center justify-center text-text-tertiary hover:bg-accent hover:text-white transition-colors"
-          title="关闭"
-          aria-label="关闭窗口"
+          title={t('titlebar.window.close')}
+          aria-label={t('titlebar.window.close')}
         >
           <CloseIcon size={13} />
         </button>

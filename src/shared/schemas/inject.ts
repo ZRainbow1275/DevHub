@@ -1,7 +1,9 @@
 import { z } from 'zod'
 
 export const injectToolSchema = z.enum(['codex', 'claude', 'gemini', 'cursor', 'copilot'])
-export const injectModeSchema = z.enum(['sendinput', 'pty', 'uia', 'clipboard-paste'])
+// source: 03-spec §5.3 — 'console-input' mode added (ConsoleBridge WriteConsoleInputW); existing
+// modes preserved (R7-NO-DELETE).
+export const injectModeSchema = z.enum(['sendinput', 'pty', 'uia', 'clipboard-paste', 'console-input'])
 export const injectScenarioSchema = z.enum([
   'csv-task-driven',
   'watchdog-restart-resume',
@@ -83,6 +85,126 @@ export const injectCountdownConfigSchema = z.object({
   confirmedBy: z.string().nullable().default(null),
   updatedAt: z.number().int().nonnegative().optional()
 }).strict()
+
+// source: 01-spec §3.8 — request-continue conservative auto-injection config (default OFF; strict
+// consent). Timing fields drive a monotonic-clock scheduler; injection goes through 'console-input'.
+export const requestContinueArmStateSchema = z.enum(['suspect', 'stalled', 'awaiting-human'])
+export type RequestContinueArmState = z.infer<typeof requestContinueArmStateSchema>
+
+export const requestContinueConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  text: z.string().min(1).default('请继续'),
+  debounceMs: z.number().int().nonnegative().default(6000),
+  injectDelayMs: z.number().int().nonnegative().default(3000),
+  cooldownMs: z.number().int().nonnegative().default(90000),
+  idleCpuThresholdPct: z.number().min(0).max(100).default(5),
+  idleSampleCount: z.number().int().min(1).default(3),
+  // source: 01-spec §3.8 ④ — monotonic interval between the idle re-samples (read the console tail +
+  // CPU N times over idleSampleCount*idleResampleIntervalMs). ANY busy CPU sample OR any content
+  // change across the samples => busy => veto, so a working instance is never injected.
+  idleResampleIntervalMs: z.number().int().min(0).default(400),
+  maxNudgesPerTask: z.number().int().nonnegative().default(3),
+  armOn: z.array(requestContinueArmStateSchema).default(['suspect', 'stalled', 'awaiting-human']),
+  whitelistRequired: z.boolean().default(true),
+  // source: 01-spec §3.8 / research/04 §4 — give-up thresholds so the scheduler hands control back
+  // to NORMAL instead of spinning forever (codex-watchdog max_recovery_seconds / max_no_target_streak).
+  maxRecoveryMs: z.number().int().nonnegative().default(1_800_000),
+  // source: 01-spec §3.8 give-up '连续 0 目标' + research/04 §4 (codex-watchdog max_no_target_streak):
+  // after this many consecutive RECOVERING rounds with NO stall-pattern target (gate (c) veto), give up
+  // the round back to NORMAL instead of vetoing for the whole maxRecoveryMs window.
+  maxNoTargetStreak: z.number().int().min(1).default(5),
+  // source: 01-spec §3.8 — read-screen tail size sampled per cycle for the stall-pattern gate.
+  readTailLines: z.number().int().min(1).max(500).default(80),
+  updatedAt: z.number().int().nonnegative().optional()
+}).strict()
+export type RequestContinueConfig = z.infer<typeof requestContinueConfigSchema>
+
+// source: 01-spec §3.8 / §4 — RequestContinueScheduler state machine (codex-watchdog §6 port):
+// NORMAL -> ARMED -> RECOVERING -> INJECTING -> COOLING -> NORMAL. Exposed for the scheduler-state
+// stream so the UI can render per-task/tab arm state, nudge count, and the cooldown window.
+export const requestContinueSchedulerStateSchema = z.enum([
+  'normal',
+  'armed',
+  'recovering',
+  'injecting',
+  'cooling'
+])
+export type RequestContinueSchedulerState = z.infer<typeof requestContinueSchedulerStateSchema>
+
+// source: 01-spec §3.8 / research/04 §5 — the inject gates; a SKIP from any gate vetoes injection.
+// 'read-unavailable' (U4 defense-in-depth): the FIRST read-screen sample was unavailable, so the gate
+// evaluator MUST veto internally (never inject blind) regardless of any other favourable inputs — a
+// hard invariant enforced INSIDE evaluateInjectGates so a caller that forgets the external SKIP cannot
+// inject on a dead/unread console. Additive (R7-NO-DELETE).
+export const requestContinueGateSchema = z.enum([
+  'read-unavailable',
+  'spinner-present',
+  'cpu-or-content-busy',
+  'no-stall-pattern',
+  'operator-action-required',
+  'idle-resample-busy',
+  'whitelist-or-consent',
+  'countdown-cancelled'
+])
+export type RequestContinueGate = z.infer<typeof requestContinueGateSchema>
+
+// source: 01-spec §4 — inject:requestContinue-arm request (per task/tab). whitelistRequired + first-time
+// consent are still enforced; arming only marks a task as a candidate for the conservative loop.
+export const requestContinueArmRequestSchema = z.object({
+  taskKey: z.string().min(1),
+  armState: requestContinueArmStateSchema.default('stalled'),
+  confirmedBy: z.string().min(3),
+  reason: z.string().min(1).default('user-arm-request')
+}).strict()
+export type RequestContinueArmRequest = z.infer<typeof requestContinueArmRequestSchema>
+
+// source: 01-spec §4 — inject:requestContinue-disarm request (per task/tab).
+export const requestContinueDisarmRequestSchema = z.object({
+  taskKey: z.string().min(1),
+  confirmedBy: z.string().min(3),
+  reason: z.string().min(1).default('user-disarm-request')
+}).strict()
+export type RequestContinueDisarmRequest = z.infer<typeof requestContinueDisarmRequestSchema>
+
+// source: 01-spec §4 — inject:requestContinue-config-set request.
+export const requestContinueConfigSetRequestSchema = requestContinueConfigSchema.partial().safeExtend({
+  confirmedBy: z.string().min(3)
+}).strict()
+export type RequestContinueConfigSetRequest = z.infer<typeof requestContinueConfigSetRequestSchema>
+
+// source: 01-spec §3.8 / §4 — per-task arm-state snapshot (state machine position + nudge counter +
+// monotonic timestamps used by the cooldown / give-up math).
+export const requestContinueArmEntrySchema = z.object({
+  taskKey: z.string().min(1),
+  schedulerState: requestContinueSchedulerStateSchema,
+  armState: requestContinueArmStateSchema,
+  nudgeCount: z.number().int().nonnegative().default(0),
+  gaveUp: z.boolean().default(false),
+  lastGate: requestContinueGateSchema.nullable().default(null),
+  // monotonic-clock milestones (performance.now-based, NOT wall-clock epoch).
+  armedAtMonotonic: z.number().nonnegative().nullable().default(null),
+  cooldownUntilMonotonic: z.number().nonnegative().nullable().default(null),
+  updatedAtMonotonic: z.number().nonnegative()
+}).strict()
+export type RequestContinueArmEntry = z.infer<typeof requestContinueArmEntrySchema>
+
+// source: 01-spec §3.8 / §4 / §5 — scheduler-state + cancellable-countdown stream to the renderer
+// (main-to-renderer). Drives the arm-state badge and the ESC-cancellable countdown surface.
+export const requestContinueSchedulerStreamPayloadSchema = z.object({
+  taskKey: z.string().min(1),
+  schedulerState: requestContinueSchedulerStateSchema,
+  armState: requestContinueArmStateSchema.optional(),
+  nudgeCount: z.number().int().nonnegative().default(0),
+  maxNudges: z.number().int().nonnegative().default(3),
+  gaveUp: z.boolean().default(false),
+  vetoGate: requestContinueGateSchema.nullable().default(null),
+  // countdown fields populated while schedulerState === 'injecting'.
+  countdownTotalMs: z.number().int().min(0).max(30000).default(0),
+  countdownRemainingMs: z.number().int().min(0).max(30000).default(0),
+  canCancel: z.boolean().default(true),
+  emittedAt: z.number().int().nonnegative()
+}).strict()
+export type RequestContinueSchedulerStreamPayload = z.infer<typeof requestContinueSchedulerStreamPayloadSchema>
 
 export const injectCountdownPhaseSchema = z.enum(['scheduled', 'tick', 'completed', 'cancelled'])
 

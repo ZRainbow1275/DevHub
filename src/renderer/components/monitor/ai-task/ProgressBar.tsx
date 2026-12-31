@@ -20,6 +20,7 @@ export interface ProgressBarProps {
   state: DerivableProgressState
   estimatedRemainingLabel?: string
   fillStyle?: CSSProperties
+  showLabel?: boolean
 }
 
 export function ProgressBar({
@@ -27,6 +28,7 @@ export function ProgressBar({
   state,
   estimatedRemainingLabel,
   fillStyle,
+  showLabel = true,
 }: ProgressBarProps) {
   assertProgressInvariant(state, derived)
 
@@ -62,10 +64,12 @@ export function ProgressBar({
       data-progress-pct={derived.percentage ?? ''}
       data-progress-confidence-range={derived.confidenceRange?.label ?? ''}
     >
-      <div className="flex items-center justify-between text-xs">
-        <span className="text-text-secondary font-medium">
-          {derived.label}
-        </span>
+      <div className={`flex items-center text-xs ${showLabel ? 'justify-between' : 'justify-end'}`}>
+        {showLabel && (
+          <span className="text-text-secondary font-medium">
+            {derived.label}
+          </span>
+        )}
         <div className="flex items-center gap-2">
           {isDeterminate && (
             <span className="text-text-muted font-mono">

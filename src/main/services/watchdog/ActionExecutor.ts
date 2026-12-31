@@ -1,8 +1,50 @@
 import type { InjectResult, TaskRun } from '@shared/schemas/r8-runtime'
 import type { NotifyEmitResponse } from '@shared/schemas/notification'
-import type { WatchdogEvent, WatchdogInstance } from './WatchdogEngine'
+import type { RequestContinueArmState } from '@shared/schemas/inject'
+import type { PidLivenessState, WatchdogEvent, WatchdogInstance } from './WatchdogEngine'
 
 type WatchdogExecutableAction = 'restart' | 'fallback-tool' | 'escalate-model' | 'human-intervention' | 'log-only'
+
+// source: 0602/01-spec §3.8 + research/02 §5 (gaps 1 & 3) — request-continue policy for the watchdog.
+// The watchdog provides this snapshot so ActionExecutor can: (1) read the configured continue text
+// (default 'continue' so R8 stays byte-identical when R9.F1.requestContinue is OFF); (2) extend the
+// inject trigger from restart-only to armOn (suspect/stalled/awaiting-human) WITH cooldown +
+// maxNudgesPerTask enforcement. When requestContinue is undefined (R8 path) behaviour is unchanged.
+export interface WatchdogRequestContinuePolicy {
+  // R9.F1.requestContinue flag is ON.
+  enabled: boolean
+  // configured continue text. R8 default MUST be 'continue' (byte-identical restart-resume).
+  text: string
+  // which watchdog states arm an auto-continue inject beyond restart (suspect/stalled/awaiting-human).
+  armOn: readonly RequestContinueArmState[]
+  // false when the target is cooling down (cooldownMs not elapsed) -> SKIP this nudge.
+  cooldownReady: boolean
+  // false once nudges >= maxNudgesPerTask -> give up, SKIP.
+  nudgesRemaining: boolean
+}
+
+// source: 0602/01-spec §3.8 inject gates ①②③④ + §7 ASSERT_REQUEST_CONTINUE_CONSENT 'spinner 在场不注入'
+// + §9 '绝不注入正在工作的实例'. The watchdog one-shot auto-inject MUST evaluate the six conservative
+// gates against a LIVE read-tail (spinner / CPU / content-busy / stall-pattern / idle re-sample /
+// countdown) immediately before injecting; ANY veto SKIPs the inject. This is the safety gate the
+// heartbeat-stall detection alone cannot provide (an instance can be actively working — braille
+// spinner / streaming — while its heartbeat source lapses).
+export interface WatchdogRequestContinueGateDecision {
+  // true only when ALL six gates pass for a LIVE sample (scheduler reached INJECTING).
+  pass: boolean
+  // the first vetoing gate when pass === false (for the SKIP audit message); null when pass.
+  vetoGate: string | null
+  // The exact DevHub-owned PTY generation that was read and authorised. The final write must use this
+  // session directly instead of resolving an external console again from a reusable PID/alias.
+  managedSessionId?: string
+  processStartedAt?: number
+}
+
+interface WatchdogManagedRequestContinueResult {
+  actionId: string | null
+  success: boolean
+  error: string | null
+}
 type WatchdogActionStepKind = 'task-queue' | 'inject' | 'notify'
 type WatchdogActionStepStatus = 'success' | 'skipped' | 'failed'
 
@@ -28,12 +70,43 @@ export interface WatchdogActionExecutionResult {
 }
 
 export interface WatchdogActionExecutorAdapters {
+  validateProcessIdentity: (target: Pick<WatchdogInstance, 'pid' | 'processStartedAt'>) => PidLivenessState
   listTasks: () => TaskRun[]
   completeTaskRun: (input: { runId: string; exitCode: number; errorCode: string; errorMessage: string }) => TaskRun
   markTaskAwaitingHuman: (input: { runId: string; reason: string; confirmedBy: string }) => TaskRun | null
   executeInject: (input: unknown) => Promise<InjectResult>
   emitNotification: (input: unknown) => Promise<NotifyEmitResponse>
   now?: () => number
+  // source: 0602/01-spec §3.8 — request-continue policy snapshot (per instance/task). Optional so the
+  // R8 restart-resume path is unchanged when not supplied. The watchdog computes cooldown / max-nudges
+  // (monotonic clock) and the configured text; ActionExecutor only enforces the decision.
+  getRequestContinuePolicy?: (input: { instance: WatchdogInstance; task: TaskRun; armState: RequestContinueArmState }) => WatchdogRequestContinuePolicy
+  // source: 0602/01-spec §3.8 — evaluate the six conservative inject gates against a LIVE read-tail /
+  // CPU sample immediately before injecting. Returns pass:false (with the veto gate) when the instance
+  // is busy (spinner / CPU / content) or not a stall target, so the watchdog SKIPs the inject. Async
+  // because it performs fresh reads from the owned managed-PTY tail. When absent, the armed path does NOT inject
+  // (fail-safe: no gate evaluation => no auto-injection into a possibly-working instance).
+  evaluateRequestContinueGate?: (input: { instance: WatchdogInstance; task: TaskRun; armState: RequestContinueArmState }) => Promise<WatchdogRequestContinueGateDecision>
+  // The gate-authorised request-continue path writes only to the exact managed PTY generation carried
+  // by the decision. The legacy restart path continues to use executeInject unchanged.
+  executeManagedRequestContinue?: (input: {
+    instance: WatchdogInstance
+    task: TaskRun
+    managedSessionId: string
+    processStartedAt: number
+    text: string
+  }) => Promise<WatchdogManagedRequestContinueResult>
+  // Record an executed auto-continue nudge so the watchdog can advance cooldown / nudge counters.
+  recordRequestContinueNudge?: (input: { instance: WatchdogInstance; task: TaskRun; success: boolean }) => void
+}
+
+// Map a watchdog executable action to its request-continue arm state (research/02 §5: extend trigger
+// from restart-only to suspect/stalled/awaiting-human). 'restart' keeps the original R8 path.
+function armStateForAction(action: WatchdogExecutableAction): RequestContinueArmState | null {
+  if (action === 'human-intervention') return 'awaiting-human'
+  if (action === 'fallback-tool' || action === 'escalate-model') return 'stalled'
+  if (action === 'log-only') return 'suspect'
+  return null
 }
 
 export class WatchdogActionExecutor {
@@ -67,8 +140,42 @@ export class WatchdogActionExecutor {
       })
     }
 
+    const eventGenerationError = !Number.isSafeInteger(event.processStartedAt) || Number(event.processStartedAt) <= 0
+      ? 'E_NOT_READY:watchdog action event has no process generation'
+      : event.processStartedAt !== instance.processStartedAt
+        ? 'E_STALE:watchdog action event belongs to a different process generation'
+        : null
+    const initialIdentityError = eventGenerationError ?? this.processIdentityError(instance, 'before automatic action')
+    if (initialIdentityError) {
+      return this.result({
+        event,
+        action,
+        status: 'skipped',
+        taskRunId,
+        taskStatus,
+        injectActionId,
+        notificationId,
+        steps: [{ kind: 'task-queue', status: 'skipped', message: `${initialIdentityError}; automatic action refused` }],
+        errors: [initialIdentityError]
+      })
+    }
+
     const task = this.findTaskForInstance(instance)
     if (task) {
+      const taskIdentityError = this.processIdentityError(instance, 'before task mutation')
+      if (taskIdentityError) {
+        return this.result({
+          event,
+          action,
+          status: 'skipped',
+          taskRunId: task.runId,
+          taskStatus: task.status,
+          injectActionId,
+          notificationId,
+          steps: [{ kind: 'task-queue', status: 'skipped', targetId: task.runId, message: taskIdentityError }],
+          errors: [taskIdentityError]
+        })
+      }
       const taskStep = this.applyTaskAction(action, task, event)
       taskRunId = taskStep.task?.runId ?? task.runId
       taskStatus = taskStep.task?.status ?? task.status
@@ -78,12 +185,52 @@ export class WatchdogActionExecutor {
       steps.push({ kind: 'task-queue', status: 'skipped', message: 'no unambiguous task queue run matched watchdog instance' })
     }
 
-    const shouldInject = action === 'restart' && task?.row.allow_inject === true
-    if (shouldInject) {
-      const injectStep = await this.executeRestartResumeInject(instance, task)
+    const policy = task ? this.resolveRequestContinuePolicy(action, instance, task) : null
+    const restartInject = action === 'restart' && task?.row.allow_inject === true
+    const armedCandidate = action !== 'restart'
+      && task?.row.allow_inject === true
+      && policy !== null
+      && policy.enabled
+      && policy.cooldownReady
+      && policy.nudgesRemaining
+    if (restartInject && task) {
+      const injectStep = await this.executeRestartResumeInject(instance, task, policy)
       injectActionId = injectStep.result?.actionId ?? null
       steps.push(injectStep.step)
       if (injectStep.error) errors.push(injectStep.error)
+    } else if (armedCandidate && task) {
+      const armState = armStateForAction(action)
+      const decision = armState && this.adapters.evaluateRequestContinueGate
+        ? await this.adapters.evaluateRequestContinueGate({ instance, task, armState })
+        : { pass: false, vetoGate: 'no-gate-evaluator' as const }
+      if (
+        decision.pass
+        && decision.managedSessionId
+        && decision.processStartedAt === instance.processStartedAt
+        && this.adapters.executeManagedRequestContinue
+      ) {
+        const injectStep = await this.executeManagedRequestContinue(
+          instance,
+          task,
+          policy.text,
+          decision.managedSessionId,
+          decision.processStartedAt
+        )
+        injectActionId = injectStep.result?.actionId ?? null
+        steps.push(injectStep.step)
+        if (injectStep.error) errors.push(injectStep.error)
+        this.adapters.recordRequestContinueNudge?.({ instance, task, success: injectStep.result?.success === true })
+      } else if (decision.pass) {
+        this.adapters.recordRequestContinueNudge?.({ instance, task, success: false })
+        steps.push({
+          kind: 'inject',
+          status: 'skipped',
+          targetId: task.runId,
+          message: 'request-continue gate lost its managed terminal generation or observed a generation change; not injecting'
+        })
+      } else {
+        steps.push({ kind: 'inject', status: 'skipped', targetId: task.runId, message: `request-continue gate veto (${decision.vetoGate ?? 'busy'}); not injecting into a working/non-target instance` })
+      }
     }
 
     const notifyStep = await this.emitActionNotification(action, instance, event)
@@ -102,6 +249,13 @@ export class WatchdogActionExecutor {
       steps,
       errors
     })
+  }
+
+  private processIdentityError(instance: WatchdogInstance, stage: string): string | null {
+    const identity = this.adapters.validateProcessIdentity(instance)
+    if (identity === 'alive') return null
+    const code = identity === 'stale' ? 'E_STALE' : identity === 'dead' ? 'E_EXITED' : 'E_NOT_READY'
+    return `${code}:watchdog process identity is ${identity} ${stage}`
   }
 
   private parseAction(event: WatchdogEvent): WatchdogExecutableAction | null {
@@ -165,15 +319,32 @@ export class WatchdogActionExecutor {
     }
   }
 
-  private async executeRestartResumeInject(instance: WatchdogInstance, task: TaskRun): Promise<{ step: WatchdogActionStep; result: InjectResult | null; error: string | null }> {
+  // Resolve the request-continue policy for this action. Returns null on the R8 restart path / when no
+  // policy adapter is wired (keeps R8 behaviour byte-identical). Only armOn actions consult the policy.
+  private resolveRequestContinuePolicy(action: WatchdogExecutableAction, instance: WatchdogInstance, task: TaskRun): WatchdogRequestContinuePolicy | null {
+    if (!this.adapters.getRequestContinuePolicy) return null
+    const armState = armStateForAction(action)
+    if (!armState) return null
+    const policy = this.adapters.getRequestContinuePolicy({ instance, task, armState })
+    if (!policy.enabled || !policy.armOn.includes(armState)) return null
+    return policy
+  }
+
+  private async executeRestartResumeInject(instance: WatchdogInstance, task: TaskRun, policy: WatchdogRequestContinuePolicy | null): Promise<{ step: WatchdogActionStep; result: InjectResult | null; error: string | null }> {
+    const identityError = this.processIdentityError(instance, 'before alias injection')
+    if (identityError) {
+      return { step: { kind: 'inject', status: 'failed', targetId: task.runId, message: identityError }, result: null, error: identityError }
+    }
     try {
+      const text = policy?.enabled ? policy.text : 'continue'
+      const requestContinueEnabled = policy?.enabled === true
       const result = await this.adapters.executeInject({
         scenario: 'watchdog-restart-resume',
         targetAlias: instance.alias ?? instance.instanceId,
         target: { selector: 'alias', aliasOrId: instance.alias ?? instance.instanceId },
-        text: 'continue',
-        mode: 'sendinput',
-        modeFallback: ['clipboard-paste', 'uia'],
+        text,
+        mode: requestContinueEnabled ? 'console-input' : 'sendinput',
+        modeFallback: requestContinueEnabled ? ['pty'] : ['clipboard-paste', 'uia'],
         confirmedBy: 'watchdog-action-executor',
         taskId: task.taskId ?? task.row.id
       })
@@ -185,6 +356,45 @@ export class WatchdogActionExecutor {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       return { step: { kind: 'inject', status: 'failed', message }, result: null, error: message }
+    }
+  }
+
+  private async executeManagedRequestContinue(
+    instance: WatchdogInstance,
+    task: TaskRun,
+    text: string,
+    managedSessionId: string,
+    processStartedAt: number
+  ): Promise<{ step: WatchdogActionStep; result: WatchdogManagedRequestContinueResult | null; error: string | null }> {
+    if (processStartedAt !== instance.processStartedAt) {
+      const error = 'E_STALE:managed request-continue generation changed before injection'
+      return { step: { kind: 'inject', status: 'failed', targetId: managedSessionId, message: error }, result: null, error }
+    }
+    const identityError = this.processIdentityError(instance, 'before managed request-continue injection')
+    if (identityError) {
+      return { step: { kind: 'inject', status: 'failed', targetId: managedSessionId, message: identityError }, result: null, error: identityError }
+    }
+    try {
+      const result = await this.adapters.executeManagedRequestContinue!({
+        instance,
+        task,
+        managedSessionId,
+        processStartedAt,
+        text
+      })
+      return {
+        step: {
+          kind: 'inject',
+          status: result.success ? 'success' : 'failed',
+          targetId: result.actionId ?? managedSessionId,
+          message: result.success ? 'managed request-continue write executed' : result.error ?? 'managed request-continue write failed'
+        },
+        result,
+        error: result.success ? null : result.error ?? 'E_RUNTIME:managed request-continue write failed'
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { step: { kind: 'inject', status: 'failed', targetId: managedSessionId, message }, result: null, error: message }
     }
   }
 

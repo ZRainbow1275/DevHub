@@ -1,17 +1,23 @@
 import { lazy, Suspense, type ComponentType } from 'react'
 import type { DashboardGridItem, DashboardWidgetId } from '@shared/schemas/r8-runtime'
+import type { TranslationKey } from '../../i18n/keys'
 import { EmptyWidgetState, WidgetFrame } from './WidgetFrame'
 import { PanelDetachButton } from '../popout/PanelDetachButton'
 import { serializeDetachTarget } from '../popout/detachable-registry'
+import { ChevronDownIcon, ChevronRightIcon, EyeIcon, SettingsIcon } from '../icons'
+import { navigateMonitorTab, type MonitorTab } from '../../utils/navigateMonitorTab'
+import { useT } from '../../hooks/useT'
+import { ResizableDetailSurface } from '../monitor/ResizableDetailSurface'
 
 export interface DashboardWidgetProps {
   item: DashboardGridItem
 }
 
 interface WidgetEntry {
-  title: string
-  subtitle: string
+  titleKey: TranslationKey
   Component: ComponentType<DashboardWidgetProps>
+  morphable?: boolean
+  detachable?: boolean
 }
 
 const ProcessSummaryWidget = lazy(() => import('./widgets/ProcessSummaryWidget'))
@@ -22,21 +28,32 @@ const SystemResourceWidget = lazy(() => import('./widgets/SystemResourceWidget')
 const NotificationsWidget = lazy(() => import('./widgets/NotificationsWidget'))
 const TopologyMiniWidget = lazy(() => import('./widgets/TopologyMiniWidget'))
 const TreemapMiniWidget = lazy(() => import('./widgets/TreemapMiniWidget'))
+const RecentWorkWidget = lazy(() => import('./widgets/RecentWorkWidget'))
 
 export const WIDGET_REGISTRY: Record<DashboardWidgetId, WidgetEntry | undefined> = {
-  'process-summary': { title: '进程汇总', subtitle: '实时 scanner processes', Component: ProcessSummaryWidget },
-  'port-summary': { title: '端口汇总', subtitle: '实时 scanner ports', Component: PortSummaryWidget },
-  'window-summary': { title: '窗口汇总', subtitle: '实时 scanner windows', Component: WindowSummaryWidget },
-  'ai-task-queue': { title: 'AI 任务', subtitle: '实时 scanner aiTasks', Component: AiTaskQueueWidget },
-  'system-resource': { title: '系统资源', subtitle: '实时 systemSummary', Component: SystemResourceWidget },
-  notifications: { title: '通知', subtitle: 'R8 status aggregate', Component: NotificationsWidget },
-  'topology-mini': { title: '拓扑缩略', subtitle: '进程/端口/窗口关系', Component: TopologyMiniWidget },
-  'treemap-mini': { title: '进程 Treemap', subtitle: 'CPU/RSS 排序', Component: TreemapMiniWidget },
+  'process-summary': { titleKey: 'monitor.tab.process', Component: ProcessSummaryWidget },
+  'port-summary': { titleKey: 'monitor.tab.port', Component: PortSummaryWidget },
+  'window-summary': { titleKey: 'monitor.tab.window', Component: WindowSummaryWidget },
+  'ai-task-queue': { titleKey: 'monitor.tab.aiTask', Component: AiTaskQueueWidget },
+  'system-resource': { titleKey: 'dashboard.widgets.resources', Component: SystemResourceWidget },
+  notifications: { titleKey: 'notify.center.title', Component: NotificationsWidget },
+  'topology-mini': { titleKey: 'monitor.tab.topology', Component: TopologyMiniWidget },
+  'treemap-mini': { titleKey: 'dashboard.widgets.pressure', Component: TreemapMiniWidget },
   'sparkline-cpu': undefined,
   'sparkline-rss': undefined,
-  'recent-uri': undefined,
+  'recent-uri': { titleKey: 'dashboard.widgets.recent', Component: RecentWorkWidget, morphable: false, detachable: false },
   favorites: undefined,
   custom: undefined
+}
+
+const WIDGET_MONITOR_TAB: Partial<Record<DashboardWidgetId, MonitorTab>> = {
+  'process-summary': 'process',
+  'port-summary': 'port',
+  'window-summary': 'window',
+  'ai-task-queue': 'ai-task',
+  'system-resource': 'process',
+  'topology-mini': 'topology',
+  'treemap-mini': 'process'
 }
 
 export function WidgetHost({
@@ -51,61 +68,101 @@ export function WidgetHost({
   /** Hide the detach affordance when this host is itself rendered inside a popout. */
   detachable?: boolean
 }) {
+  const { t } = useT()
   const entry = WIDGET_REGISTRY[item.widgetId]
   if (!entry) {
     return (
-      <WidgetFrame title="未知 widget" subtitle={item.widgetId} testId={`widget-${item.widgetId}`}>
-        <EmptyWidgetState message={`WidgetRegistry 未注册 ${item.widgetId}`} />
+      <WidgetFrame title={`${t('dashboard.widgets.unknown')} · ${item.widgetId}`} testId={`widget-${item.widgetId}`}>
+        <EmptyWidgetState message={t('common.noData')} />
       </WidgetFrame>
     )
   }
   const { Component } = entry
-  return (
+  const monitorTab = WIDGET_MONITOR_TAB[item.widgetId]
+  const opensNotificationCenter = item.widgetId === 'notifications'
+  const actionClassName = 'inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded border border-surface-600 bg-surface-900/80 px-1.5 text-text-muted transition-colors hover:border-accent hover:text-accent'
+  const targetIdentity = { kind: 'dashboard-widget' as const, instanceId: item.i, widgetId: item.widgetId }
+  const frame = (
     <WidgetFrame
       action={
-        <div className="flex shrink-0 items-center gap-1.5">
-          {detachable ? (
-            <PanelDetachButton
-              surface="dashboard-widget"
-              target={serializeDetachTarget({ kind: 'widgetId', value: item.i })}
-              testId={`widget-detach-${item.i}`}
-              className="rounded border border-accent/40 px-2 py-1 text-[11px] whitespace-nowrap text-accent hover:border-accent hover:text-accent"
-              label="悬浮"
-            />
+        <div className="flex shrink-0 items-center gap-1">
+          {monitorTab || opensNotificationCenter ? (
+            <button
+              aria-label={t('dashboard.actions.openDetails')}
+              className={actionClassName}
+              data-testid={`widget-open-${item.i}`}
+              onClick={() => {
+                if (monitorTab) navigateMonitorTab(monitorTab)
+                else window.dispatchEvent(new CustomEvent('devhub:open-notification-center'))
+              }}
+              title={t('dashboard.actions.openDetails')}
+              type="button"
+            >
+              <EyeIcon size={13} />
+            </button>
+          ) : null}
+          {detachable && entry.detachable !== false ? (
+            <>
+              <PanelDetachButton
+                surface="dashboard-widget"
+                target={serializeDetachTarget({ kind: 'widgetId', value: item.i })}
+                targetIdentity={targetIdentity}
+                testId={`widget-independent-${item.i}`}
+                className={actionClassName}
+              />
+            </>
           ) : null}
           <button
-            className="rounded border border-surface-600 px-2 py-1 text-[11px] whitespace-nowrap text-text-muted hover:border-accent hover:text-accent"
+            aria-label={t('dashboard.actions.configure')}
+            className={actionClassName}
             data-testid={`widget-configure-${item.i}`}
             onClick={() => onConfigure(item.i)}
+            title={t('dashboard.actions.configure')}
             type="button"
           >
-            设置
+            <SettingsIcon size={13} />
           </button>
-          <button
-            className="rounded border border-surface-600 px-2 py-1 text-[11px] whitespace-nowrap text-text-muted hover:border-accent hover:text-accent"
-            data-testid={`widget-morph-right-${item.i}`}
-            onClick={() => onMorphToDrawer(item.i, 'right')}
-            type="button"
-          >
-            右侧
-          </button>
-          <button
-            className="rounded border border-surface-600 px-2 py-1 text-[11px] whitespace-nowrap text-text-muted hover:border-accent hover:text-accent"
-            data-testid={`widget-morph-bottom-${item.i}`}
-            onClick={() => onMorphToDrawer(item.i, 'bottom')}
-            type="button"
-          >
-            底部
-          </button>
+          {entry.morphable !== false ? (
+            <>
+              <button
+                aria-label={t('dashboard.actions.moveRight')}
+                className={actionClassName}
+                data-testid={`widget-morph-right-${item.i}`}
+                onClick={() => onMorphToDrawer(item.i, 'right')}
+                title={t('dashboard.actions.moveRight')}
+                type="button"
+              >
+                <ChevronRightIcon size={13} />
+              </button>
+              <button
+                aria-label={t('dashboard.actions.moveBottom')}
+                className={actionClassName}
+                data-testid={`widget-morph-bottom-${item.i}`}
+                onClick={() => onMorphToDrawer(item.i, 'bottom')}
+                title={t('dashboard.actions.moveBottom')}
+                type="button"
+              >
+                <ChevronDownIcon size={13} />
+              </button>
+            </>
+          ) : null}
         </div>
       }
-      subtitle={entry.subtitle}
       testId={`widget-${item.widgetId}`}
-      title={entry.title}
+      title={t(entry.titleKey)}
     >
-      <Suspense fallback={<EmptyWidgetState message="正在加载 widget" />}>
+      <Suspense fallback={<EmptyWidgetState message={t('common.loading')} />}>
         <Component item={item} />
       </Suspense>
     </WidgetFrame>
+  )
+  if (!detachable || entry.detachable === false) return frame
+  return (
+    <ResizableDetailSurface
+      surface="dashboard-widget"
+      dockedContents
+    >
+      {frame}
+    </ResizableDetailSurface>
   )
 }

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import type { ProcessInfo } from '@shared/types-extended'
 import type { ProcessViewMode } from '@shared/schemas/r8-runtime'
 import { AlertIcon, CloseIcon, EyeIcon, InfoIcon, ListIcon, TreeIcon } from '../../icons'
@@ -22,22 +23,45 @@ export function ProcessModuleHelp({
   currentViewMode,
   onClose,
 }: ProcessModuleHelpProps) {
+  const dialogRef = useRef<HTMLElement>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (!isOpen) return
+    previousFocusRef.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+    dialogRef.current?.focus()
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      onClose()
+    }
+    window.addEventListener('keydown', handleEscape)
+    return () => {
+      window.removeEventListener('keydown', handleEscape)
+      const previousFocus = previousFocusRef.current
+      previousFocusRef.current = null
+      if (previousFocus?.isConnected) previousFocus.focus()
+    }
+  }, [isOpen, onClose])
+
   if (!isOpen) return null
 
   return (
     <section
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-labelledby="process-module-help-title"
+      aria-describedby="process-module-help-description"
+      tabIndex={-1}
       data-testid="process-module-help-dialog"
       data-help-scope="process"
       data-help-shortcut="F1"
       data-real-process-count={processCount}
       data-current-view={currentViewMode}
       className="mx-5 mt-3 border-l-4 border-info bg-info/10 px-4 py-3 text-sm text-text-primary radius-sm"
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') onClose()
-      }}
     >
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
@@ -57,7 +81,7 @@ export function ProcessModuleHelp({
               <h3 id="process-module-help-title" className="font-bold text-text-primary">
                 进程模块帮助
               </h3>
-              <p className="mt-1 text-xs leading-relaxed text-text-secondary">
+              <p id="process-module-help-description" className="mt-1 text-xs leading-relaxed text-text-secondary">
                 这里说明当前进程模块的真实入口、真实数据来源和安全操作边界；内容内嵌在应用内，不依赖外网帮助页。
               </p>
             </div>
@@ -105,6 +129,7 @@ export function ProcessModuleHelp({
           type="button"
           data-testid="process-module-help-close"
           aria-label="关闭进程模块帮助"
+          title="关闭进程模块帮助"
           onClick={onClose}
           className="btn-icon-sm text-text-muted hover:text-text-primary"
         >

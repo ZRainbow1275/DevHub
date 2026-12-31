@@ -1,4 +1,5 @@
 import type { ProcessInfo } from '@shared/types-extended'
+import { ModuleTourFrame } from '../ModuleTourFrame'
 import { AlertIcon, CloseIcon, EyeIcon, GridIcon, ListIcon, TreeIcon } from '../../icons'
 
 export const PROCESS_MODULE_TOUR_STORAGE_KEY = 'devhub:process-module-tour:v1'
@@ -104,7 +105,8 @@ export function ProcessModuleTour({
   }
 
   return (
-    <section
+    <ModuleTourFrame
+      onDismiss={onDismiss}
       data-testid="process-module-tour"
       data-tour-step-id={step.id}
       data-tour-step-index={normalizedStepIndex}
@@ -112,11 +114,6 @@ export function ProcessModuleTour({
       data-tour-real-process-count={processCount}
       data-tour-current-view={currentViewMode}
       aria-label="进程模块导览"
-      aria-live="polite"
-      className="mx-5 mt-3 border-l-4 border-accent bg-accent/10 px-4 py-3 text-sm text-text-primary radius-sm"
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') onDismiss()
-      }}
     >
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
@@ -206,6 +203,6 @@ export function ProcessModuleTour({
           </button>
         </div>
       </div>
-    </section>
+    </ModuleTourFrame>
   )
 }

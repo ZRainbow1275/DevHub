@@ -1,12 +1,17 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { I18nextProvider } from 'react-i18next'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { R8OpsPanel } from './R8OpsPanel'
-import type { WatchdogSupervisorEventStreamPayload } from '@shared/schemas/r8-runtime'
+import { r8RuntimeSchemaRegistry, type ToolDetectionState, type WatchdogSupervisorEventStreamPayload } from '@shared/schemas/r8-runtime'
+import { SCHEMA_VERSION } from '@shared/schemas/_meta'
+import i18n from '../../i18n'
+
+const scannerState = {
+  ports: [{ state: 'LISTENING', port: 3000, localAddress: '127.0.0.1' }]
+}
 
 vi.mock('../../stores/scannerStore', () => ({
-  useScannerStore: (selector: (state: { ports: Array<{ state: string; port: number; localAddress: string }> }) => unknown) => selector({
-    ports: [{ state: 'LISTENING', port: 3000, localAddress: '127.0.0.1' }]
-  })
+  useScannerStore: (selector: (state: typeof scannerState) => unknown) => selector(scannerState)
 }))
 
 vi.mock('../../views/skills/SkillEditorPanel', () => ({ SkillEditorPanel: () => <div>skill-editor</div> }))
@@ -98,9 +103,12 @@ function supervisorStreamPayload(status: SupervisorStatusValue): WatchdogSupervi
 }
 
 function installDevhubMock() {
+  const updateInventory = vi.fn(async () => ({ revision: 1, scannedAt: Date.now(), preferences: { automatic: false, consentedAt: null, lastCheckedAt: null }, metadataRunning: false, targets: [], operations: [], warnings: [] }))
+  const updateCheck = vi.fn()
   const backupCreate = vi.fn(async () => backupBundle)
   const backupRestore = vi.fn(async () => restoreResult)
   const backupList = vi.fn(async () => [backupBundle])
+  const permissionExpiryStream = vi.fn(async () => ({ grants: [], emittedAt: Date.now() }))
   const taskExportResults = vi.fn(async () => ({
     success: true,
     scope: 'all',
@@ -127,9 +135,11 @@ function installDevhubMock() {
     ]
   }))
   const cleanup = () => undefined
+  const panelOpenPopout = vi.fn(() => new Promise(() => undefined))
   const supervisorEventHandlers: Array<(payload: WatchdogSupervisorEventStreamPayload) => void> = []
 
   ;(window as unknown as { devhub: unknown }).devhub = {
+    environmentUpdates: { inventory: updateInventory, check: updateCheck },
     r8: {
       integrations: { healthCheck: vi.fn(async () => ({ checkedAt: Date.now(), featureFlags: 1, ipcChannels: 1, schemas: 1, popouts: 0, stores: [] })) },
       ipc: { listChannels: vi.fn(async () => []) },
@@ -188,7 +198,7 @@ function installDevhubMock() {
         dryRun: vi.fn(async () => ({ characters: 10 }))
       },
       permission: {
-        expiryStream: vi.fn(async () => ({ grants: [], emittedAt: Date.now() }))
+        expiryStream: permissionExpiryStream
       },
       portSecurity: {
         classify: vi.fn(async () => ({ ip: '127.0.0.1', port: 3000, tier: 'local', score: 10, reasons: ['loopback'] }))
@@ -206,15 +216,20 @@ function installDevhubMock() {
         scheduleConfig: vi.fn(async () => ({ enabled: false, cron: '0 3 * * *', retentionDays: 30, categoriesIncluded: ['settings', 'csv-tasks', 'skills', 'audit-log'] })),
         exportClassified: vi.fn(async () => backupBundle)
       },
-      command: { invoke: vi.fn(async () => ({ success: true })) }
+      command: { invoke: vi.fn(async () => ({ success: true })) },
+      panel: { openPopout: panelOpenPopout }
     }
   }
 
   return {
+    updateInventory,
+    updateCheck,
     backupCreate,
     backupList,
     backupRestore,
+    permissionExpiryStream,
     taskExportResults,
+    panelOpenPopout,
     emitSupervisorEvent: (status: SupervisorStatusValue) => {
       const payload = supervisorStreamPayload(status)
       for (const handler of supervisorEventHandlers) handler(payload)
@@ -222,14 +237,184 @@ function installDevhubMock() {
   }
 }
 
+function renderR8OpsPanel() {
+  return render(<I18nextProvider i18n={i18n}><R8OpsPanel /></I18nextProvider>)
+}
+
+function successfulCliDetection(): ToolDetectionState {
+  const checkedAt = Date.now()
+  return {
+    lastFullScanAt: checkedAt,
+    scanDurationMs: 42,
+    errors: [],
+    results: (['codex', 'claude', 'gemini', 'antigravity', 'cursor', 'copilot'] as const).map(tool => ({
+      tool,
+      found: tool === 'codex',
+      version: tool === 'codex' ? '2.0.0' : null,
+      path: tool === 'codex' ? 'C:/fixture/codex.exe' : null,
+      detectStrategy: tool === 'codex' ? 'path-env' : 'not-found',
+      recommendedParser: null,
+      capabilities: [],
+      errors: [],
+      error: null,
+      checkedAt,
+      detectedAt: checkedAt
+    }))
+  }
+}
+
 describe('R8OpsPanel backup RestoreWizard', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en-US')
     vi.clearAllMocks()
+  })
+
+  it('keeps every schema in the scroll range without mounting the offscreen registry rows', async () => {
+    installDevhubMock()
+    const names = Object.keys(r8RuntimeSchemaRegistry).sort()
+    vi.mocked(window.devhub.r8.zod.listSchemas).mockResolvedValue({
+      currentVersion: SCHEMA_VERSION, count: names.length,
+      schemas: names.map(schemaName => ({ schemaName, version: SCHEMA_VERSION,
+        introducedAt: '2026-05-05T00:00:00.000Z', deprecatedAt: null, superseded_by: null }))
+    })
+    const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === 'r8-schema-registry-viewport') return 192
+      return this.getAttribute('role') === 'listitem' ? 20 : 0
+    })
+    try {
+      renderR8OpsPanel()
+      expect(await screen.findByText(names[0])).toBeVisible()
+      expect(screen.queryByText(names.at(-1)!)).not.toBeInTheDocument()
+      const viewport = screen.getByRole('region', { name: 'Schema Registry' })
+      expect(viewport).toHaveAttribute('tabindex', '0')
+      const rows = within(viewport).getAllByRole('listitem')
+      expect(rows.length).toBeLessThan(30)
+      expect(rows[0]).toHaveTextContent(SCHEMA_VERSION)
+      expect(rows[0]).toHaveAttribute('aria-posinset', '1')
+      expect(rows[0]).toHaveAttribute('aria-setsize', String(names.length))
+      viewport.focus()
+      expect(fireEvent.keyDown(viewport, { key: 'End' })).toBe(false)
+      expect(fireEvent.keyDown(viewport, { key: 'Home' })).toBe(false)
+      expect(fireEvent.keyDown(viewport, { key: 'ArrowDown' })).toBe(true)
+      expect(fireEvent.keyDown(viewport, { key: 'End', ctrlKey: true })).toBe(true)
+      expect(viewport).toHaveFocus()
+    } finally {
+      height.mockRestore()
+    }
+  })
+
+  it('handles disabled CLI detection rejection through the existing operations error notice', async () => {
+    installDevhubMock()
+    vi.mocked(window.devhub.r8.cli.detectAll).mockRejectedValue(new Error('E_FEATURE_DISABLED:R8.C.cli.detect'))
+    renderR8OpsPanel()
+    await screen.findByText('127.0.0.1:3000')
+    fireEvent.click(screen.getByRole('button', { name: 'Detect CLI tools' }))
+
+    expect(await screen.findByText('CLI version detection is disabled')).toBeInTheDocument()
+  })
+
+  it('keeps CLI detection refusal local and clears its notice on a successful detection event', async () => {
+    installDevhubMock()
+    vi.mocked(window.devhub.r8.cli.detectAll).mockRejectedValue(new Error('E_FEATURE_DISABLED:R8.C.cli.detect'))
+    const view = renderR8OpsPanel()
+    await screen.findByText('127.0.0.1:3000')
+    fireEvent.click(screen.getByRole('button', { name: 'Detect CLI tools' }))
+    await screen.findByText('CLI version detection is disabled')
+    const onEvent = vi.mocked(window.devhub.r8.cli.onDetectionEvent).mock.calls[0][0]
+    act(() => { onEvent(successfulCliDetection()) })
+
+    expect(screen.queryByText('CLI version detection is disabled')).not.toBeInTheDocument()
+    expect(screen.getByText('2.0.0')).toBeInTheDocument()
+    expect(screen.getByText('Found').parentElement).toHaveTextContent('1')
+    expect(screen.getByText('Scan').parentElement).toHaveTextContent('42ms')
+    const ready = vi.fn()
+    view.rerender(<I18nextProvider i18n={i18n}><R8OpsPanel onContentReady={ready} /></I18nextProvider>)
+    await waitFor(() => expect(ready).toHaveBeenCalledOnce())
+  })
+
+  it('preserves another operation error when a CLI detection event clears its own disabled notice', async () => {
+    const { backupCreate } = installDevhubMock()
+    backupCreate.mockRejectedValue(new Error('fixture backup failure'))
+    vi.mocked(window.devhub.r8.cli.detectAll).mockRejectedValue(new Error('E_FEATURE_DISABLED:R8.C.cli.detect'))
+    renderR8OpsPanel()
+    await screen.findByText('127.0.0.1:3000')
+    fireEvent.click(screen.getByRole('button', { name: 'Detect CLI tools' }))
+    await screen.findByText('CLI version detection is disabled')
+    fireEvent.click(screen.getByTestId('backup-create-selected-button'))
+    await waitFor(() => expect(screen.getAllByText('fixture backup failure')).toHaveLength(2))
+    expect(screen.getByText('CLI version detection is disabled')).toBeInTheDocument()
+
+    const onEvent = vi.mocked(window.devhub.r8.cli.onDetectionEvent).mock.calls[0][0]
+    act(() => { onEvent(successfulCliDetection()) })
+
+    expect(screen.queryByText('CLI version detection is disabled')).not.toBeInTheDocument()
+    expect(screen.getAllByText('fixture backup failure')).toHaveLength(2)
+    expect(screen.getByText('2.0.0')).toBeInTheDocument()
+  })
+
+  it('preserves other operation errors when a manual CLI detection succeeds', async () => {
+    const { backupCreate } = installDevhubMock()
+    backupCreate.mockRejectedValue(new Error('fixture backup failure'))
+    vi.mocked(window.devhub.r8.cli.detectAll).mockResolvedValue(successfulCliDetection())
+    renderR8OpsPanel()
+    await screen.findByText('127.0.0.1:3000')
+    fireEvent.click(screen.getByTestId('backup-create-selected-button'))
+    await waitFor(() => expect(screen.getAllByText('fixture backup failure')).toHaveLength(2))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Detect CLI tools' }))
+    await screen.findByText('2.0.0')
+    expect(screen.getAllByText('fixture backup failure')).toHaveLength(2)
+  })
+
+  it('exposes updates within advanced tools and only inventories after explicit expansion', async () => {
+    const { updateInventory, updateCheck } = installDevhubMock()
+    renderR8OpsPanel()
+    const section = screen.getByTestId('r8-environment-updates-section') as HTMLDetailsElement
+    expect(updateInventory).not.toHaveBeenCalled()
+    act(() => {
+      section.open = true
+      fireEvent(section, new Event('toggle'))
+    })
+    expect(await screen.findByTestId('environment-updates-panel')).toBeInTheDocument()
+    await waitFor(() => expect(updateInventory).toHaveBeenCalledTimes(1))
+    expect(updateCheck).not.toHaveBeenCalled()
+    act(() => {
+      section.open = false
+      fireEvent(section, new Event('toggle'))
+    })
+    expect(screen.getByTestId('environment-updates-panel')).toBeInTheDocument()
+    expect(updateInventory).toHaveBeenCalledTimes(1)
+  })
+
+  it('defers heavyweight workspaces until first expansion and preserves them after collapse', async () => {
+    installDevhubMock()
+    renderR8OpsPanel()
+
+    for (const [testId, content] of [
+      ['r8-task-replay-section', 'recording-replay'],
+      ['r8-dag-editor-section', 'dag-editor'],
+      ['r8-skill-editor-section', 'skill-editor']
+    ] as const) {
+      const section = screen.getByTestId(testId) as HTMLDetailsElement
+      expect(screen.queryByText(content)).not.toBeInTheDocument()
+
+      act(() => {
+        section.open = true
+        fireEvent(section, new Event('toggle'))
+      })
+      expect(await screen.findByText(content)).toBeInTheDocument()
+
+      act(() => {
+        section.open = false
+        fireEvent(section, new Event('toggle'))
+      })
+      expect(screen.getByText(content)).toBeInTheDocument()
+    }
   })
 
   it('renders four restore category checkboxes and requires explicit confirmation before restore', async () => {
     const { backupRestore } = installDevhubMock()
-    render(<R8OpsPanel />)
+    renderR8OpsPanel()
 
     await waitFor(() => expect(screen.getByTestId('backup-count')).toHaveTextContent('1'))
 
@@ -257,7 +442,7 @@ describe('R8OpsPanel backup RestoreWizard', () => {
 
   it('creates a real selected-category backup through the preload bridge', async () => {
     const { backupCreate } = installDevhubMock()
-    render(<R8OpsPanel />)
+    renderR8OpsPanel()
 
     await waitFor(() => expect(screen.getByTestId('backup-count')).toHaveTextContent('1'))
 
@@ -272,7 +457,7 @@ describe('R8OpsPanel backup RestoreWizard', () => {
 
   it('exports task results through the real R8 task bridge contract', async () => {
     const { taskExportResults } = installDevhubMock()
-    render(<R8OpsPanel />)
+    renderR8OpsPanel()
 
     await waitFor(() => expect(screen.getByTestId('task-result-export-count')).toHaveTextContent('N/A'))
 
@@ -290,13 +475,45 @@ describe('R8OpsPanel backup RestoreWizard', () => {
 
   it('updates watchdog supervisor status from renderer event stream', async () => {
     const { emitSupervisorEvent } = installDevhubMock()
-    render(<R8OpsPanel />)
+    renderR8OpsPanel()
 
-    await waitFor(() => expect(screen.getByText('idle')).toBeInTheDocument())
+    const supervisorRow = (await screen.findByText('Supervisor')).parentElement
+    expect(supervisorRow).toHaveTextContent('idle')
     act(() => {
       emitSupervisorEvent('healthy')
     })
 
-    await waitFor(() => expect(screen.getByText('healthy')).toBeInTheDocument())
+    await waitFor(() => expect(supervisorRow).toHaveTextContent('healthy'))
+  })
+
+  it('keeps permission expiry polling below the 60 RPM medium-query limit', async () => {
+    const intervalSpy = vi.spyOn(window, 'setInterval')
+    const { permissionExpiryStream } = installDevhubMock()
+    const view = renderR8OpsPanel()
+
+    await waitFor(() => expect(permissionExpiryStream).toHaveBeenCalledTimes(1))
+    expect(intervalSpy).toHaveBeenCalledWith(expect.any(Function), 2_000)
+
+    view.unmount()
+    intervalSpy.mockRestore()
+  })
+
+  it('keeps the operations state while opening the strict independent window', async () => {
+    const { panelOpenPopout } = installDevhubMock()
+    renderR8OpsPanel()
+    await waitFor(() => expect(screen.getByTestId('backup-count')).toHaveTextContent('1'))
+    await screen.findByText('127.0.0.1:3000')
+    const checkbox = screen.getByTestId('backup-category-settings')
+    expect(screen.getByTestId('r8-ops-detail-surface')).toHaveAttribute('data-detail-presentation', 'docked')
+    expect(screen.queryByRole('button', { name: 'Float inside the main window' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Independent window' }))
+    expect(panelOpenPopout).toHaveBeenCalledWith(
+      'r8-ops',
+      'r8-panel-r8-ops',
+      { kind: 'singleton', surface: 'r8-ops' }
+    )
+
+    expect(screen.getByTestId('backup-category-settings')).toBe(checkbox)
   })
 })

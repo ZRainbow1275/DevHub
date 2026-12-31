@@ -3,10 +3,17 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { NATIVE_G5_SCHEMA, NATIVE_G5_DEFERRED_SCHEMA, verifyNativeG5CaptureArtifact } from './zero-egress-native.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const rootDir = resolve(__dirname, '..')
 const externalBlockerReportSchemaVersion = 'devhub-r8-external-blockers-v1'
+const zeroEgressEtwProvider = 'Microsoft-Windows-TCPIP'
+const zeroEgressEtwIpv4Filter = '!(127.0.0.0-127.255.255.255)'
+const zeroEgressEtwIpv6Filter = '!(::1)'
+const zeroEgressWfpProvider = 'Microsoft-Windows-Security-Auditing'
+const zeroEgressWfpEventIds = [5152, 5156, 5157]
+const zeroEgressWfpAuditSubcategoryGuid = '{0CCE9226-69AE-11D9-BED3-505054503030}'
 
 function run(command, args, timeoutMs = 10000) {
   try {
@@ -134,10 +141,10 @@ const EXTERNAL_GATE_RUNBOOK = {
   H1_J16_ZERO_EGRESS_CAPTURE_READY: {
     blockerKind: 'network-capture',
     owner: 'operator',
-    prerequisite: 'Run on Windows from an Administrator shell with pktmon available.',
+    prerequisite: 'Run on Windows from an Administrator shell with pktmon, netsh, tracerpt, auditpol, and Security-log access available.',
     verificationCommand: zeroEgressCaptureCommand,
-    requiredEvidence: 'The 60-second live capture around pnpm dev completes with Administrator pktmon evidence and records appScopedPassed=true with zero non-loopback endpoints for the target process tree.',
-    unblockRule: 'Do not close from preflight alone, whole-machine packet counters alone, or non-admin reports; the live app-scoped zero-egress capture must pass.'
+    requiredEvidence: 'The 60-second live capture around pnpm dev records appScopedPassed=true, a stable target process tree, authoritative zero non-loopback Security/WFP EventData-attributed outbound events, passing WFP positive and negative controls, and a restored audit policy.',
+    unblockRule: 'Do not close from preflight alone, whole-machine pktmon counters alone, periodic endpoint polling alone, TCP/IP event-header PID attribution, or non-admin reports; the live Security/WFP EventData-attributed capture must pass.'
   }
 }
 
@@ -423,6 +430,169 @@ function inspectPhysicalMonitorHotplugReport(baseDir = rootDir) {
   }
 }
 
+function samePositiveIntegerSet(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right)) return false
+  const normalize = values => [...new Set(values)].sort((a, b) => a - b)
+  const normalizedLeft = normalize(left)
+  const normalizedRight = normalize(right)
+  return normalizedLeft.length === left.length &&
+    normalizedRight.length === right.length &&
+    normalizedLeft.every(value => Number.isInteger(value) && value > 0) &&
+    normalizedRight.every(value => Number.isInteger(value) && value > 0) &&
+    normalizedLeft.every((value, index) => value === normalizedRight[index])
+}
+
+function wfpUtcTimeKey(value) {
+  if (typeof value !== 'string') return null
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d{3,7})(?:Z|\+00:00)$/u.exec(value)
+  if (!match) return null
+  const milliseconds = Date.parse(value)
+  if (!Number.isFinite(milliseconds) || new Date(milliseconds).toISOString().slice(0, 19) !== match[1]) return null
+  return `${match[1]}.${match[2].padEnd(7, '0')}Z`
+}
+
+function wfpSummaryCountsValid(summary) {
+  const countFields = [
+    'scannedEventCount', 'foreignProcessEventCount', 'unattributedEventCount',
+    'pidMatchedEventCount', 'unclassifiedTargetEventCount', 'temporalExcludedEventCount',
+    'eventCount', 'outboundEventCount', 'inboundEventCount', 'unclassifiedDirectionEventCount',
+    'nonLoopbackOutboundEventCount', 'loopbackOrUnspecifiedOutboundEventCount', 'unclassifiedOutboundEventCount'
+  ]
+  const query = summary?.query
+  const arrival = summary?.arrivalWait
+  const queryStart = wfpUtcTimeKey(query?.startedAt)
+  const queryEnd = wfpUtcTimeKey(query?.completedAt)
+  const arrivalStart = wfpUtcTimeKey(arrival?.startedAt)
+  const arrivalEnd = wfpUtcTimeKey(arrival?.endedAt)
+  return summary?.schemaVersion === 'devhub-temporal-lineage-filtered-wfp-connections-v2' &&
+    summary.coverageScope === 'selected-security-connection-audit-records' &&
+    summary.providerDeliveryComplete === false &&
+    summary.completeTrafficCoverage === false &&
+    countFields.every(field => Number.isSafeInteger(summary[field]) && summary[field] >= 0) &&
+    summary.scannedEventCount === summary.foreignProcessEventCount +
+      summary.unattributedEventCount + summary.pidMatchedEventCount &&
+    summary.pidMatchedEventCount === summary.unclassifiedTargetEventCount +
+      summary.temporalExcludedEventCount + summary.eventCount &&
+    summary.eventCount === summary.outboundEventCount + summary.inboundEventCount + summary.unclassifiedDirectionEventCount &&
+    summary.outboundEventCount === summary.nonLoopbackOutboundEventCount +
+      summary.loopbackOrUnspecifiedOutboundEventCount +
+      summary.unclassifiedOutboundEventCount &&
+    summary.unattributedEventCount === 0 &&
+    summary.unclassifiedTargetEventCount === 0 &&
+    summary.unclassifiedDirectionEventCount === 0 &&
+    summary.unclassifiedOutboundEventCount === 0 &&
+    query?.succeeded === true && query.enumerationCompleted === true &&
+    query.errorCode === null &&
+    Number.isSafeInteger(query.attemptCount) && query.attemptCount >= 1 &&
+    query.successfulAttemptCount === query.attemptCount && query.failedAttemptCount === 0 &&
+    queryStart !== null && queryEnd !== null && queryEnd >= queryStart &&
+    arrivalStart !== null && arrivalEnd !== null &&
+    arrivalStart <= queryStart && queryEnd <= arrivalEnd &&
+    arrival?.attemptCount === query.attemptCount &&
+    Number.isSafeInteger(arrival.minimumPidMatchedEventCount) && arrival.minimumPidMatchedEventCount >= 0 &&
+    Number.isSafeInteger(arrival.timeoutMs) && arrival.timeoutMs >= 0 &&
+    arrival.pollIntervalMs === 500 &&
+    Number.isSafeInteger(arrival.observedPidMatchedEventCount) &&
+    arrival.observedPidMatchedEventCount >= 0 &&
+    arrival.observedPidMatchedEventCount <= summary.pidMatchedEventCount &&
+    Number.isFinite(arrival.elapsedMs) && arrival.elapsedMs >= 0 &&
+    (arrival.minimumPidMatchedEventCount === 0
+      ? arrival.required === false && arrival.conditionSatisfied === null &&
+        arrival.timeoutMs === 0 && arrival.attemptCount === 1
+      : arrival.required === true && arrival.conditionSatisfied === true &&
+        arrival.timeoutMs > 0 &&
+        arrival.observedPidMatchedEventCount >= arrival.minimumPidMatchedEventCount)
+}
+
+function zeroEgressWfpTraceValid(trace) {
+  const processIds = Array.isArray(trace?.processIds) ? trace.processIds : []
+  const intervals = Array.isArray(trace?.attributionIntervals) ? trace.attributionIntervals : []
+  const traceStart = wfpUtcTimeKey(trace?.startedAt)
+  const traceEnd = wfpUtcTimeKey(trace?.endedAt)
+  return trace?.schemaVersion === 'devhub-temporal-lineage-filtered-wfp-connections-v2' &&
+    trace?.provider === zeroEgressWfpProvider &&
+    samePositiveIntegerSet(trace?.eventIds, zeroEgressWfpEventIds) &&
+    processIds.length > 0 &&
+    processIds.every(processId => Number.isInteger(processId) && processId > 0) &&
+    new Set(processIds).size === processIds.length &&
+    trace?.attributionMethod === 'event-data-process-id-and-time-window' &&
+    trace?.authoritativeProcessAttribution === true &&
+    traceStart !== null && traceEnd !== null && traceEnd > traceStart &&
+    intervals.length > 0 &&
+    processIds.every(processId => intervals.some(interval => interval?.processId === processId)) &&
+    intervals.every((interval, index) => {
+      const start = wfpUtcTimeKey(interval?.startAt)
+      const end = wfpUtcTimeKey(interval?.endAt)
+      return Number.isInteger(interval?.processId) &&
+      processIds.includes(interval.processId) &&
+      start !== null && end !== null &&
+      start >= traceStart && end <= traceEnd && end > start &&
+      typeof interval?.source === 'string' &&
+      interval.source.trim().length > 0 &&
+      intervals.slice(0, index).every(previous => previous.processId !== interval.processId ||
+        wfpUtcTimeKey(previous.endAt) <= start)
+    }) &&
+    wfpSummaryCountsValid(trace) &&
+    trace.unclassifiedDirectionEventCount === 0 &&
+    trace.collectorPassed === true
+}
+
+function zeroEgressWfpControlsValid(positiveControl, negativeControl) {
+  return positiveControl?.passed === true &&
+    positiveControl?.authoritativeProcessAttribution === true &&
+    positiveControl?.attributionMethod === 'event-data-process-id-and-time-window' &&
+    positiveControl?.tcpIpDiagnosticPassed === true &&
+    Number.isInteger(positiveControl?.filteredProcessId) &&
+    positiveControl.filteredProcessId === positiveControl?.trafficProcessId &&
+    positiveControl?.expectedMinimumNonLoopbackOutboundEventCount === 1 &&
+    zeroEgressWfpTraceValid(positiveControl?.wfpTrace) &&
+    samePositiveIntegerSet(positiveControl.wfpTrace.processIds, [positiveControl.filteredProcessId]) &&
+    positiveControl.wfpTrace.nonLoopbackOutboundEventCount >= 1 &&
+    negativeControl?.passed === true &&
+    negativeControl?.authoritativeProcessAttribution === true &&
+    negativeControl?.attributionMethod === 'event-data-process-id-and-time-window' &&
+    negativeControl?.tcpIpDiagnosticPassed === true &&
+    Number.isInteger(negativeControl?.filteredProcessId) &&
+    Number.isInteger(negativeControl?.trafficProcessId) &&
+    negativeControl.filteredProcessId !== negativeControl.trafficProcessId &&
+    negativeControl?.expectedNonLoopbackOutboundEventCount === 0 &&
+    zeroEgressWfpTraceValid(negativeControl?.wfpTrace) &&
+    samePositiveIntegerSet(negativeControl.wfpTrace.processIds, [negativeControl.filteredProcessId]) &&
+    negativeControl.wfpTrace.nonLoopbackOutboundEventCount === 0 &&
+    zeroEgressWfpTraceValid(negativeControl?.trafficWfpTrace) &&
+    samePositiveIntegerSet(negativeControl.trafficWfpTrace.processIds, [negativeControl.trafficProcessId]) &&
+    negativeControl.trafficWfpTrace.nonLoopbackOutboundEventCount >= 1
+}
+
+function zeroEgressWfpAuditPolicyValid(policy) {
+  const snapshotValid = (snapshot, setting) =>
+    snapshot?.setting === setting &&
+    typeof snapshot?.artifactPath === 'string' &&
+    snapshot.artifactPath.length > 0 &&
+    Number.isInteger(snapshot?.artifactSizeBytes) &&
+    snapshot.artifactSizeBytes > 0 &&
+    typeof snapshot?.artifactSha256 === 'string' &&
+    /^[a-f0-9]{64}$/u.test(snapshot.artifactSha256)
+  return policy?.schemaVersion === 'devhub-wfp-audit-policy-lifecycle-v1' &&
+    policy?.subcategoryGuid === zeroEgressWfpAuditSubcategoryGuid &&
+    Number.isInteger(policy?.ownerProcessId) &&
+    policy.ownerProcessId > 0 &&
+    Number.isInteger(policy?.originalSetting) &&
+    policy.originalSetting >= 0 &&
+    policy.originalSetting <= 3 &&
+    policy?.enabledSetting === 3 &&
+    policy?.enableVerified === true &&
+    policy?.restoreVerified === true &&
+    policy?.concurrentPolicyChangeDetected === false &&
+    policy?.pendingMarkerRemoved === true &&
+    typeof policy?.restoreApplied === 'boolean' &&
+    snapshotValid(policy?.originalSnapshot, policy.originalSetting) &&
+    snapshotValid(policy?.enabledSnapshot, policy.enabledSetting) &&
+    snapshotValid(policy?.beforeRestoreSnapshot, policy.beforeRestoreSnapshot?.setting) &&
+    [policy.originalSetting, policy.enabledSetting].includes(policy.beforeRestoreSnapshot.setting) &&
+    snapshotValid(policy?.restoredSnapshot, policy.originalSetting)
+}
+
 function inspectZeroEgressCaptureReport(baseDir = rootDir) {
   const latest = findLatestJsonReport(baseDir, 'out/zero-egress-capture', 'zero-egress-report-')
   if (!latest.report) {
@@ -437,29 +607,158 @@ function inspectZeroEgressCaptureReport(baseDir = rootDir) {
   }
   const report = latest.report
   const age = reportAgeMs(report, latest.stats)
-  const legacyGlobalPacketPass = report.packetCount === 0
+  const processEtw = report.processEtw
+  if ([NATIVE_G5_SCHEMA, NATIVE_G5_DEFERRED_SCHEMA].includes(report.schemaVersion)) {
+    const valid = latest.stats.mtimeMs <= Date.now() + 5 * 60 * 1000 && age <= MAX_EXTERNAL_ARTIFACT_AGE_MS && verifyNativeG5CaptureArtifact(report, latest.reportPath)
+    return { ageMs: age, exists: true, valid, appScopedPassed: valid, durationSeconds: report.durationSeconds, error: valid ? null : 'zero-egress-native-g5-report-invalid-or-stale', reportPath: latest.reportPath, packetCount: null, globalPacketCount: null, nonLoopbackEndpointCount: report.processNetwork?.nonLoopbackEndpointCount ?? null, processEtwPassed: valid, processWfpPassed: false, auditPolicyRestored: null, nativeG5Passed: valid }
+  }
+  const targetTrace = processEtw?.targetTrace
+  const providerFilter = targetTrace?.providerFilter
+  const processTree = processEtw?.processTree
+  const positiveControl = processEtw?.positiveControl
+  const negativeControl = processEtw?.negativeControl
+  const processWfp = report.processWfp
+  const targetWfpTrace = processWfp?.targetTrace
+  const attributionProcessIds = Array.isArray(targetTrace?.postExportAttribution?.processIds)
+    ? targetTrace.postExportAttribution.processIds
+    : []
+  const attributionIntervals = Array.isArray(targetTrace?.postExportAttribution?.intervals)
+    ? targetTrace.postExportAttribution.intervals
+    : []
+  const temporalIntervalsValid = attributionIntervals.length > 0 &&
+    attributionProcessIds.length > 0 &&
+    attributionProcessIds.every(processId =>
+      Number.isInteger(processId) &&
+      processId > 0 &&
+      attributionIntervals.some(interval => interval?.processId === processId)
+    ) &&
+    attributionIntervals.every(interval =>
+      Number.isInteger(interval?.processId) &&
+      attributionProcessIds.includes(interval.processId) &&
+      typeof interval?.startAt === 'string' &&
+      typeof interval?.endAt === 'string' &&
+      Number.isFinite(Date.parse(interval.startAt)) &&
+      Number.isFinite(Date.parse(interval.endAt)) &&
+      Date.parse(interval.endAt) > Date.parse(interval.startAt) &&
+      typeof interval?.source === 'string' &&
+      interval.source.length > 0
+    )
+  const processTreePassed = processTree?.schemaVersion === 'devhub-zero-egress-process-lineage-v2' &&
+    processTree?.passed === true &&
+    processTree?.stable === true &&
+    processTree?.sampleRowsValid === true &&
+    processTree?.sampledProcessIdsCoveredByLineage === true &&
+    processTree?.rootIdentityStable === true &&
+    typeof processTree?.pidReuseDetected === 'boolean' &&
+    typeof processTree?.nonLineagePidReuseDetected === 'boolean' &&
+    Number.isInteger(processTree?.nonLineagePidReuseCount) &&
+    processTree.nonLineagePidReuseCount >= 0 &&
+    Array.isArray(processTree?.nonLineagePidReuseEvents) &&
+    processTree.nonLineagePidReuseEvents.length === processTree.nonLineagePidReuseCount &&
+    processTree?.crossLineagePidReuseSafelyBounded === true &&
+    processTree?.temporalAttributionRequired === true &&
+    processTree?.temporalAttributionIntervalsValid === true &&
+    processTree?.sampledIdentityCoverageValid === true &&
+    processTree?.temporalAttributionIntervalCount === attributionIntervals.length &&
+    JSON.stringify(processTree?.temporalAttributionIntervals) === JSON.stringify(attributionIntervals) &&
+    Array.isArray(processTree?.lineageProcessIds) &&
+    samePositiveIntegerSet(processTree.lineageProcessIds, attributionProcessIds)
+  const diagnosticEtwPassed = processEtw?.schemaVersion === 'devhub-zero-egress-process-etw-v4' &&
+    processEtw?.passed === true &&
+    processEtw?.provider === zeroEgressEtwProvider &&
+    processEtw?.diagnosticOnly === true &&
+    processEtw?.authoritativeProcessAttribution === false &&
+    typeof processEtw?.attributionLimitation === 'string' &&
+    processEtw.attributionLimitation.length > 0 &&
+    targetTrace?.schemaVersion === 'devhub-temporal-lineage-filtered-tcpip-etw-trace-v3' &&
+    targetTrace?.provider === zeroEgressEtwProvider &&
+    typeof targetTrace?.sessionName === 'string' &&
+    targetTrace.sessionName.startsWith('DevHubR9ZeroEgress-') &&
+    targetTrace?.namedSessionIsolation === true &&
+    targetTrace?.statusProbe === 'logman query -ets' &&
+    targetTrace?.passed === true &&
+    targetTrace?.collectorPassed === true &&
+    targetTrace?.diagnosticOnly === true &&
+    targetTrace?.authoritativeProcessAttribution === false &&
+    typeof targetTrace?.attributionLimitation === 'string' &&
+    targetTrace.attributionLimitation.length > 0 &&
+    targetTrace?.measurementDurationSeconds >= 60 &&
+    providerFilter?.enabled === true &&
+    providerFilter?.requestedNonLoopbackOnly === true &&
+    providerFilter?.rawTraceMayContainUnattributedEvents === true &&
+    providerFilter?.processIdFilterEnabled === false &&
+    Array.isArray(providerFilter?.processIds) &&
+    providerFilter.processIds.length === 0 &&
+    providerFilter?.ipv4Address === zeroEgressEtwIpv4Filter &&
+    providerFilter?.ipv6Address === zeroEgressEtwIpv6Filter &&
+    targetTrace?.postExportAttribution?.method === 'event-header-process-id-and-time-window' &&
+    targetTrace?.postExportAttribution?.temporalIntervalsRequired === true &&
+    temporalIntervalsValid &&
+    Number.isInteger(targetTrace?.pidMatchedEventCount) &&
+    Number.isInteger(targetTrace?.temporalExcludedEventCount) &&
+    targetTrace.pidMatchedEventCount === targetTrace.eventCount + targetTrace.temporalExcludedEventCount &&
+    targetTrace?.eventStreamReader === 'System.Diagnostics.Eventing.Reader.EventLogReader' &&
+    targetTrace?.etlBelowSafeSizeLimit === true &&
+    positiveControl?.tcpIpDiagnosticPassed === true &&
+    negativeControl?.tcpIpDiagnosticPassed === true &&
+    processTreePassed
+  const wfpControlsPassed = zeroEgressWfpControlsValid(positiveControl, negativeControl)
+  const processWfpPassed = processWfp?.schemaVersion === 'devhub-zero-egress-process-wfp-audit-v2' &&
+    processWfp?.completeTrafficCoverage === true &&
+    processWfp?.passed === true &&
+    processWfp?.provider === zeroEgressWfpProvider &&
+    samePositiveIntegerSet(processWfp?.eventIds, zeroEgressWfpEventIds) &&
+    processWfp?.attributionMethod === 'event-data-process-id-and-time-window' &&
+    processWfp?.authoritativeProcessAttribution === true &&
+    JSON.stringify(processWfp?.positiveControl) === JSON.stringify(positiveControl) &&
+    JSON.stringify(processWfp?.negativeControl) === JSON.stringify(negativeControl) &&
+    zeroEgressWfpTraceValid(targetWfpTrace) &&
+    targetWfpTrace?.completeTrafficCoverage === true &&
+    targetWfpTrace?.passed === true &&
+    targetWfpTrace?.nonLoopbackOutboundEventCount === 0 &&
+    targetWfpTrace?.unclassifiedOutboundEventCount === 0 &&
+    targetWfpTrace?.measurementDurationSeconds >= 60 &&
+    samePositiveIntegerSet(targetWfpTrace?.processIds, processTree?.lineageProcessIds) &&
+    JSON.stringify(targetWfpTrace?.attributionIntervals) === JSON.stringify(attributionIntervals) &&
+    processWfp?.processTree?.schemaVersion === 'devhub-zero-egress-process-lineage-v2' &&
+    processWfp?.processTree?.passed === true &&
+    samePositiveIntegerSet(processWfp?.processTree?.lineageProcessIds, processTree?.lineageProcessIds) &&
+    wfpControlsPassed
   const appScopedPass = report.appScopedPassed === true &&
     report.processNetwork?.nonLoopbackEndpointCount === 0 &&
     Array.isArray(report.processNetwork?.processIds) &&
-    report.processNetwork.processIds.length > 0
+    report.processNetwork.processIds.length > 0 &&
+    report.target?.spawnError === null &&
+    report.target?.aliveAtEnd === true &&
+    diagnosticEtwPassed &&
+    processWfpPassed &&
+    zeroEgressWfpAuditPolicyValid(report.wfpAuditPolicy)
   const valid = report.schemaVersion === 'devhub-zero-egress-capture-v1' &&
     latest.stats.mtimeMs <= Date.now() + 5 * 60 * 1000 &&
     age <= MAX_EXTERNAL_ARTIFACT_AGE_MS &&
     report.blocked === false &&
     report.passed === true &&
-    (legacyGlobalPacketPass || appScopedPass) &&
+    appScopedPass &&
     normalizeNumber(report.durationSeconds) >= 60 &&
     report.preflight?.ready === true &&
+    report.preflight?.pktmonAvailable === true &&
+    report.preflight?.netshAvailable === true &&
+    report.preflight?.logmanAvailable === true &&
+    report.preflight?.tracerptAvailable === true &&
+    report.preflight?.auditpolAvailable === true &&
     report.preflight?.administrator?.isAdministrator === true
   return {
     appScopedPassed: report.appScopedPassed === true,
     ageMs: age,
+    auditPolicyRestored: report.wfpAuditPolicy?.restoreVerified === true && report.wfpAuditPolicy?.pendingMarkerRemoved === true,
     durationSeconds: normalizeNumber(report.durationSeconds),
     error: valid ? null : 'zero-egress-capture-report-invalid-or-stale',
     exists: true,
     globalPacketCount: typeof report.globalPacketCount === 'number' ? report.globalPacketCount : null,
     nonLoopbackEndpointCount: typeof report.processNetwork?.nonLoopbackEndpointCount === 'number' ? report.processNetwork.nonLoopbackEndpointCount : null,
     packetCount: typeof report.packetCount === 'number' ? report.packetCount : null,
+    processEtwPassed: diagnosticEtwPassed,
+    processWfpPassed,
     reportPath: latest.reportPath,
     valid
   }
@@ -549,7 +848,160 @@ function runSelfTest() {
 
     const zeroEgressReportDir = join(tempRoot, 'out/zero-egress-capture')
     mkdirSync(zeroEgressReportDir, { recursive: true })
-    writeFileSync(join(zeroEgressReportDir, 'zero-egress-report-valid.json'), JSON.stringify({
+    const etwTrace = (eventCount, processIds, durationSeconds = 2) => {
+      const startedAt = '2026-06-08T00:00:00.000Z'
+      const endedAt = new Date(Date.parse(startedAt) + durationSeconds * 1000).toISOString()
+      const intervals = processIds.map(processId => ({
+        processId,
+        startAt: startedAt,
+        endAt: endedAt,
+        source: 'self-test'
+      }))
+      return {
+        schemaVersion: 'devhub-temporal-lineage-filtered-tcpip-etw-trace-v3',
+        provider: zeroEgressEtwProvider,
+        sessionName: `DevHubR9ZeroEgress-self-test-${processIds.join('-')}`,
+        namedSessionIsolation: true,
+        statusProbe: 'logman query -ets',
+        providerFilter: {
+          enabled: true,
+          processIdFilterEnabled: false,
+          processIds: [],
+          ipv4Address: zeroEgressEtwIpv4Filter,
+          ipv6Address: zeroEgressEtwIpv6Filter,
+          requestedNonLoopbackOnly: true,
+          rawTraceMayContainUnattributedEvents: true
+        },
+        postExportAttribution: {
+          required: true,
+          method: 'event-header-process-id-and-time-window',
+          temporalIntervalsRequired: true,
+          processIds,
+          intervals
+        },
+        eventStreamReader: 'System.Diagnostics.Eventing.Reader.EventLogReader',
+        etlBelowSafeSizeLimit: true,
+        collectorPassed: true,
+        startedAt,
+        endedAt,
+        eventCount,
+        pidMatchedEventCount: eventCount,
+        temporalExcludedEventCount: 0,
+        nonLoopbackEventCount: eventCount,
+        durationSeconds
+      }
+    }
+    const targetTrace = {
+      ...etwTrace(0, [1234], 60),
+      passed: true,
+      diagnosticOnly: true,
+      authoritativeProcessAttribution: false,
+      attributionLimitation: 'TCP/IP event-header PID is diagnostic only.',
+      measurementDurationSeconds: 60
+    }
+    const wfpTrace = (nonLoopbackOutboundEventCount, processIds, durationSeconds = 2) => {
+      const startedAt = '2026-06-08T00:00:00.000Z'
+      const endedAt = new Date(Date.parse(startedAt) + durationSeconds * 1000).toISOString()
+      const eventCount = nonLoopbackOutboundEventCount
+      return {
+        schemaVersion: 'devhub-temporal-lineage-filtered-wfp-connections-v2',
+        coverageScope: 'selected-security-connection-audit-records',
+        providerDeliveryComplete: false,
+        completeTrafficCoverage: false,
+        query: {
+          succeeded: true, enumerationCompleted: true, attemptCount: 1,
+          successfulAttemptCount: 1, failedAttemptCount: 0, errorCode: null,
+          startedAt: '2026-06-08T00:02:00.000Z', completedAt: '2026-06-08T00:02:00.001Z'
+        },
+        arrivalWait: {
+          required: eventCount > 0, minimumPidMatchedEventCount: eventCount > 0 ? 1 : 0,
+          timeoutMs: eventCount > 0 ? 20_000 : 0,
+          pollIntervalMs: 500, attemptCount: 1, observedPidMatchedEventCount: eventCount,
+          conditionSatisfied: eventCount > 0 ? true : null,
+          startedAt: '2026-06-08T00:02:00.000Z', endedAt: '2026-06-08T00:02:00.001Z', elapsedMs: 1
+        },
+        foreignProcessEventCount: 0, unattributedEventCount: 0, unclassifiedTargetEventCount: 0,
+        provider: zeroEgressWfpProvider,
+        eventIds: [...zeroEgressWfpEventIds],
+        attributionMethod: 'event-data-process-id-and-time-window',
+        authoritativeProcessAttribution: true,
+        processIds,
+        attributionIntervals: processIds.map(processId => ({
+          processId,
+          startAt: startedAt,
+          endAt: endedAt,
+          source: 'self-test'
+        })),
+        startedAt,
+        endedAt,
+        scannedEventCount: eventCount,
+        pidMatchedEventCount: eventCount,
+        temporalExcludedEventCount: 0,
+        eventCount,
+        outboundEventCount: eventCount,
+        inboundEventCount: 0,
+        unclassifiedDirectionEventCount: 0,
+        nonLoopbackOutboundEventCount,
+        loopbackOrUnspecifiedOutboundEventCount: 0,
+        unclassifiedOutboundEventCount: 0,
+        collectorPassed: true
+      }
+    }
+    const positiveControl = {
+      passed: true,
+      authoritativeProcessAttribution: true,
+      attributionMethod: 'event-data-process-id-and-time-window',
+      tcpIpDiagnosticPassed: true,
+      filteredProcessId: 2234,
+      trafficProcessId: 2234,
+      expectedMinimumNonLoopbackOutboundEventCount: 1,
+      trace: etwTrace(1, [2234]),
+      wfpTrace: wfpTrace(1, [2234])
+    }
+    const negativeControl = {
+      passed: true,
+      authoritativeProcessAttribution: true,
+      attributionMethod: 'event-data-process-id-and-time-window',
+      tcpIpDiagnosticPassed: true,
+      filteredProcessId: 3234,
+      trafficProcessId: 4234,
+      expectedNonLoopbackOutboundEventCount: 0,
+      trace: etwTrace(0, [3234]),
+      wfpTrace: wfpTrace(0, [3234]),
+      trafficWfpTrace: wfpTrace(1, [4234])
+    }
+    const processTree = {
+      schemaVersion: 'devhub-zero-egress-process-lineage-v2',
+      passed: true,
+      stable: true,
+      sampleRowsValid: true,
+      sampledProcessIdsCoveredByLineage: true,
+      rootIdentityStable: true,
+      pidReuseDetected: false,
+      nonLineagePidReuseDetected: false,
+      nonLineagePidReuseCount: 0,
+      nonLineagePidReuseEvents: [],
+      crossLineagePidReuseSafelyBounded: true,
+      temporalAttributionRequired: true,
+      temporalAttributionIntervalsValid: true,
+      temporalAttributionIntervalCount: targetTrace.postExportAttribution.intervals.length,
+      temporalAttributionIntervals: targetTrace.postExportAttribution.intervals,
+      sampledIdentityCoverageValid: true,
+      lineageProcessIds: [1234]
+    }
+    const targetWfpTrace = {
+      ...wfpTrace(0, [1234], 60),
+      passed: true,
+      measurementDurationSeconds: 60,
+      attributionIntervals: targetTrace.postExportAttribution.intervals
+    }
+    const auditSnapshot = (setting, label) => ({
+      setting,
+      artifactPath: `wfp-audit-policy-self-test-${label}.csv`,
+      artifactSizeBytes: 64,
+      artifactSha256: 'a'.repeat(64)
+    })
+    const validZeroEgressReport = {
       schemaVersion: 'devhub-zero-egress-capture-v1',
       appScopedPassed: true,
       blocked: false,
@@ -561,8 +1013,62 @@ function runSelfTest() {
       preflight: {
         administrator: { isAdministrator: true, user: 'DOMAIN\\operator' },
         pktmonAvailable: true,
+        netshAvailable: true,
+        logmanAvailable: true,
+        tracerptAvailable: true,
+        auditpolAvailable: true,
         ready: true,
         windows: true
+      },
+      target: {
+        pid: 1234,
+        spawnError: null,
+        aliveAtEnd: true
+      },
+      processEtw: {
+        schemaVersion: 'devhub-zero-egress-process-etw-v4',
+        passed: true,
+        provider: zeroEgressEtwProvider,
+        diagnosticOnly: true,
+        authoritativeProcessAttribution: false,
+        attributionLimitation: 'TCP/IP event-header PID is diagnostic only.',
+        positiveControl,
+        negativeControl,
+        targetTrace,
+        processTree
+      },
+      processWfp: {
+        schemaVersion: 'devhub-zero-egress-process-wfp-audit-v2',
+        coverageScope: 'selected-security-connection-audit-records',
+        providerDeliveryComplete: false,
+        completeTrafficCoverage: false,
+        limitedObservationPassed: true,
+        // A claimed full pass must remain rejected for this finite source.
+        passed: true,
+        provider: zeroEgressWfpProvider,
+        eventIds: [...zeroEgressWfpEventIds],
+        attributionMethod: 'event-data-process-id-and-time-window',
+        authoritativeProcessAttribution: true,
+        positiveControl,
+        negativeControl,
+        targetTrace: targetWfpTrace,
+        processTree
+      },
+      wfpAuditPolicy: {
+        schemaVersion: 'devhub-wfp-audit-policy-lifecycle-v1',
+        subcategoryGuid: zeroEgressWfpAuditSubcategoryGuid,
+        ownerProcessId: 4321,
+        originalSetting: 0,
+        enabledSetting: 3,
+        originalSnapshot: auditSnapshot(0, 'original'),
+        enabledSnapshot: auditSnapshot(3, 'enabled'),
+        beforeRestoreSnapshot: auditSnapshot(3, 'before-restore'),
+        restoredSnapshot: auditSnapshot(0, 'restored'),
+        enableVerified: true,
+        restoreApplied: true,
+        restoreVerified: true,
+        concurrentPolicyChangeDetected: false,
+        pendingMarkerRemoved: true
       },
       processNetwork: {
         nonLoopbackEndpointCount: 0,
@@ -570,9 +1076,61 @@ function runSelfTest() {
         processIds: [1234],
         sampleCount: 3
       }
-    }, null, 2), 'utf8')
+    }
+    writeFileSync(
+      join(zeroEgressReportDir, 'zero-egress-report-valid.json'),
+      JSON.stringify(validZeroEgressReport, null, 2),
+      'utf8'
+    )
     const zeroEgressReport = inspectZeroEgressCaptureReport(tempRoot)
-    assert(zeroEgressReport.valid === true, 'valid app-scoped zero-egress capture report should be accepted')
+    assert(zeroEgressWfpTraceValid(targetWfpTrace) === true, 'finite selected-record subpredicate has a strict positive')
+    assert(zeroEgressWfpControlsValid(positiveControl, negativeControl) === true, 'control records do not prove full coverage')
+    assert(zeroEgressReport.valid === false, 'selected connection records alone cannot close the full zero-egress gate')
+    const invalidWfpReport = structuredClone(validZeroEgressReport)
+    invalidWfpReport.processWfp.targetTrace.nonLoopbackOutboundEventCount = 1
+    invalidWfpReport.processWfp.targetTrace.outboundEventCount = 1
+    invalidWfpReport.processWfp.targetTrace.eventCount = 1
+    invalidWfpReport.processWfp.targetTrace.pidMatchedEventCount = 1
+    invalidWfpReport.processWfp.targetTrace.scannedEventCount = 1
+    writeFileSync(
+      join(zeroEgressReportDir, 'zero-egress-report-y-wfp-egress.json'),
+      JSON.stringify(invalidWfpReport, null, 2),
+      'utf8'
+    )
+    assert(inspectZeroEgressCaptureReport(tempRoot).valid === false, 'WFP-attributed target egress must be rejected even when diagnostic ETW is zero')
+    rmSync(join(zeroEgressReportDir, 'zero-egress-report-y-wfp-egress.json'), { force: true })
+    const unrestoredAuditReport = structuredClone(validZeroEgressReport)
+    unrestoredAuditReport.wfpAuditPolicy.restoreVerified = false
+    writeFileSync(
+      join(zeroEgressReportDir, 'zero-egress-report-y-audit-unrestored.json'),
+      JSON.stringify(unrestoredAuditReport, null, 2),
+      'utf8'
+    )
+    assert(inspectZeroEgressCaptureReport(tempRoot).valid === false, 'unrestored WFP audit policy must be rejected')
+    rmSync(join(zeroEgressReportDir, 'zero-egress-report-y-audit-unrestored.json'), { force: true })
+    writeFileSync(join(zeroEgressReportDir, 'zero-egress-report-z-weak.json'), JSON.stringify({
+      schemaVersion: 'devhub-zero-egress-capture-v1',
+      appScopedPassed: true,
+      blocked: false,
+      capturedAt: new Date().toISOString(),
+      durationSeconds: 60,
+      packetCount: 0,
+      passed: true,
+      preflight: {
+        administrator: { isAdministrator: true },
+        pktmonAvailable: true,
+        netshAvailable: true,
+        logmanAvailable: true,
+        tracerptAvailable: true,
+        auditpolAvailable: true,
+        ready: true
+      },
+      processNetwork: {
+        nonLoopbackEndpointCount: 0,
+        processIds: [1234]
+      }
+    }, null, 2), 'utf8')
+    assert(inspectZeroEgressCaptureReport(tempRoot).valid === false, 'legacy pktmon and endpoint polling without Security/WFP evidence must be rejected')
     assert(serviceIsVerifiable({ installed: true, scExitCode: 0, status: 'Running' }, { isAdministrator: true }) === true, 'installed service must be accepted only with admin and scExitCode=0')
     assert(serviceIsVerifiable({ installed: true, scExitCode: 0, status: 'Running' }, { isAdministrator: false }) === false, 'installed service must reject non-admin verification')
     assert(externalBlockerReportSchemaVersion === 'devhub-r8-external-blockers-v1', 'external blocker report schemaVersion should stay stable')
@@ -588,6 +1146,10 @@ function probeZeroEgressPreflight() {
   const parsed = parseJsonStdout(probe, {
     windows: process.platform === 'win32',
     pktmonAvailable: false,
+    netshAvailable: false,
+    logmanAvailable: false,
+    tracerptAvailable: false,
+    auditpolAvailable: false,
     administrator: admin,
     ready: false
   })
@@ -595,6 +1157,10 @@ function probeZeroEgressPreflight() {
   return {
     windows: parsed.windows === true,
     pktmonAvailable: parsed.pktmonAvailable === true,
+    netshAvailable: parsed.netshAvailable === true,
+    logmanAvailable: parsed.logmanAvailable === true,
+    tracerptAvailable: parsed.tracerptAvailable === true,
+    auditpolAvailable: parsed.auditpolAvailable === true,
     administrator: {
       user: typeof parsed.administrator?.user === 'string' ? parsed.administrator.user : null,
       isAdministrator: parsed.administrator?.isAdministrator === true
@@ -666,12 +1232,19 @@ const gates = [
     evidence: [
       `windows=${zeroEgressPreflight.windows}`,
       `pktmonAvailable=${zeroEgressPreflight.pktmonAvailable}`,
+      `netshAvailable=${zeroEgressPreflight.netshAvailable}`,
+      `logmanAvailable=${zeroEgressPreflight.logmanAvailable}`,
+      `tracerptAvailable=${zeroEgressPreflight.tracerptAvailable}`,
+      `auditpolAvailable=${zeroEgressPreflight.auditpolAvailable}`,
       `admin=${zeroEgressPreflight.administrator.isAdministrator}`,
       `preflightExitCode=${zeroEgressPreflight.status}`,
       `captureValid=${zeroEgressCapture.valid}`,
       `packetCount=${zeroEgressCapture.packetCount ?? 'missing'}`,
       `globalPacketCount=${zeroEgressCapture.globalPacketCount ?? 'missing'}`,
       `appScopedPassed=${zeroEgressCapture.appScopedPassed}`,
+      `processEtwPassed=${zeroEgressCapture.processEtwPassed}`,
+      `processWfpPassed=${zeroEgressCapture.processWfpPassed}`,
+      `auditPolicyRestored=${zeroEgressCapture.auditPolicyRestored}`,
       `nonLoopbackEndpointCount=${zeroEgressCapture.nonLoopbackEndpointCount ?? 'missing'}`
     ].join('; ')
   }

@@ -8,7 +8,8 @@ import {
 } from '@shared/schemas/r8-runtime'
 
 interface LocaleStoreShape {
-  locale: Locale
+  locale?: Locale
+  userSelected: boolean
 }
 
 const DEFAULT_LOCALE: Locale = 'zh-CN'
@@ -26,30 +27,41 @@ const LOCALE_MANIFESTS: LocaleManifest[] = [
     locale: 'en-US',
     displayName: 'English',
     nativeName: 'English',
-    status: 'partial',
-    coverage: 0.35,
+    status: 'stable',
+    coverage: 1,
     updatedAt: 0,
   }),
 ]
 
 export class LocaleStore {
   private readonly store: Store<LocaleStoreShape>
+  private readonly systemLocale: string
 
-  constructor(store?: Store<LocaleStoreShape>) {
+  constructor(store?: Store<LocaleStoreShape>, systemLocale = Intl.DateTimeFormat().resolvedOptions().locale) {
     this.store = store ?? new Store<LocaleStoreShape>({
       name: 'devhub-locale',
-      defaults: { locale: DEFAULT_LOCALE },
+      defaults: { userSelected: false },
     })
+    this.systemLocale = systemLocale
   }
 
   getLocale(): Locale {
-    const parsed = localeSchema.safeParse(this.store.get('locale', DEFAULT_LOCALE))
-    return parsed.success ? parsed.data : DEFAULT_LOCALE
+    const stored = localeSchema.safeParse(this.store.get('locale'))
+    if (this.store.get('userSelected', false) && stored.success) return stored.data
+
+    // Before userSelected existed, en-US could only have been chosen explicitly because zh-CN was the
+    // fixed default. Preserve that legacy choice; a legacy zh-CN default follows the OS as requested.
+    if (stored.success && stored.data === 'en-US') {
+      this.store.set('userSelected', true)
+      return stored.data
+    }
+    return this.systemLocale.toLowerCase().startsWith('en') ? 'en-US' : DEFAULT_LOCALE
   }
 
   setLocale(locale: Locale): Locale {
     const parsed = localeSetRequestSchema.parse({ locale })
     this.store.set('locale', parsed.locale)
+    this.store.set('userSelected', true)
     return parsed.locale
   }
 

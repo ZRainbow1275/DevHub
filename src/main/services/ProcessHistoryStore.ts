@@ -23,7 +23,7 @@ interface HistoryRow {
 
 const HISTORY_WINDOW_MS = TAG_HISTORY_LIMITS.HISTORY_WINDOW_HOURS * 60 * 60 * 1000
 const SAMPLE_INTERVAL_MS = TAG_HISTORY_LIMITS.SAMPLE_INTERVAL_S * 1000
-const RETENTION_MS = TAG_HISTORY_LIMITS.SQLITE_RETENTION_DAYS * 24 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
 
 function defaultDbPath(): string {
   return path.join(app.getPath('userData'), 'process-history.sqlite3')
@@ -43,6 +43,7 @@ function rowToPoint(row: HistoryRow): ProcessHistoryPoint {
 export class ProcessHistoryStore {
   private readonly db: DatabaseHandle | null
   private readonly fallback = new Map<string, ProcessHistoryPoint[]>()
+  private retentionDays: number = TAG_HISTORY_LIMITS.SQLITE_RETENTION_DAYS
 
   constructor(dbPath: string = defaultDbPath()) {
     let database: DatabaseHandle | null = null
@@ -71,27 +72,42 @@ export class ProcessHistoryStore {
   }
 
   insert(key: string, point: ProcessHistoryPoint): void {
-    const parsed = processHistoryPointSchema.parse(point)
+    this.insertMany([{ key, point }])
+  }
+
+  insertMany(entries: ReadonlyArray<{ key: string; point: ProcessHistoryPoint }>): void {
+    const rows = entries.map(({ key, point }) => ({
+      key,
+      point: processHistoryPointSchema.parse(point),
+    }))
+    if (rows.length === 0) return
+
     if (this.db) {
-      this.db.prepare(`
+      const statement = this.db.prepare(`
         INSERT OR REPLACE INTO process_history (key, ts, cpu, rss_mb, handles, threads, missing)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        key,
-        parsed.ts,
-        parsed.cpu,
-        parsed.rssMb,
-        parsed.handles ?? null,
-        parsed.threads ?? null,
-        parsed.missing ? 1 : 0,
-      )
+      `)
+      this.db.transaction(() => {
+        for (const { key, point } of rows) {
+          statement.run(
+            key,
+            point.ts,
+            point.cpu,
+            point.rssMb,
+            point.handles ?? null,
+            point.threads ?? null,
+            point.missing ? 1 : 0,
+          )
+        }
+      })()
       return
     }
 
-    const points = this.fallback.get(key) ?? []
-    points.push(parsed)
-    const cutoff = Date.now() - RETENTION_MS
-    this.fallback.set(key, points.filter(item => item.ts >= cutoff).slice(-TAG_HISTORY_LIMITS.MAX_POINTS_PER_KEY * TAG_HISTORY_LIMITS.SQLITE_RETENTION_DAYS))
+    for (const { key, point } of rows) {
+      const points = this.fallback.get(key) ?? []
+      points.push(point)
+      this.fallback.set(key, points.slice(-TAG_HISTORY_LIMITS.MAX_POINTS_PER_KEY * this.retentionDays))
+    }
   }
 
   historyFor(exe: string, cwd?: string, now: number = Date.now()): ProcessHistory {
@@ -116,7 +132,7 @@ export class ProcessHistoryStore {
   }
 
   cleanup(now: number = Date.now()): number {
-    const cutoff = now - RETENTION_MS
+    const cutoff = now - this.retentionDays * DAY_MS
     if (this.db) {
       const result = this.db.prepare('DELETE FROM process_history WHERE ts < ?').run(cutoff)
       return Number(result.changes)
@@ -128,6 +144,14 @@ export class ProcessHistoryStore {
       this.fallback.set(key, retained)
     }
     return removed
+  }
+
+  setRetentionDays(days: number, now: number = Date.now()): number {
+    if (!Number.isInteger(days) || days < 1 || days > 30) {
+      throw new RangeError('process history retention must be an integer between 1 and 30 days')
+    }
+    this.retentionDays = days
+    return this.cleanup(now)
   }
 
   close(): void {

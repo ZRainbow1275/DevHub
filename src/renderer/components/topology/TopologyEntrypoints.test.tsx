@@ -5,11 +5,10 @@ import { StatusBar } from '../layout/StatusBar'
 import { ToastProvider } from '../ui/Toast'
 
 describe('global topology redundant entrypoints', () => {
-  it('exposes a sidebar activity entry for fullscreen topology', async () => {
-    const onTopologyClick = vi.fn()
+  it('keeps the redundant global topology entry out of the project sidebar', async () => {
     render(
       <ToastProvider>
-        <Sidebar onSettingsClick={vi.fn()} onTopologyClick={onTopologyClick} />
+        <Sidebar onSettingsClick={vi.fn()} />
       </ToastProvider>
     )
 
@@ -18,9 +17,7 @@ describe('global topology redundant entrypoints', () => {
     })
 
     const entry = document.querySelector('[data-activity-bar-icon="topology-global"]')
-    expect(entry).not.toBeNull()
-    fireEvent.click(entry as Element)
-    expect(onTopologyClick).toHaveBeenCalledTimes(1)
+    expect(entry).toBeNull()
   })
 
   it('exposes a status bar topology badge without emoji assets', () => {
@@ -29,5 +26,33 @@ describe('global topology redundant entrypoints', () => {
 
     fireEvent.click(screen.getByTestId('topology-status-badge'))
     expect(onTopologyClick).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses a controlled icon rail during workspace focus without persisting over the regular sidebar', async () => {
+    const onFocusExpandedChange = vi.fn()
+    localStorage.removeItem('devhub:sidebar-collapsed')
+
+    render(
+      <ToastProvider>
+        <Sidebar
+          onSettingsClick={vi.fn()}
+          focusMode
+          focusExpanded={false}
+          onFocusExpandedChange={onFocusExpandedChange}
+        />
+      </ToastProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    const sidebar = screen.getByTestId('project-sidebar')
+    expect(sidebar).toHaveStyle({ width: '56px', minWidth: '56px' })
+    expect(sidebar).toHaveAttribute('data-collapse-origin', 'workspace-focus')
+
+    fireEvent.click(screen.getByTestId('sidebar-collapse-toggle'))
+    expect(onFocusExpandedChange).toHaveBeenCalledWith(true)
+    expect(localStorage.getItem('devhub:sidebar-collapsed')).toBeNull()
   })
 })

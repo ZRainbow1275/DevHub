@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { DevhubNotification, NotificationLevel } from '@shared/schemas/notification'
 import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 import { AlertIcon, CloseIcon, InfoIcon, LightningIcon } from '../icons'
+import { localizeNotificationText } from './localizeNotificationText'
 
 const MAX_TOASTS = 5
 
@@ -38,28 +40,43 @@ function playDesktopBell(): void {
 export function ToastHost() {
   const { t } = useT()
   const [toasts, setToasts] = useState<DevhubNotification[]>([])
-  const timers = useRef<Set<number>>(new Set())
+  const timers = useRef<Map<string, number>>(new Map())
+  const mountedAt = useRef(Date.now())
 
-  useEffect(() => {
-    const timerSet = timers.current
-    const unsubscribeStream = window.devhub?.r8?.notify?.onStream?.((notification) => {
+  useLayoutEffect(() => {
+    const timerMap = timers.current
+    let disposed = false
+    const showToast = (notification: DevhubNotification) => {
+      if (disposed || notification.dismissedAt !== null || !notification.channels.includes('toast')) return
       setToasts(current => [notification, ...current.filter(item => item.id !== notification.id)].slice(0, MAX_TOASTS))
+      const previousTimer = timerMap.get(notification.id)
+      if (previousTimer !== undefined) window.clearTimeout(previousTimer)
       const timer = window.setTimeout(() => {
         setToasts(current => current.filter(item => item.id !== notification.id))
-        timerSet.delete(timer)
+        timerMap.delete(notification.id)
       }, notification.level === 'FATAL' ? 10000 : 6000)
-      timerSet.add(timer)
-    })
+      timerMap.set(notification.id, timer)
+    }
+    const notify = window.devhub?.r8?.notify
+    const unsubscribeStream = notify?.onStream?.(showToast)
     const unsubscribeBell = window.devhub?.r8?.notify?.onDesktopBell?.(() => playDesktopBell())
+    void notify?.list?.({ since: mountedAt.current }).then((notifications) => {
+      if (disposed) return
+      for (const notification of [...notifications].reverse()) showToast(notification)
+    }).catch(() => undefined)
     return () => {
+      disposed = true
       unsubscribeStream?.()
       unsubscribeBell?.()
-      timerSet.forEach(timer => window.clearTimeout(timer))
-      timerSet.clear()
+      timerMap.forEach(timer => window.clearTimeout(timer))
+      timerMap.clear()
     }
   }, [])
 
   const dismiss = (id: string) => {
+    const timer = timers.current.get(id)
+    if (timer !== undefined) window.clearTimeout(timer)
+    timers.current.delete(id)
     setToasts(current => current.filter(item => item.id !== id))
     void window.devhub?.r8?.notify?.dismiss?.(id).catch(() => undefined)
   }
@@ -71,11 +88,15 @@ export function ToastHost() {
     // TOP/RIGHT/BOTTOM drawer never buries an ERROR/SYSTEM toast. The toast z-tier
     // (5000) is above drawers yet below the command palette (6000).
     <section
-      aria-label="R8 notifications"
+      aria-label={t('notify.hostAria', 'R8 notifications')}
       className="fixed bottom-12 right-6 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-3"
+      data-testid="r8-toast-host"
       style={{ zIndex: 'var(--z-tier-toast, 5000)' }}
     >
-      {toasts.map((toast) => (
+      {toasts.map((toast) => {
+        const localizedTitle = localizeNotificationText(toast.title, t)
+        const localizedBody = localizeNotificationText(toast.body, t)
+        return (
         <article key={toast.id} className={`relative overflow-hidden border-2 border-surface-600 border-l-4 shadow-elevated radius-sm ${levelClass(toast.level)}`}>
           <div className="absolute inset-0 deco-diagonal opacity-5 pointer-events-none" />
           <div className="relative z-10 flex gap-3 p-3">
@@ -84,11 +105,17 @@ export function ToastHost() {
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-text-muted">{toast.level}</span>
-                {toast.occurrenceCount > 1 && <span className="text-[10px] text-warning">{toast.occurrenceCount} occurrences</span>}
+                <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-text-muted">
+                  {t(`notify.level.${toast.level.toLowerCase()}` as TranslationKey, toast.level)}
+                </span>
+                {toast.occurrenceCount > 1 && (
+                  <span className="text-[10px] text-warning">
+                    {toast.occurrenceCount} {t('notify.occurrences', 'occurrences')}
+                  </span>
+                )}
               </div>
-              <h3 className="truncate text-sm font-semibold text-text-primary">{toast.title}</h3>
-              {toast.body && <p className="mt-1 line-clamp-3 text-xs leading-5 text-text-secondary">{toast.body}</p>}
+              <h3 className="truncate text-sm font-semibold text-text-primary">{localizedTitle}</h3>
+              {localizedBody && <p className="mt-1 line-clamp-3 text-xs leading-5 text-text-secondary">{localizedBody}</p>}
               {toast.actions.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-2">
                   {toast.actions.map(action => (
@@ -97,7 +124,9 @@ export function ToastHost() {
                       className="border border-surface-500 px-2 py-1 text-[10px] uppercase tracking-wide text-text-secondary hover:border-accent hover:text-accent radius-sm"
                       onClick={() => { void window.devhub?.r8?.notify?.invokeAction?.({ id: toast.id, actionId: action.actionId }) }}
                     >
-                      {action.label}
+                      {action.actionId.startsWith('legacy-focus:')
+                        ? t('notify.action.open', action.label)
+                        : action.label}
                     </button>
                   ))}
                 </div>
@@ -108,7 +137,8 @@ export function ToastHost() {
             </button>
           </div>
         </article>
-      ))}
+        )
+      })}
     </section>
   )
 }

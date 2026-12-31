@@ -4,6 +4,8 @@ import { ProjectCard } from './ProjectCard'
 import { TagManagerDialog } from './TagManagerDialog'
 import { useProjects } from '../../hooks/useProjects'
 import { useDebouncedCallback } from '../../hooks/useDebouncedCallback'
+import { useT } from '../../hooks/useT'
+import type { TranslationKey } from '../../i18n/keys'
 import { useProjectStore } from '../../stores/projectStore'
 import { useToast } from '../ui/Toast'
 import { Project, ProjectOpenTarget, InformationDensity } from '@shared/types'
@@ -21,14 +23,24 @@ interface ProjectListProps {
 
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
 
-// Sort options with labels
-const SORT_OPTIONS: Array<{ field: ProjectSortField; label: string }> = [
-  { field: 'name', label: '名称' },
-  { field: 'status', label: '状态' },
-  { field: 'type', label: '类型' },
-  { field: 'recentRun', label: '最近运行' },
-  { field: 'createdAt', label: '创建时间' },
-]
+const SORT_OPTIONS: ProjectSortField[] = ['name', 'status', 'type', 'recentRun', 'createdAt']
+const SORT_LABEL_KEYS = {
+  name: 'project.list.sortName',
+  status: 'project.list.sortStatus',
+  type: 'project.list.sortType',
+  recentRun: 'project.list.sortRecent',
+  createdAt: 'project.list.sortCreated'
+} as const satisfies Record<ProjectSortField, TranslationKey>
+
+function projectRefreshFailureKeys(reason: string | null): readonly [TranslationKey, TranslationKey] | null {
+  switch (reason) {
+    case 'project-config-unavailable': return ['project.detail.tabs.config', 'common.failed']
+    case 'project-watcher-unavailable': return ['project.list.autoScan', 'common.failed']
+    case 'project-watcher-start-failed': return ['project.list.autoScan', 'project.list.startFailed']
+    case 'project-refresh-failed': return ['common.refresh', 'common.failed']
+    default: return null
+  }
+}
 
 // Status priority for sorting (running first, then error, then stopped)
 const STATUS_PRIORITY: Record<string, number> = {
@@ -41,7 +53,7 @@ const STATUS_PRIORITY: Record<string, number> = {
 // the runtime root font-size ratio (see readRootFontScale) so virtual rows keep
 // pace with the user's font-size / zoom and cards are not clipped between rows.
 const PROJECT_ROW_HEIGHT_BY_DENSITY: Record<InformationDensity, number> = {
-  compact: 64,
+  compact: 104,
   standard: 144,
   comfortable: 168
 }
@@ -80,6 +92,9 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
   const {
     filteredProjects,
     selectedProjectId,
+    refreshState,
+    refreshError,
+    refreshProjects,
     selectProject,
     startProject,
     stopProject,
@@ -87,6 +102,13 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
     updateProject
   } = useProjects()
   const { showToast } = useToast()
+  const { t } = useT()
+  const refreshFailureKeys = projectRefreshFailureKeys(refreshError)
+  const refreshFailureText = refreshState === 'degraded'
+    ? refreshFailureKeys
+      ? `${t(refreshFailureKeys[0])} · ${t(refreshFailureKeys[1])}`
+      : t('project.list.scanFailed')
+    : undefined
   const [tagManagerProject, setTagManagerProject] = useState<Project | null>(null)
   const [showSortMenu, setShowSortMenu] = useState(false)
   const [availableGroups, setAvailableGroups] = useState<string[]>([])
@@ -233,7 +255,7 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
       try {
         await window.devhub.projects.openIn(path, 'explorer')
       } catch (error) {
-        showToast('error', error instanceof Error ? error.message : '打开文件夹失败')
+        showToast('error', error instanceof Error ? error.message : t('project.list.openFolderFailed'))
       }
     }
   }
@@ -244,25 +266,25 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
     try {
       await window.devhub.projects.openIn(path, target)
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '打开项目失败')
+      showToast('error', error instanceof Error ? error.message : t('project.list.openProjectFailed'))
     }
   }
 
   const handleCopyPath = async (path: string) => {
     try {
       await navigator.clipboard.writeText(path)
-      showToast('success', '路径已复制到剪贴板')
+      showToast('success', t('project.list.pathCopied'))
     } catch {
-      showToast('error', '复制失败')
+      showToast('error', t('project.list.copyFailed'))
     }
   }
 
   const handleRemove = async (id: string, name: string) => {
     try {
       await removeProject(id)
-      showToast('success', `已移除项目 "${name}"`)
+      showToast('success', t('project.list.removed').replace('{{name}}', name))
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '删除失败')
+      showToast('error', error instanceof Error ? error.message : t('project.list.deleteFailed'))
     }
   }
 
@@ -274,7 +296,7 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
     try {
       const results = await window.devhub.projects.discover()
       if (results.length === 0) {
-        showToast('info', '未发现新项目')
+        showToast('info', t('project.list.noNewProjects'))
         return
       }
       let imported = 0
@@ -287,24 +309,28 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
         }
       }
       if (imported > 0) {
-        const list = await window.devhub.projects.list()
-        useProjectStore.getState().setProjects(list)
-        showToast('success', `已导入 ${imported} 个项目（发现 ${results.length} 个）`)
+        await refreshProjects()
+        showToast(
+          'success',
+          t('project.list.imported')
+            .replace('{{imported}}', String(imported))
+            .replace('{{found}}', String(results.length))
+        )
       } else {
-        showToast('info', `发现 ${results.length} 个项目，但均已存在`)
+        showToast('info', t('project.list.allExisting').replace('{{count}}', String(results.length)))
       }
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '扫描失败')
+      showToast('error', error instanceof Error ? error.message : t('project.list.scanFailed'))
     } finally {
       setIsDiscovering(false)
     }
-  }, [showToast])
+  }, [refreshProjects, showToast, t])
 
   const handleStart = async (id: string, script: string) => {
     try {
       await startProject(id, script)
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '启动失败')
+      showToast('error', error instanceof Error ? error.message : t('project.list.startFailed'))
     }
   }
 
@@ -312,25 +338,30 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
     try {
       await stopProject(id)
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '停止失败')
+      showToast('error', error instanceof Error ? error.message : t('project.list.stopFailed'))
     }
   }
 
   const handleSaveTags = async (projectId: string, tags: string[]) => {
     try {
       await updateProject(projectId, { tags })
-      showToast('success', '标签已更新')
+      showToast('success', t('project.list.tagsUpdated'))
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '更新标签失败')
+      showToast('error', error instanceof Error ? error.message : t('project.list.updateTagsFailed'))
     }
   }
 
   const handleAssignGroup = async (projectId: string, group: string | undefined) => {
     try {
       await updateProject(projectId, { group })
-      showToast('success', group ? `已分配到分组 "${group}"` : '已移出分组')
+      showToast(
+        'success',
+        group
+          ? t('project.list.assigned').replace('{{group}}', group)
+          : t('project.list.removedFromGroup')
+      )
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '分配分组失败')
+      showToast('error', error instanceof Error ? error.message : t('project.list.assignFailed'))
     }
   }
 
@@ -338,13 +369,13 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
     <>
       <div className="flex flex-col h-full">
         {/* Header */}
-        <div className="project-list-header flex items-center justify-between px-4 py-4 border-b-2 border-surface-700 relative">
+        <div className="project-list-header relative flex flex-col gap-2 border-b-2 border-surface-700 px-4 py-3">
           {/* Diagonal decoration */}
           <div className="absolute inset-0 deco-diagonal opacity-20 pointer-events-none" />
 
-          <div className="flex items-center gap-3 relative z-10">
+          <div className="relative z-10 flex min-w-0 items-center justify-between gap-3">
             <h2
-              className="text-accent font-bold uppercase tracking-wider py-0.5"
+              className="shrink-0 whitespace-nowrap py-0.5 font-bold uppercase tracking-wider text-accent"
               style={{
                 fontFamily: 'var(--font-display)',
                 fontSize: '1rem',
@@ -352,19 +383,48 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
                 transformOrigin: 'left center'
               }}
             >
-              项目列表
+              {t('project.list.title')}
             </h2>
-            <span className="text-xs text-text-primary font-bold bg-accent/20 px-2 py-0.5 border-l-2 border-accent radius-sm">
+            <span className="shrink-0 radius-sm border-l-2 border-accent bg-accent/20 px-2 py-0.5 text-xs font-bold text-text-primary">
               {sortedProjects.length}
             </span>
           </div>
-          <div className="flex items-center gap-2 relative z-10">
+          <div className="relative z-10 flex w-full items-center justify-end gap-2">
+            <button
+              type="button"
+              data-testid="project-refresh-control"
+              aria-description={refreshFailureText}
+              aria-disabled={refreshState === 'refreshing'}
+              aria-busy={refreshState === 'refreshing'}
+              onClick={() => { if (useProjectStore.getState().refreshState !== 'refreshing') void refreshProjects() }}
+              className={`content-tab-transition inline-flex min-w-[5.5rem] shrink-0 items-center justify-end gap-1.5 px-2 py-1 text-[10px] ${refreshState === 'refreshing' ? 'cursor-wait text-accent' : 'text-text-muted hover:text-accent'}`}
+              title={refreshFailureText ?? t('common.refresh')}
+            >
+              <span
+                data-testid="project-refresh-icon"
+                className={refreshState === 'refreshing' ? 'inline-flex animate-spin' : 'inline-flex'}
+              >
+                <RefreshIcon size={13} />
+              </span>
+              <span id="project-refresh-status" data-testid="project-refresh-status" aria-live="polite" className="whitespace-nowrap">
+                {refreshState === 'refreshing'
+                  ? t('dashboard.status.loading')
+                  : refreshState === 'updated'
+                    ? t('project.list.updated')
+                  : refreshState === 'degraded'
+                    ? refreshFailureText
+                    : refreshState === 'ready'
+                      ? t('dashboard.status.ready')
+                      : t('common.refresh')}
+              </span>
+            </button>
             {/* Sort button */}
             <div className="relative">
               <button
                 onClick={() => setShowSortMenu(!showSortMenu)}
                 className="btn-icon text-text-muted hover:text-accent"
-                title="排序"
+                title={t('project.list.sort')}
+                aria-label={t('project.list.sort')}
               >
                 <SortIcon size={18} />
               </button>
@@ -372,18 +432,18 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
                 <div
                   className="absolute right-0 top-full mt-1 bg-surface-900 border-2 border-surface-600 shadow-elevated py-1.5 min-w-36 z-50 animate-fade-in radius-md"
                 >
-                  {SORT_OPTIONS.map(option => (
+                  {SORT_OPTIONS.map(field => (
                     <button
-                      key={option.field}
-                      onClick={() => handleSort(option.field)}
+                      key={field}
+                      onClick={() => handleSort(field)}
                       className={`w-full px-4 py-2 text-left text-sm transition-all duration-150 flex items-center justify-between ${
-                        sortConfig.field === option.field
+                        sortConfig.field === field
                           ? 'text-accent bg-surface-800'
                           : 'text-text-secondary hover:bg-surface-700 hover:text-text-primary'
                       }`}
                     >
-                      <span>{option.label}</span>
-                      {sortConfig.field === option.field && (
+                      <span>{t(SORT_LABEL_KEYS[field])}</span>
+                      {sortConfig.field === field && (
                         sortConfig.direction === 'asc'
                           ? <ChevronUpIcon size={14} />
                           : <ChevronDownIcon size={14} />
@@ -396,7 +456,8 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
             <button
               onClick={onAddProject}
               className="btn-icon text-accent hover:bg-accent/10"
-              title="添加项目"
+              title={t('project.list.add')}
+              aria-label={t('project.list.add')}
             >
               <PlusIcon size={20} />
             </button>
@@ -407,11 +468,11 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
         {filteredProjects.length > 0 && (
           <div className="project-list-stats flex items-center px-4 py-1.5 gap-4 border-b border-surface-700/60">
             <span className="text-[11px] text-text-muted">
-              共 <span className="text-text-primary font-bold">{projectStats.total}</span> 个
+              {t('project.list.total').replace('{{count}}', String(projectStats.total))}
             </span>
             {projectStats.withPorts > 0 && (
               <span className="text-[11px] text-text-muted">
-                <span className="text-gold font-bold">{projectStats.withPorts}</span> 有端口
+                {t('project.list.withPorts').replace('{{count}}', String(projectStats.withPorts))}
               </span>
             )}
           </div>
@@ -423,8 +484,8 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
             value={searchValue}
             onChange={handleSearchChange}
             onClear={handleSearchClear}
-            placeholder="搜索项目名称、路径"
-            aria-label="搜索项目名称、路径"
+            placeholder={t('project.list.search')}
+            aria-label={t('project.list.search')}
           />
         </div>
 
@@ -442,7 +503,7 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
               <div className="relative z-10 w-16 h-16 bg-surface-800 flex items-center justify-center mb-4 border-l-3 border-accent radius-md">
                 <FolderIcon size={32} className="text-text-muted" />
               </div>
-              <p className="relative z-10 text-sm font-medium">暂无项目</p>
+              <p className="relative z-10 text-sm font-medium">{t('project.list.empty')}</p>
               <div className="relative z-10 flex flex-col items-center gap-2 mt-4">
                 <button
                   onClick={handleDiscover}
@@ -450,13 +511,13 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
                   className="flex items-center gap-2 text-sm text-accent hover:text-accent-400 font-bold uppercase tracking-wider transition-colors disabled:opacity-50"
                 >
                   <RefreshIcon size={14} className={isDiscovering ? 'animate-spin' : ''} />
-                  {isDiscovering ? '扫描中...' : '自动扫描项目'}
+                  {isDiscovering ? t('project.list.scanning') : t('project.list.autoScan')}
                 </button>
                 <button
                   onClick={onAddProject}
                   className="text-sm text-text-secondary hover:text-text-primary transition-colors"
                 >
-                  或手动添加项目
+                  {t('project.list.manualAdd')}
                 </button>
               </div>
             </div>
@@ -473,12 +534,14 @@ export function ProjectList({ onAddProject, onShowProjectDetail, decorationConfi
                 return (
                   <div
                     key={project.id}
+                    ref={virtualizer.measureElement}
+                    data-index={virtualItem.index}
+                    className="project-list-virtual-row"
                     style={{
                       position: 'absolute',
                       top: 0,
                       left: 0,
                       width: '100%',
-                      height: `${virtualItem.size}px`,
                       transform: `translateY(${virtualItem.start}px)`
                     }}
                   >

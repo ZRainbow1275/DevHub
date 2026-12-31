@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { AppSettings, ThemeDecorationConfig, ThemeOption } from '@shared/types'
+import { APP_SETTINGS_CHANGE_EVENT, type AppSettings, type ThemeDecorationConfig, type ThemeOption } from '@shared/types'
 import {
   THEME_DECORATION_CHANGE_EVENT,
   applyHolidayThemeToDocument,
@@ -25,39 +25,48 @@ export function useDecoration() {
   const [loaded, setLoaded] = useState(false)
 
   useEffect(() => {
-    let cancelled = false
+    let ignoreInitialRead = false
+
+    const applyConfig = (next: ThemeDecorationConfig) => {
+      setConfig(next)
+      applyThemeDecorationToDocument(next)
+      setLoaded(true)
+    }
 
     void window.devhub?.settings?.get?.()
       .then((settings: AppSettings | null) => {
-        if (cancelled) return
+        if (ignoreInitialRead) return
         const holiday = promptHolidayThemeIfNeeded(settings?.appearance)
-        const resolved = resolveEffectiveThemeDecoration(settings)
-        setConfig(resolved)
         applyHolidayThemeToDocument(holiday)
-        applyThemeDecorationToDocument(resolved)
-        setLoaded(true)
+        applyConfig(resolveEffectiveThemeDecoration(settings))
       })
       .catch(() => {
-        if (cancelled) return
-        const fallback = getFallbackDecoration()
+        if (ignoreInitialRead) return
         applyHolidayThemeToDocument(resolveHolidayTheme(null))
-        setConfig(fallback)
-        applyThemeDecorationToDocument(fallback)
-        setLoaded(true)
+        applyConfig(getFallbackDecoration())
       })
 
     const handleDecorationChange = (event: Event) => {
-      const next = normalizeThemeDecorationConfig((event as CustomEvent<unknown>).detail, config.kind === 'none' ? 'constructivism' : undefined)
-      setConfig(next)
-      applyThemeDecorationToDocument(next)
+      const next = normalizeThemeDecorationConfig((event as CustomEvent<unknown>).detail)
+      ignoreInitialRead = true
+      applyConfig(next)
+    }
+
+    const handleSettingsChange = (event: Event) => {
+      const settings = (event as CustomEvent<AppSettings>).detail
+      if (!settings?.appearance) return
+      ignoreInitialRead = true
+      applyConfig(resolveEffectiveThemeDecoration(settings))
     }
 
     window.addEventListener(THEME_DECORATION_CHANGE_EVENT, handleDecorationChange)
+    window.addEventListener(APP_SETTINGS_CHANGE_EVENT, handleSettingsChange)
     return () => {
-      cancelled = true
+      ignoreInitialRead = true
       window.removeEventListener(THEME_DECORATION_CHANGE_EVENT, handleDecorationChange)
+      window.removeEventListener(APP_SETTINGS_CHANGE_EVENT, handleSettingsChange)
     }
-  }, [config.kind])
+  }, [])
 
   const setDecoration = useCallback(async (updates: Partial<ThemeDecorationConfig>) => {
     const settings = await window.devhub?.settings?.get?.()

@@ -36,8 +36,8 @@ This document records the implemented boundary for `prompts/0503-2/R8.B/spec-08-
 - Running projects use the real app store project list.
 - AI tasks use scanner AI task cache when available, then `systemSummary.aiToolCount` as fallback.
 - Notifications use the local notification list.
-- Popouts combine the real live runtime BrowserWindow popout list with a renderer-side floating port popout store, so the statusbar count reacts to local open/pin/close without pushing renderer-only UI state into the main process.
-- Successful port BrowserWindow promotion removes the renderer floating card from that combined count, preventing the same popout from being counted twice during the handoff.
+- Popouts use the runtime aggregate's supported active BrowserWindow records. No
+  renderer-local floating store or promotion handoff contributes to the count.
 - Theme reads the persisted appearance theme from settings.
 - Tile visibility, order, and alignment are now backed by executable `statusbar:get-config`, `statusbar:set-config`, and `statusbar:reset` IPC handlers.
 - The config bridge is exposed through preload and renderer global typings, and the renderer applies persisted visibility/order/alignment without replacing the live tile values from the aggregate.

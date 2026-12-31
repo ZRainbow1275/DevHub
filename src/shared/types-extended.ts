@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { DEFAULT_PORT_POPOUT_SYNC_POLICY } from './types'
+import type { ProcessGeneration, ProcessScanModeState, ProcessMeasurementAvailability } from './schemas/system-monitor'
 
 // Extended type definitions for DevHub Pro
 
@@ -26,11 +27,27 @@ export interface ProcessInfo {
   port?: number
   cpu: number
   memory: number
+  /** Explicit current-sample proof. Absent on legacy rows means unknown, not measured zero. */
+  measurementAvailability?: ProcessMeasurementAvailability
   status: ProcessStatusType
   projectId?: string
   startTime: number
   type: ProcessType
   workingDir?: string
+  // source: 02-spec §3.1 — deep row fields, all optional (old snapshots/IPC responses still parse).
+  // Absent value means UI shows "unavailable"; never fabricate zeros.
+  threadCount?: number
+  handleCount?: number
+  priority?: number
+  userName?: string
+  /** Real process StartTime (epoch ms); falls back to `startTime` (first-seen) when absent. */
+  startTimeReal?: number
+  diskReadRate?: number
+  diskWriteRate?: number
+  netRate?: number
+  gpuPercent?: number
+  isSuspended?: boolean
+  elevatedFieldsAvailable?: boolean
 }
 
 export interface ProcessGroup {
@@ -42,6 +59,16 @@ export interface ProcessGroup {
 }
 
 // ============ Extended Process Info ============
+
+export interface ProcessServiceInfo {
+  name: string
+  displayName: string
+  state: string
+  startMode: string
+  pathName: string
+  /** Configured service logon account, not a verified runtime process owner. */
+  startName?: string
+}
 
 export interface ProcessInfoExtended extends ProcessInfo {
   ppid: number
@@ -55,8 +82,12 @@ export interface ProcessInfoExtended extends ProcessInfo {
   cpuHistory: number[]
   memoryHistory: number[]
   commandLine: string
+  executablePath?: string
+  services?: ProcessServiceInfo[]
   userName?: string
   priority?: number
+  /** Field-level probe gaps; omitted for complete resident scanner rows. */
+  unavailableFields?: string[]
 }
 
 export interface ProcessRelationship {
@@ -71,11 +102,43 @@ export interface ProcessRelationship {
 
 // ============ Process Deep Detail Types ============
 
+export type ProcessProbeSource = 'powershell' | 'snapshot' | 'cache'
+export type ProcessProbeUnavailableReason =
+  | 'permission-denied'
+  | 'scanner-unavailable'
+  | 'provider-unsupported'
+  | 'process-exited'
+  | 'process-generation-changed'
+  | 'timeout'
+  | 'cancelled'
+  | 'provider-error'
+export type ProcessProbeRecommendation =
+  | 'relaunch-as-admin'
+  | 'retry'
+  | 'refresh-processes'
+  | 'reselect-process'
+  | 'inspect-launch-configuration'
+
+export interface ProcessProbeAvailability {
+  state: 'available' | 'partial' | 'unavailable'
+  source: ProcessProbeSource | 'native'
+  unavailableFields: string[]
+  triedAt: number
+  unavailableReason?: ProcessProbeUnavailableReason
+  retryable?: boolean
+  recommendation?: ProcessProbeRecommendation
+}
+
 export interface ProcessDeepDetail {
   pid: number
+  /** Exact Windows process generation used by this probe. */
+  processStartedAt?: number
+  /** Distinguishes a real zero/empty value from a field the provider could not read. */
+  availability: ProcessProbeAvailability
   name: string
   executablePath: string
   commandLine: string
+  services?: ProcessServiceInfo[]
   workingDirectory: string
   scriptPath: string | null
   startTime: string
@@ -99,6 +162,8 @@ export interface ProcessDeepDetail {
 
 export interface AccessReport {
   pid: number
+  processStartedAt?: number
+  source: ProcessProbeSource
   elevationRequired: boolean
   scanAttempted: boolean
   scanResult: 'ok' | 'access-denied' | 'not-found' | 'timeout' | 'wmi-error'
@@ -115,6 +180,44 @@ export interface NetworkConnectionInfo {
   remoteAddress: string
   remotePort: number
   state: string
+}
+
+export interface ProcessConnectionsResult {
+  pid: number
+  processStartedAt?: number
+  connections: NetworkConnectionInfo[]
+  available: boolean
+  source: 'powershell' | 'cache'
+  triedAt: number
+  unavailableReason?: ProcessProbeUnavailableReason
+  retryable?: boolean
+  recommendation?: ProcessProbeRecommendation
+}
+
+export interface ProcessEnvironmentResult {
+  pid: number
+  processStartedAt?: number
+  variables: Record<string, string>
+  available: boolean
+  requiresElevation: boolean
+  source: ProcessProbeSource
+  triedAt: number
+  unavailableReason?: ProcessProbeUnavailableReason
+  retryable?: boolean
+  recommendation?: ProcessProbeRecommendation
+}
+
+export interface ProcessModulesResult {
+  pid: number
+  processStartedAt?: number
+  modules: LoadedModuleInfo[]
+  available: boolean
+  requiresElevation: boolean
+  source: ProcessProbeSource
+  triedAt: number
+  unavailableReason?: ProcessProbeUnavailableReason
+  retryable?: boolean
+  recommendation?: ProcessProbeRecommendation
 }
 
 export interface LoadedModuleInfo {
@@ -142,7 +245,10 @@ export type ProcessPriority = 'Idle' | 'BelowNormal' | 'Normal' | 'AboveNormal' 
 
 // ============ Process Sort/Filter Types ============
 
+// source: 02-spec §3.4 — existing columns preserved; deep-field/metric columns appended additively.
+// Mirrors processSortColumnSchema in schemas/system-monitor.ts.
 export type SortColumn = 'name' | 'pid' | 'cpu' | 'memory' | 'port' | 'startTime' | 'status' | 'type'
+  | 'threads' | 'handles' | 'priority' | 'user' | 'startTimeReal' | 'disk' | 'network' | 'gpu'
 export type SortDirection = 'asc' | 'desc'
 
 export interface SortConfig {
@@ -176,6 +282,12 @@ export interface PortInfo {
   source?: 'systeminformation' | 'netstat' | 'scanner-cache'
 }
 
+export function createPortInfoIdentity(
+  port: Pick<PortInfo, 'protocol' | 'localAddress' | 'port' | 'pid' | 'state' | 'foreignAddress'>
+): string {
+  return JSON.stringify([port.protocol, port.localAddress, port.port, port.pid, port.state, port.foreignAddress])
+}
+
 // ============ Port Focus Types ============
 
 export interface PortConnection {
@@ -186,19 +298,55 @@ export interface PortConnection {
   direction: 'inbound' | 'outbound'
 }
 
+export type PortDetailAvailabilityState = 'ready' | 'empty' | 'partial' | 'unavailable' | 'stale'
+export type PortDetailProvenance = 'scanner-cache' | 'process-scanner' | 'none'
+
+export interface PortDetailSectionAvailability {
+  state: PortDetailAvailabilityState
+  provenance: PortDetailProvenance
+  observedAt: number
+  reason?: string
+  unavailableReason?: PortDetailUnavailableReason
+  requiresElevation?: boolean
+  retryable: boolean
+}
+
+export interface PortFocusAvailability {
+  process: PortDetailSectionAvailability
+  siblingPorts: PortDetailSectionAvailability
+  connections: PortDetailSectionAvailability
+  processChildren: PortDetailSectionAvailability
+}
+
 export interface PortFocusData {
   port: PortInfo
   process: ProcessInfoExtended | null
   siblingPorts: PortInfo[]
   connections: PortConnection[]
-  processChildren: ProcessInfo[]
+  processChildren: Array<Pick<ProcessInfo, 'pid' | 'name' | 'cpu' | 'memory'>>
+  availability: PortFocusAvailability
+}
+
+export type PortDetailUnavailableReason = ProcessProbeUnavailableReason
+  | 'port-target-missing'
+  | 'port-target-reused'
+
+export interface PortDetailFailure {
+  code: 'E_STALE' | 'E_NOT_READY' | 'E_CANCELLED' | 'E_PROVIDER'
+  unavailableReason: PortDetailUnavailableReason
+  message: string
+  retryable: boolean
 }
 
 /** Response from the incremental port detail query (cache-first strategy). */
 export interface PortDetailIncrementalResult {
+  target: PortDetailTarget
+  requestId: string
+  revision: number
   data: PortFocusData | null
   source: 'cache' | 'incremental' | 'timeout'
   isStale: boolean
+  failure?: PortDetailFailure
 }
 
 // ============ Port Topology Types ============
@@ -295,8 +443,28 @@ export const PORT_POPOUT_FILTER_VALUES = ['all', 'common', 'listening', 'exposed
 export const PortPopoutFilterSchema = z.enum(PORT_POPOUT_FILTER_VALUES)
 export type PortPopoutFilter = z.infer<typeof PortPopoutFilterSchema>
 
+export const PortDetailOwnerSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('process'),
+    pid: z.number().int().positive(),
+    processStartedAt: z.number().int().positive()
+  }).strict(),
+  z.object({ kind: z.literal('ownerless') }).strict()
+])
+
+export const PortDetailTargetSchema = z.object({
+  kind: z.literal('port'),
+  protocol: z.enum(['TCP', 'UDP']),
+  localAddress: z.string().trim().min(1).max(256),
+  port: z.number().int().min(1).max(65535),
+  owner: PortDetailOwnerSchema
+}).strict()
+
+export type PortDetailTarget = z.infer<typeof PortDetailTargetSchema>
+
 export const PortPopoutViewSyncStateSchema = z.object({
-  selectedPort: z.number().int().nullable(),
+  selectedPortTarget: PortDetailTargetSchema.nullable(),
+  selectionRevision: z.number().int().nonnegative(),
   filter: PortPopoutFilterSchema,
   searchPort: z.string().max(128),
   viewMode: PortPopoutViewModeSchema
@@ -305,7 +473,6 @@ export const PortPopoutViewSyncStateSchema = z.object({
 export type PortPopoutViewSyncState = z.infer<typeof PortPopoutViewSyncStateSchema>
 
 export const POPOUT_LIMITS = {
-  MAX_FLOATING: 5,
   MAX_TOTAL: 8,
   DRAG_DISTANCE_THRESHOLD_PX: 8,
   HOVER_DELAY_MS: 1000,
@@ -328,7 +495,7 @@ export const PortPopoutSchema = z.object({
   port: z.number().int().min(1).max(65535),
   pid: z.number().int().nonnegative(),
   trigger: PopoutTriggerSchema,
-  mode: z.enum(['floating', 'browserwindow']),
+  mode: z.literal('browserwindow'),
   position: PortPopoutPositionSchema,
   size: PortPopoutSizeSchema,
   zIndex: z.number().int().min(POPOUT_LIMITS.Z_INDEX_BASE).max(POPOUT_LIMITS.Z_INDEX_BASE + POPOUT_LIMITS.Z_INDEX_RANGE),
@@ -351,6 +518,12 @@ export interface WindowInfo {
   title: string
   processName: string
   pid: number
+  /** Exact owner generation issued by the authoritative main-process scan. */
+  ownerProcessStartedAt?: number
+  /** Fingerprint paired with ownerProcessStartedAt; both fields form one lease. */
+  fingerprintHash?: string
+  /** Opaque main-issued identity of this concrete HWND object. */
+  windowLeaseId?: number
   className: string
   rect: { x: number; y: number; width: number; height: number }
   isVisible: boolean
@@ -599,15 +772,17 @@ export interface ProcessTopologyEdgeData extends Record<string, unknown> {
 
 // ============ AI Task Tracking Types ============
 
-export type AIToolType = 'codex' | 'claude-code' | 'gemini-cli' | 'cursor' | 'opencode' | 'aider' | 'windsurf' | 'continue-dev' | 'cline' | 'other'
+// source: 01-spec §3.1 — 'antigravity' (agy) added additively; 'gemini-cli' kept (gemini and
+// antigravity coexist; gemini ~2026-06 EOL). Mirrors aiToolTypeSchema in schemas/tool-detect.ts.
+export type AIToolType = 'codex' | 'claude-code' | 'gemini-cli' | 'antigravity' | 'cursor' | 'opencode' | 'aider' | 'windsurf' | 'continue-dev' | 'cline' | 'other'
 export type AITaskState = 'running' | 'waiting' | 'completed' | 'error' | 'idle' | 'thinking' | 'coding' | 'compiling'
 
 export type AITaskPhase =
-  | 'initializing'    // Process just created, CPU initializing
-  | 'thinking'        // API call, waiting for response, low CPU
-  | 'coding'          // File writes detected, moderate CPU
-  | 'validating'      // Tests/lint running, high CPU burst
-  | 'completed'       // CPU dropped to idle, output completion flag
+  | 'initializing'    // Process just created
+  | 'thinking'        // Confirmed CLI/parser thinking state
+  | 'coding'          // Confirmed CLI/parser working state
+  | 'validating'      // Confirmed CLI/parser validation state
+  | 'completed'       // Explicit completion evidence
   | 'error'           // Error detected
 
 export const PHASE_LABELS: Record<AITaskPhase, string> = {
@@ -626,9 +801,10 @@ export interface PhaseSignals {
 }
 
 export interface ProgressEstimate {
-  percentage: number           // 0-100 (estimated)
-  phase: AITaskPhase
-  phaseLabel: string           // "thinking..." / "coding..." / etc.
+  percentage: number           // 0-100; meaningful only when basis is explicit/terminal-state
+  basis?: 'explicit' | 'terminal-state' | 'none'
+  phase?: AITaskPhase
+  phaseLabel?: string          // "thinking..." / "coding..." / etc.
   elapsed: number              // elapsed time (ms)
   estimatedRemaining?: number  // estimated remaining (ms, based on history)
   confidence: number           // estimate confidence
@@ -655,12 +831,33 @@ export interface AITask {
   projectId?: string
   alias?: string
   aliasColor?: string
+  /** Stable saved-session identity when the live process reconciles with a TabSession. */
+  stableKey?: string
+  /** Exact DevHub-owned node-pty/ConPTY session identity. */
+  managedSessionId?: string
+  /** Persisted launch records that contributed to the current session identity. */
+  tabId?: string
+  profileId?: string
+  /** Exact Codex root UUID recorded by an explicit DevHub `codex resume <uuid>` launch. */
+  codexSessionId?: string
+  /** Verified process/Tab/Profile working directory used for capture and managed relaunch. */
+  workingDir?: string
+  /** Strongest evidence currently anchoring this inventory row. */
+  identitySource?: 'process' | 'alias' | 'managed-terminal' | 'tab' | 'profile' | 'launch-record'
   /** Fine-grained 12-state monitor state */
   monitorState?: AIMonitorState
   /** Auto-generated display name (e.g. "Claude Code-1") */
   autoName?: string
   metrics: {
     cpuHistory: number[]
+    /** Latest CPU percentage for the visible process tree bound to this session. */
+    currentCpu?: number
+    /** Latest resident memory for the visible process tree, in MB. */
+    currentMemoryMB?: number
+    memoryHistory?: number[]
+    processCount?: number
+    resourceSource?: 'process' | 'process-tree'
+    resourceUpdatedAt?: number
     outputLineCount: number
     lastOutputTime: number
     idleDuration: number
@@ -682,6 +879,38 @@ export interface AITask {
     /** Remaining milliseconds in confirmation window, if active */
     confirmationRemainingMs?: number
   }
+  // source: 01-spec §3.2 — ever-active completion gate. Only a task that has been observed
+  // genuinely working (cpu active / real output rate / cli phase thinking|coding|validating /
+  // content in-progress) may transition to 'completed'. A never-active idle-at-startup task
+  // stays launched-idle. Additive (R7-NO-DELETE); defaults to false until activity observed.
+  everActive?: boolean
+  /** source: 01-spec §3.2 — why everActive flipped true (diagnostics). */
+  everActiveReason?: 'cpu-active' | 'output-rate' | 'cli-phase' | 'content-progress' | 'none'
+  // source: 01-spec §3.2 + MONOTONIC-CLOCK — monotonic timestamp (performance.now) captured when the
+  // task was first observed. Used to compute the startup grace window for the ever-active gate
+  // independent of wall-clock jumps. Additive (R7-NO-DELETE); falls back to startTime when absent.
+  startMonotonic?: number
+  // source: 01-spec §3.4 — read-screen content signal (ConsoleBridge read-tail parsed by the
+  // CLI parser). Absent when read-screen unavailable (gate still applies; title+CPU fallback).
+  contentSignal?: {
+    available: boolean
+    progress: number | null
+    confidence: number
+    phase?: 'idle' | 'thinking' | 'working' | 'validating' | 'waiting-input' | 'completed' | 'error'
+    spinnerPresent: boolean
+    activityLabel?: string
+    excerpt: string
+    degradedTo?: 'title-only' | 'unavailable'
+    observedAt: number
+  }
+  // source: 01-spec §3.7 — state-machine invariant violations (degrade to unknown + rollback).
+  invariantViolations?: Array<{ rule: string; detail: string; detectedAt: number; rolledBackTo?: string }>
+  // source: 01-spec §3.6 — termination reason surfaced for a LIVE task as soon as it is classifiable
+  // (e.g. a still-running PID that has gone 'stuck' yields 'stalled' with stall-duration evidence).
+  // For a process-exit/error finalize the same reason is also written to AITaskHistory. Additive
+  // (R7-NO-DELETE); the SignalDiagnosticPanel reads these for the termination-reason + evidence area.
+  terminationReason?: 'completed' | 'error' | 'stalled' | 'killed' | 'unknown'
+  terminationEvidence?: string
 }
 
 // ============ AI Window Alias Types ============
@@ -719,6 +948,14 @@ export interface AIRenameAndApplyRequest {
   toolType: AIToolType
   toolDisplayName: string
   originalTitle: string
+  target: {
+    kind: 'window'
+    hwnd: number
+    ownerPid: number
+    ownerProcessStartedAt: number
+    fingerprintHash: string
+  }
+  confirmedBy: string
   applyToExternalWindow?: boolean
   requestedAt: number
 }
@@ -734,12 +971,17 @@ export interface AIRenameAndApplyResult {
     | 'ALIAS_SCHEMA_INVALID'
     | 'ALIAS_PERSIST_WRITE_FAILED'
     | 'WINDOW_MANAGER_UNAVAILABLE'
+    | 'WINDOW_TARGET_INVALID'
     | 'WINDOW_SET_TITLE_FAILED'
     | 'ROLLBACK_FAILED'
 }
 
 export interface AITaskHistory {
   id: string
+  /** Source-generated identity for one terminal transition; stable across replay. */
+  completionEventId?: string
+  /** Exact notification/history navigation identity for completed transitions. */
+  notificationEventId?: string
   toolType: AIToolType
   projectId?: string
   startTime: number
@@ -748,6 +990,9 @@ export interface AITaskHistory {
   status: 'completed' | 'error' | 'cancelled'
   summary?: string
   taskAlias?: string
+  // source: 01-spec §3.6 — termination reason + evidence excerpt recorded at finalize.
+  terminationReason?: 'completed' | 'error' | 'stalled' | 'killed' | 'unknown'
+  terminationEvidence?: string
   windowHwnd?: number
 }
 
@@ -903,6 +1148,24 @@ export const AI_MONITOR_STATE_INFO: Record<AIMonitorState, { label: string; colo
   'error':         { label: '错误',     color: 'red',    icon: 'x' },
 }
 
+const AI_WORKING_MONITOR_STATES: ReadonlySet<AIMonitorState> = new Set([
+  'initializing',
+  'thinking',
+  'receiving-input',
+  'coding',
+  'compiling',
+  'validating'
+])
+
+/** Current inventory and working tasks are different sets. Prefer monitorState when available. */
+export function isAIWorkingTask(task: Pick<AITask, 'monitorState' | 'status'>): boolean {
+  if (task.monitorState) return AI_WORKING_MONITOR_STATES.has(task.monitorState)
+  return task.status.state === 'running'
+    || task.status.state === 'thinking'
+    || task.status.state === 'coding'
+    || task.status.state === 'compiling'
+}
+
 /** Default detection configs per AI tool */
 export const DEFAULT_AI_TOOL_CONFIGS: Record<Exclude<AIToolType, 'other'>, AIToolDetectionConfig> = {
   'claude-code': {
@@ -915,7 +1178,10 @@ export const DEFAULT_AI_TOOL_CONFIGS: Record<Exclude<AIToolType, 'other'>, AIToo
   },
   'codex': {
     toolType: 'codex',
-    completionKeywords: ['Done', 'Complete', 'Finished', 'Ready', '\u2713'],
+    // source: 0602 code-review finding #2 \u2014 'Ready' was a broad false-positive: codex/TUI prints
+    // "Ready"/"Ready to help" banners MID-session (not a genuine completion), firing a premature
+    // completion. Removed. The remaining keywords are genuine finished-state tokens.
+    completionKeywords: ['Done', 'Complete', 'Finished', '\u2713'],
     errorKeywords: ['Error', 'Failed', 'error:'],
     promptPatterns: ['^\\s*[>$%#]\\s*$', '^\\s*\u276f\\s*$'],
     cpuBaselineThreshold: 3,
@@ -923,6 +1189,19 @@ export const DEFAULT_AI_TOOL_CONFIGS: Record<Exclude<AIToolType, 'other'>, AIToo
   },
   'gemini-cli': {
     toolType: 'gemini-cli',
+    completionKeywords: ['Done', 'Complete', 'Finished', '\u2713'],
+    // source: 0602 code-review finding #3 \u2014 the generic ['Error','Failed','error:'] keywords missed the
+    // REAL gemini-cli auth/quota failure lines, so a gemini process that died on an auth/quota error was
+    // never classified 'error'. Add the verified real shapes: missing/invalid GEMINI_API_KEY, and
+    // RESOURCE_EXHAUSTED / Quota exceeded (HTTP 429-class quota failures).
+    errorKeywords: ['Error', 'Failed', 'error:', 'GEMINI_API_KEY', 'API key not valid', 'RESOURCE_EXHAUSTED', 'Quota exceeded'],
+    promptPatterns: ['^\\s*[>$%#]\\s*$'],
+    cpuBaselineThreshold: 3,
+    confirmationWindowMs: 8000,
+  },
+  // source: 01-spec \u00a73.1 \u2014 antigravity (agy) TUI Alt-Screen baseline config.
+  'antigravity': {
+    toolType: 'antigravity',
     completionKeywords: ['Done', 'Complete', 'Finished', '\u2713'],
     errorKeywords: ['Error', 'Failed', 'error:'],
     promptPatterns: ['^\\s*[>$%#]\\s*$'],
@@ -1050,9 +1329,17 @@ export interface TaskStatistics {
 
 export interface AITaskStatistics {
   totalTasks: number
+  currentTasks: number
+  workingTasks: number
+  idleTasks: number
+  historyTasks: number
   completedTasks: number
   errorTasks: number
   avgDuration: number
+  currentCpu: number
+  averageCpu: number
+  currentMemoryMB: number
+  averageMemoryMB: number
   byTool: Record<AIToolType, number>
 }
 
@@ -1066,6 +1353,7 @@ export const IPC_CHANNELS_EXT = {
   PROCESS_GET_DEEP_DETAIL: 'process:get-deep-detail',
   PROCESS_PROBE_ACCESS: 'process:probe-access',
   PROCESS_GET_CONNECTIONS: 'process:get-connections',
+  PROCESS_CANCEL_PROBE: 'process:cancel-probe',
   PROCESS_GET_ENVIRONMENT: 'process:get-environment',
   PROCESS_KILL_TREE: 'process:kill-tree',
   PROCESS_SET_PRIORITY: 'process:set-priority',
@@ -1075,6 +1363,7 @@ export const IPC_CHANNELS_EXT = {
   PROCESS_UPDATED: 'process:updated',
   PROCESS_ZOMBIE_DETECTED: 'process:zombie-detected',
   PORT_SCAN: 'port:scan',
+  PORT_RESOLVE_TARGET: 'port:resolve-target',
   PORT_CHECK: 'port:check',
   PORT_RELEASE: 'port:release',
   PORT_TOPOLOGY: 'port:topology',
@@ -1084,11 +1373,12 @@ export const IPC_CHANNELS_EXT = {
   TOPOLOGY_WARM_SCOPE: 'topology:warm-scope',
   FLOW_BUILD_SCOPED_FLOW: 'flow:build-scoped-flow',
   WINDOW_SCAN: 'window:scan',
+  WINDOW_RESOLVE_TARGET: 'window:resolve-target',
+  WINDOW_EXECUTE_EXACT: 'window:execute-exact',
   WINDOW_FOCUS: 'window:focus',
   WINDOW_MOVE: 'window:move',
   WINDOW_MINIMIZE: 'window:minimize-window',
   WINDOW_MAXIMIZE: 'window:maximize-window',
-  WINDOW_CLOSE: 'window:close-window',
   WINDOW_CREATE_GROUP: 'window:create-group',
   WINDOW_GET_GROUPS: 'window:get-groups',
   WINDOW_REMOVE_GROUP: 'window:remove-group',
@@ -1114,6 +1404,7 @@ export const IPC_CHANNELS_EXT = {
   WINDOW_OPEN_WORKING_DIR: 'window:open-working-dir',
   WINDOW_UPDATED: 'window:updated',
   AI_TASK_SCAN: 'ai-task:scan',
+  AI_TASK_FOCUS: 'ai-task:focus',
   AI_TASK_GET_ACTIVE: 'ai-task:get-active',
   AI_TASK_GET_ALL: 'ai-task:get-all',
   AI_TASK_GET_HISTORY: 'ai-task:get-history',
@@ -1145,7 +1436,6 @@ export const IPC_CHANNELS_EXT = {
   WINDOW_LIST_TOPMOST: 'window:list-topmost',
   WINDOW_SET_OPACITY: 'window:set-opacity',
   WINDOW_SET_TITLE: 'window:set-title',
-  WINDOW_SEND_KEYS: 'window:send-keys',
   WINDOW_TILE_LAYOUT: 'window:tile-layout',
   WINDOW_CASCADE_LAYOUT: 'window:cascade-layout',
   WINDOW_MINIMIZE_ALL: 'window:minimize-all',
@@ -1162,6 +1452,52 @@ export const IPC_CHANNELS_EXT = {
 } as const
 
 // AI Tool Signatures for Detection
+// source: 01-spec §3.5 / research/01 §Q4 — tool command signatures must match the tool as an actual
+// CLI invocation/binary TOKEN, not a bare substring of any path. A bare /\bclaude\b/ wrongly matched
+// `C:/dev/claude-clone/node_modules/.bin/vite dev`, a user dir named `claude`, `claude-chat-app`, etc.
+// (the word boundary `\b` treats `-`/`/` as boundaries). `cliToolCommandPattern` builds a tighter
+// matcher that recognises a tool ONLY when it appears as one of:
+//   - the bare command token at the start (or after a shell prefix / `npx` / `node`): `claude ...`,
+//     `npx claude`, optionally with a `.cmd`/`.exe`/`.ps1`/`.bat` suffix;
+//   - the tool's own entrypoint path segment `.../<tool>/cli.js` / `.../<tool>/dist/...`;
+//   - the package launcher shim path `.../node_modules/.bin/<tool>`.
+// It deliberately does NOT match `<tool>-something`, `something-<tool>`, or a parent directory that
+// merely contains the word (those are followed/preceded by `-`/`/` without being an invocation token).
+const SHELL_PREFIX = '(?:^|[\\s;&|]|&&|\\|\\||(?:^|[\\s])(?:npx|pnpm\\s+dlx|bunx)\\s+)'
+const BIN_SUFFIX = '(?:\\.(?:cmd|exe|ps1|bat))?'
+// source: 0602 code-review finding #1 — the path-anchored alternatives previously used a `(?=$|[\s])`
+// terminator that FAILED when a binary path was immediately followed by a closing quote, e.g. the real
+// Windows shape `"C:\tools\codex.exe" exec` (the quote came before the space). Include `"` (and the
+// single-quote) in the boundary so a quoted exe path still matches. Node `.js` entrypoints are followed
+// by a space so they already worked; this fixes the `.exe`/quoted launcher variants.
+const PATH_TOKEN_BOUNDARY = '(?=$|[\\s"\'])'
+function cliToolCommandPattern(token: string): RegExp {
+  const t = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // (a) command token: start/shell-prefix/npx, then the bare token, then a real command terminator
+  //     (whitespace, end, quote, or a flag) — NOT a `-` or `/` that would make it part of a longer
+  //     name/path.
+  // (b) a path-anchored binary: `<sep><token>[.cmd|.exe|...]` followed by a terminator (so a full path
+  //     to the launcher like `C:\x\claude.cmd run` or `"C:\x\codex.exe"` is matched, but `/claude/project`
+  //     or `claude-clone` are NOT — the `/` or `-` after the token fails the terminator unless a bin
+  //     suffix is present).
+  // (c) the tool's own entrypoint / shim path: `/<token>/cli.js`, `/<token>/dist/`, `/.bin/<token>`,
+  //     `/<token>/bin/<token>.js` (e.g. `\codex\bin\codex.js`).
+  return new RegExp(
+    `${SHELL_PREFIX}${t}${BIN_SUFFIX}${PATH_TOKEN_BOUNDARY}` +
+    `|[\\\\/]${t}${BIN_SUFFIX}${PATH_TOKEN_BOUNDARY}` +
+    `|[\\\\/]${t}[\\\\/](?:cli\\.js|dist[\\\\/]|bin[\\\\/]|index\\.js)` +
+    `|[\\\\/]\\.bin[\\\\/]${t}${BIN_SUFFIX}${PATH_TOKEN_BOUNDARY}`,
+    'i'
+  )
+}
+
+const VERSIONED_CODEX_NATIVE_EXECUTABLE = /^codex-native-[a-z0-9]+(?:-[a-z0-9]+)*-\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?\.exe$/i
+
+export function isVersionedCodexNativeExecutable(processName: string): boolean {
+  const executableName = processName.split(/[\\/]/).at(-1) ?? ''
+  return VERSIONED_CODEX_NATIVE_EXECUTABLE.test(executableName)
+}
+
 export const AI_TOOL_SIGNATURES: Record<AIToolType, {
   processPatterns: string[]
   windowTitlePatterns: RegExp[]
@@ -1170,17 +1506,41 @@ export const AI_TOOL_SIGNATURES: Record<AIToolType, {
   'codex': {
     processPatterns: ['codex.exe', 'node.exe'],
     windowTitlePatterns: [/codex/i, /openai/i],
-    commandPatterns: [/@openai\/codex/i, /codex\s+/i]
+    // source: 0602 code-review finding #1 — the npm package path on Windows uses BACKSLASH separators
+    // (`...\@openai\codex\bin\codex.js`), so a literal-slash `/@openai\/codex/` NEVER matched a real
+    // command line (dead code). Accept either separator. `cliToolCommandPattern('codex')` already matches
+    // the `\codex\bin\` entrypoint dir; the explicit `bin/codex.js` alt anchors the real entrypoint file
+    // and a quoted `"...codex.exe"` launcher.
+    commandPatterns: [/@openai[\\/]codex/i, /[\\/]codex[\\/]bin[\\/]codex\.js/i, cliToolCommandPattern('codex')]
   },
   'claude-code': {
     processPatterns: ['claude.exe', 'node.exe'],
     windowTitlePatterns: [/claude/i, /anthropic/i],
-    commandPatterns: [/@anthropic-ai\/claude-code/i, /\bclaude-code\b/i, /\bclaude\b/i]
+    commandPatterns: [/@anthropic-ai\/claude-code/i, cliToolCommandPattern('claude-code'), cliToolCommandPattern('claude')]
   },
   'gemini-cli': {
     processPatterns: ['gemini.exe', 'node.exe'],
     windowTitlePatterns: [/gemini/i, /google/i],
-    commandPatterns: [/@google\/gemini-cli/i, /gemini-cli/i, /gemini\s+/i]
+    // source: 0602 code-review finding #1 — the real install is
+    // `node.exe "...\@google\gemini-cli\bundle\gemini.js"` (BACKSLASH on Windows; package dir segment
+    // `gemini-cli`; entrypoint `bundle/gemini.js`). The literal-slash `/@google\/gemini-cli/` never matched
+    // a real command line (dead code) and `cliToolCommandPattern('gemini')` looked for a `\gemini\` dir
+    // segment that does not exist (the real segment is `gemini-cli`). Fix the slash; add anchored shapes for
+    // the real `gemini-cli` package segment and the `bundle/gemini.js`/`gemini.js` entrypoint. The broad
+    // `/gemini-cli/i` substring is kept (additive, R7-NO-DELETE) as a final fallback.
+    commandPatterns: [
+      /@google[\\/]gemini-cli/i,
+      /[\\/]gemini-cli[\\/]/i,
+      /[\\/](?:bundle[\\/])?gemini\.js/i,
+      /gemini-cli/i,
+      cliToolCommandPattern('gemini')
+    ]
+  },
+  // source: 01-spec §3.1 — antigravity (agy) signature.
+  'antigravity': {
+    processPatterns: ['agy.exe', 'node.exe'],
+    windowTitlePatterns: [/antigravity/i, /\bagy\b/i],
+    commandPatterns: [cliToolCommandPattern('agy'), /antigravity/i]
   },
   'cursor': {
     processPatterns: ['Cursor.exe'],
@@ -1190,12 +1550,12 @@ export const AI_TOOL_SIGNATURES: Record<AIToolType, {
   'opencode': {
     processPatterns: ['opencode.exe', 'node.exe'],
     windowTitlePatterns: [/opencode/i],
-    commandPatterns: [/\bopencode\b/i]
+    commandPatterns: [cliToolCommandPattern('opencode')]
   },
   'aider': {
     processPatterns: ['aider.exe', 'python.exe', 'python3.exe'],
     windowTitlePatterns: [/aider/i],
-    commandPatterns: [/\baider\b/i]
+    commandPatterns: [cliToolCommandPattern('aider')]
   },
   'windsurf': {
     processPatterns: ['Windsurf.exe'],
@@ -1205,12 +1565,12 @@ export const AI_TOOL_SIGNATURES: Record<AIToolType, {
   'continue-dev': {
     processPatterns: ['node.exe'],
     windowTitlePatterns: [/continue/i],
-    commandPatterns: [/\bcontinue\b/i, /@continue\/extension/i]
+    commandPatterns: [cliToolCommandPattern('continue'), /@continue\/extension/i]
   },
   'cline': {
     processPatterns: ['node.exe'],
     windowTitlePatterns: [/cline/i],
-    commandPatterns: [/\bcline\b/i]
+    commandPatterns: [cliToolCommandPattern('cline')]
   },
   'other': {
     processPatterns: [],
@@ -1275,6 +1635,12 @@ export interface GitInfo {
   uncommittedCount: number
   recentCommits: GitCommitSummary[]
   aheadBehind: { ahead: number; behind: number }
+  /** False means the numeric fields are compatibility placeholders, not a comparison. */
+  aheadBehindAvailable?: boolean
+}
+
+export interface ProjectDetailQueryOptions {
+  force?: boolean
 }
 
 export interface GitCommitSummary {
@@ -1318,6 +1684,10 @@ export interface ScannerDiff<T> {
   added: T[]
   removed: T[]
   updated: Array<{ id: string; changes: Partial<T> }>
+  /** Present only for process diffs; optional for old envelopes and other scanner families. */
+  processScanState?: ProcessScanModeState
+  /** Same-scan complete identities, independent of the dev/all display filter. */
+  processGenerations?: ProcessGeneration[]
 }
 
 export interface ScannerCacheEntry<T> {
@@ -1325,6 +1695,9 @@ export interface ScannerCacheEntry<T> {
   lastUpdated: number
   isScanning: boolean
   error: string | null
+  /** Present only on the process entry; optional so old persisted/test snapshots still hydrate. */
+  processScanState?: ProcessScanModeState
+  processGenerations?: ProcessGeneration[]
 }
 
 export interface SystemSummary {
@@ -1332,14 +1705,34 @@ export interface SystemSummary {
   activePortCount: number
   windowCount: number
   aiToolCount: number
+  /** @deprecated dev-process sum, kept for compatibility; display uses systemMetrics (02-spec §3.2). */
   cpuTotal: number
+  /** @deprecated dev-process sum, kept for compatibility; display uses systemMetrics (02-spec §3.2). */
   memoryUsedPercent: number
+  // source: 02-spec §3.2 — true-system fields, all optional (old snapshots still parse). Mirror of
+  // systemMetricsSchema in schemas/system-monitor.ts; display layer reads these when available.
+  trueCpuTotalPercent?: number
+  trueMemoryUsedPercent?: number
+  trueMemoryUsedBytes?: number
+  trueMemoryAvailableBytes?: number
+  trueMemoryTotalBytes?: number
+  uptimeSec?: number
+  metricsSource?: 'systeminformation' | 'windows-taskmgr' | 'pdh' | 'os' | 'mixed'
 }
+
+/** Cache publication order, independent of renderer intent, clocks, and IPC batching.
+ * Absent on legacy snapshots and standalone window managers without a scanner. */
+export interface WindowInventoryVersion {
+  windowRevision?: number
+}
+
+export type WindowScannerDiff = ScannerDiff<WindowInfo> & WindowInventoryVersion
+export type WindowScanResult = ServiceResult<WindowInfo[]> & WindowInventoryVersion
 
 export interface ScannerCacheSnapshot {
   processes: ScannerCacheEntry<ProcessInfo>
   ports: ScannerCacheEntry<PortInfo>
-  windows: ScannerCacheEntry<WindowInfo>
+  windows: ScannerCacheEntry<WindowInfo> & WindowInventoryVersion
   aiTasks: ScannerCacheEntry<AITask>
   systemSummary: SystemSummary
 }
@@ -1364,6 +1757,7 @@ export type ScannerChannelSeqMap = Partial<Record<ScannerDiffChannel, number>>
 export interface ScannerSnapshotPushPayload {
   snapshot: ScannerCacheSnapshot
   channelSeqs?: ScannerChannelSeqMap
+  ackRequired?: boolean
 }
 
 export interface ScannerResyncResponse {

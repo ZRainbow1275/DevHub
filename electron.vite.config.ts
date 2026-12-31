@@ -8,9 +8,14 @@ export default defineConfig({
     build: {
       rollupOptions: {
         input: {
-          index: resolve(__dirname, 'src/main/index.ts'),
-          'watchdog-process/main': resolve(__dirname, 'src/watchdog-process/main.ts')
-        }
+          index: resolve(__dirname, 'src/main/bootstrap.ts'),
+          workbench: resolve(__dirname, 'src/main/index.ts'),
+          'resident-monitor': resolve(__dirname, 'src/main/residentMonitor.ts'),
+          'watchdog-process/main': resolve(__dirname, 'src/watchdog-process/main.ts'),
+          // source: 0602/03-spec §5.2 / §6 — ConsoleBridge utility process entry (mirrors watchdog).
+          'console-bridge-process/main': resolve(__dirname, 'src/console-bridge-process/main.ts')
+        },
+        output: { chunkFileNames: '[name]-[hash].js' }
       }
     },
     resolve: {
@@ -27,7 +32,6 @@ export default defineConfig({
         entry: {
           index: resolve(__dirname, 'src/preload/index.ts'),
           monitor: resolve(__dirname, 'src/preload/monitor.ts'),
-          'port-popout': resolve(__dirname, 'src/preload/port-popout.ts'),
           'monitor-popout': resolve(__dirname, 'src/preload/monitor-popout.ts')
         },
         formats: ['cjs'],
@@ -37,7 +41,6 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
           monitor: resolve(__dirname, 'src/preload/monitor.ts'),
-          'port-popout': resolve(__dirname, 'src/preload/port-popout.ts'),
           'monitor-popout': resolve(__dirname, 'src/preload/monitor-popout.ts')
         },
         output: {
@@ -71,7 +74,6 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),
           monitor: resolve(__dirname, 'src/renderer/monitor.html'),
-          'port-popout': resolve(__dirname, 'src/renderer/port-popout.html'),
           'monitor-popout': resolve(__dirname, 'src/renderer/monitor-popout.html')
         }
       }

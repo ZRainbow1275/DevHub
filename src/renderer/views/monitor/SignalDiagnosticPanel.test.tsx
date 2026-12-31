@@ -31,4 +31,33 @@ describe('SignalDiagnosticPanel', () => {
     expect(screen.getByRole('button', { name: '标记检测错误' })).toBeInTheDocument()
     expect(reportMisreport).not.toHaveBeenCalled()
   })
+
+  it('renders the R9 content signal, ever-active gate, and termination reason when present', async () => {
+    // source: 01-spec §5 — extended diagnostic surface for content/spinner/everActive/termination.
+    const diagnosticExplain = vi.fn(async () => ({
+      instanceId: 'ai-window-2',
+      currentTaskState: 'idle' as const,
+      suggestedAction: 'wait' as const,
+      topReasons: [{ reasonText: 'idle', sourceCitation: 'process_cpu_io', contributionPct: 0.5 }],
+      recentTransitions: [],
+      contentSignal: { available: true, progress: 0.4, confidence: 0.8, spinnerPresent: true, excerpt: 'working', observedAt: 1 },
+      everActive: { everActive: false, reason: 'none' as const, suppressedCompletion: true, observedAt: 1 },
+      terminationReason: 'stalled' as const,
+      terminationEvidence: 'stall-duration>=12min'
+    }))
+    Object.defineProperty(window, 'devhub', {
+      configurable: true,
+      value: { r8: { ai: { diagnosticExplain, reportMisreport: vi.fn() } } }
+    })
+
+    render(<SignalDiagnosticPanel instanceId="ai-window-2" />)
+    fireEvent.click(screen.getByRole('button', { name: /信号诊断/ }))
+
+    await waitFor(() => expect(diagnosticExplain).toHaveBeenCalledWith('ai-window-2'))
+    expect(await screen.findByText(/spinner 进行中/)).toBeInTheDocument()
+    expect(screen.getByText(/启动态，完成被门控/)).toBeInTheDocument()
+    expect(screen.getByText(/SUPPRESS_FALSE_COMPLETE/)).toBeInTheDocument()
+    expect(screen.getByText(/终止原因: stalled/)).toBeInTheDocument()
+    expect(screen.getByText(/stall-duration>=12min/)).toBeInTheDocument()
+  })
 })

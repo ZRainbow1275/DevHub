@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import type {
   CacheSizeRow,
   ChannelRpmEntry,
@@ -14,10 +15,12 @@ import type {
 import type { ObservabilityMetricSample, ObservabilitySnapshot } from '@shared/schemas/r8-runtime'
 import { ObservabilityPanel } from '../../views/observability/ObservabilityPanel'
 import { useT } from '../../hooks/useT'
+import i18n from '../../i18n'
 
 type PanelTab = 'observability' | 'core' | 'ipc' | 'scanners' | 'errors' | 'cache'
 
 interface DevObservabilityPanelProps {
+  devMetricsEnabled: boolean
   error: string | null
   hotkeyLabel: string
   isRefreshing: boolean
@@ -50,10 +53,10 @@ function formatMetric(value: number, digits = 1, suffix = ''): string {
 
 function formatTimestamp(timestamp: number | null): string {
   if (!timestamp) {
-    return '未记录'
+    return String(i18n.t('legacy.15zd06'))
   }
 
-  return new Date(timestamp).toLocaleTimeString('zh-CN', {
+  return new Date(timestamp).toLocaleTimeString(i18n.resolvedLanguage ?? i18n.language, {
     hour12: false
   })
 }
@@ -90,7 +93,7 @@ function MetricSparkline({
   if (!plotted || plotted.length === 0) {
     return (
       <div className="h-[72px] flex items-center justify-center text-xs text-text-muted border border-surface-700 radius-sm">
-        暂无采样
+        {String(i18n.t('common.noData'))}
       </div>
     )
   }
@@ -124,18 +127,20 @@ function MetricSparkline({
 function SectionCard({
   children,
   title,
-  testId
+  testId,
+  className = ''
 }: {
   children: React.ReactNode
   title: string
   testId?: string
+  className?: string
 }) {
   return (
     <section
-      className="border border-surface-700 bg-surface-900/80 p-4 radius-md shadow-panel"
+      className={`border border-surface-700 bg-surface-900/80 p-4 radius-md shadow-panel ${className}`}
       data-testid={testId}
     >
-      <div className="text-xs uppercase tracking-[0.24em] text-text-muted mb-3">{title}</div>
+      <div className="shrink-0 text-xs uppercase tracking-[0.24em] text-text-muted mb-3">{title}</div>
       {children}
     </section>
   )
@@ -185,7 +190,7 @@ function renderChannel(channel: ChannelRpmEntry) {
     <div className="grid grid-cols-[1fr_auto_auto] gap-3 items-center text-sm">
       <span className="text-text-primary truncate">{channel.channel}</span>
       <span className="text-text-secondary">{channel.rpm} rpm</span>
-      <span className="text-text-muted">boot {channel.totalSinceBoot}</span>
+      <span className="text-text-muted">{String(i18n.t('dev.observability.labels.boot'))} {channel.totalSinceBoot}</span>
     </div>
   )
 }
@@ -196,7 +201,7 @@ function renderCommit(entry: ReactCommitEntry) {
       <div>
         <div className="text-text-primary truncate">{entry.id}</div>
         <div className="text-text-muted">
-          {entry.lastPhase ?? 'unknown'} · {formatTimestamp(entry.lastCommitTime)}
+          {entry.lastPhase ?? String(i18n.t('common.unknown'))} · {formatTimestamp(entry.lastCommitTime)}
         </div>
       </div>
       <div className="text-right">
@@ -256,14 +261,14 @@ function renderBackpressure(row: ScannerBackpressureRow) {
       <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-text-muted">
         <span>sent seq {row.lastSentSeq ?? 'N/A'}</span>
         <span>acked seq {row.lastAckedSeq ?? 'N/A'}</span>
-        <span>pending {row.pendingSeq ?? 'none'}</span>
+        <span>pending {row.pendingSeq ?? String(i18n.t('common.none'))}</span>
         <span>queued {row.queuedEnvelopes}</span>
         <span>dropped {row.droppedEnvelopes}</span>
         <span>timeout {row.timeoutCount}</span>
         <span>sent {formatTimestamp(row.lastSentAt)}</span>
         <span>acked {formatTimestamp(row.lastAckedAt)}</span>
         <span>timeout at {formatTimestamp(row.lastTimeoutAt)}</span>
-        <span>suspended {row.suspended ? 'yes' : 'no'}</span>
+        <span>{String(i18n.t('dev.observability.labels.suspended'))} {row.suspended ? String(i18n.t('common.yes')) : String(i18n.t('common.no'))}</span>
         <span>suspended at {formatTimestamp(row.suspendedAt)}</span>
       </div>
     </div>
@@ -309,14 +314,49 @@ function renderThrottle(row: IpcThrottleChannelReport) {
         <span>rejected {row.rejected}</span>
         <span>dropped {row.dropped}</span>
         <span>remaining {row.remaining}</span>
-        <span>window {Math.round(row.windowMs / 1000)}s</span>
+        <span>{String(i18n.t('dev.observability.labels.window'))} {Math.round(row.windowMs / 1000)}s</span>
         <span>reset {formatTimestamp(row.resetAt)}</span>
       </div>
     </div>
   )
 }
 
+function ThrottleChannelList({ rows, label }: {
+  rows: readonly IpcThrottleChannelReport[]
+  label: string
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const list = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    getItemKey: index => rows[index].channel,
+    estimateSize: () => 112,
+    initialRect: { width: 0, height: 320 },
+    gap: 8,
+    overscan: 4
+  })
+
+  if (rows.length === 0) return <div className="text-sm text-text-muted">暂无 throttle 统计</div>
+
+  return (
+    <div ref={scrollRef} role="region" aria-label={label} tabIndex={0}
+      className="min-h-0 flex-1 overflow-y-auto" data-testid="metric-ipc-channel-viewport">
+      <div role="list" className="relative" style={{ height: list.getTotalSize() }}>
+        {list.getVirtualItems().map(item => (
+          <div key={item.key} ref={list.measureElement} data-index={item.index}
+            role="listitem" aria-posinset={item.index + 1} aria-setsize={rows.length}
+            className="absolute inset-x-0 top-0 border border-surface-700/80 bg-surface-950/60 px-3 py-2 radius-sm"
+            style={{ transform: `translateY(${item.start}px)` }}>
+            {renderThrottle(rows[item.index])}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export function DevObservabilityPanel({
+  devMetricsEnabled,
   error,
   hotkeyLabel,
   isRefreshing,
@@ -333,62 +373,73 @@ export function DevObservabilityPanel({
   throttleReport
 }: DevObservabilityPanelProps) {
   const { t } = useT()
-  const [activeTab, setActiveTab] = useState<PanelTab>('core')
+  const [activeTab, setActiveTab] = useState<PanelTab>(devMetricsEnabled ? 'core' : 'observability')
+  const throttleRows = useMemo(() => activeTab === 'ipc' && throttleReport
+    ? Object.values(throttleReport.channels).sort((left, right) => right.rejected - left.rejected || right.allowed - left.allowed)
+    : [], [activeTab, throttleReport])
 
   if (!open) {
     return null
   }
 
+  const displayedSampledAt = activeTab === 'observability'
+    ? observabilitySnapshot?.collectedAt
+    : activeTab === 'ipc' ? throttleReport?.generatedAt : snapshot?.sampledAt
+  const hasSelectedSnapshot = activeTab === 'observability' || Boolean(activeTab === 'ipc' ? throttleReport : snapshot)
   const scannerHealth = snapshot?.extended.scannerHealth ?? []
   const scannerBackpressure = snapshot?.extended.scannerBackpressure ?? []
   const psPoolStats = snapshot?.extended.psPoolStats
   const recentErrors = snapshot?.extended.recentErrors ?? []
   const cacheSizes = snapshot?.extended.cacheSizes ?? []
-  const throttleRows = Object.values(throttleReport?.channels ?? {}).sort((left, right) => {
-    if (right.rejected !== left.rejected) {
-      return right.rejected - left.rejected
-    }
-
-    return right.allowed - left.allowed
-  })
+  const showIpcViewport = activeTab === 'ipc' && throttleRows.length > 0
+  const throttleLabel = t('dev.observability.cards.inboundLimits', 'Inbound Limits')
 
   return (
     <div
-      className="fixed inset-y-4 right-4 z-[70] w-[min(32rem,calc(100vw-2rem))] bg-surface-950/98 border-2 border-surface-700 shadow-elevated backdrop-blur radius-lg flex flex-col overflow-hidden"
+      className="fixed inset-y-4 right-4 z-[70] w-[min(32rem,calc(100vw-2rem))] bg-surface-950 border-2 border-surface-700 shadow-elevated radius-lg flex flex-col overflow-hidden"
       data-testid="dev-obs-panel"
     >
       <div className="px-5 py-4 border-b border-surface-700 bg-surface-900/90">
-        <div className="flex items-start justify-between gap-4">
-          <div>
+        <div className="flex min-w-0 flex-col gap-3" data-testid="dev-obs-header">
+          <div className="min-w-0">
             <div className="text-xs uppercase tracking-[0.28em] text-text-muted">{t('dev.observability.header.eyebrow', 'Developer Observability')}</div>
             <div className="text-lg font-semibold text-text-primary mt-1">{t('dev.observability.header.title', 'Runtime Metrics')}</div>
             <div className="text-xs text-text-muted mt-1">
-              热键 {hotkeyLabel} · 最近采样 {formatTimestamp(snapshot?.sampledAt ?? null)}
+              热键 {hotkeyLabel} · 最近采样 {formatTimestamp(displayedSampledAt ?? null)}
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button className="px-3 py-1.5 text-sm border border-surface-600 radius-sm" onClick={onRefresh} type="button">
+          <div className="flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto" data-testid="dev-obs-actions">
+            <button className="shrink-0 whitespace-nowrap px-3 py-1.5 text-sm border border-surface-600 radius-sm" onClick={onRefresh} type="button">
               刷新
             </button>
-            <button className="px-3 py-1.5 text-sm border border-surface-600 radius-sm" onClick={onReset} type="button">
+            <button className="shrink-0 whitespace-nowrap px-3 py-1.5 text-sm border border-surface-600 radius-sm disabled:opacity-50" disabled={!devMetricsEnabled} title={!devMetricsEnabled ? 'DEV_OBS_DISABLED' : undefined} onClick={onReset} type="button">
               重置
             </button>
-            <button className="px-3 py-1.5 text-sm border border-surface-600 radius-sm" data-testid="export-btn" onClick={onExport} type="button">
+            <button className="shrink-0 whitespace-nowrap px-3 py-1.5 text-sm border border-surface-600 radius-sm disabled:opacity-50" disabled={!devMetricsEnabled} title={!devMetricsEnabled ? 'DEV_OBS_DISABLED' : undefined} data-testid="export-btn" onClick={onExport} type="button">
               导出
             </button>
-            <button className="px-3 py-1.5 text-sm border border-surface-600 radius-sm" onClick={onClose} type="button">
+            <button className="shrink-0 whitespace-nowrap px-3 py-1.5 text-sm border border-surface-600 radius-sm" onClick={onClose} type="button">
               关闭
             </button>
           </div>
         </div>
+        {!devMetricsEnabled ? (
+          <div role="status" className="mt-3 text-sm text-text-secondary break-words" data-testid="dev-obs-disabled">
+            <code>DEV_OBS_DISABLED</code> · {t('dev.observability.disabled')} <code>--enable-dev-obs</code> / <code>ENABLE_DEV_OBS=1</code>
+          </div>
+        ) : null}
         {error ? (
-          <div className="mt-3 text-sm text-error border border-error/30 bg-error/10 px-3 py-2 radius-sm">
+          <div role="alert" className="mt-3 text-sm text-error border border-error/30 bg-error/10 px-3 py-2 radius-sm whitespace-pre-wrap break-words">
             {error}
+            <div className="mt-2 text-text-secondary" data-testid="dev-obs-snapshot-times">
+              {t('ops.r8.monitorWindow.snapshot')} · {t('legacy.1Vk1nc')} {formatTimestamp(snapshot?.sampledAt ?? null)} · IPC {formatTimestamp(throttleReport?.generatedAt ?? null)} · R8.C {formatTimestamp(observabilitySnapshot?.collectedAt ?? null)}
+            </div>
           </div>
         ) : null}
       </div>
 
-      <div className="px-4 py-3 border-b border-surface-700 bg-surface-950/90 flex flex-wrap gap-2">
+      <div className="px-4 py-3 border-b border-surface-700 bg-surface-950/90 flex flex-wrap gap-2"
+        role="group" aria-label={t('dev.observability.header.title', 'Runtime Metrics')}>
         {([
           ['observability', 'R8.C'],
           ['core', '核心'],
@@ -399,7 +450,10 @@ export function DevObservabilityPanel({
         ] as const).map(([tab, label]) => (
           <button
             key={tab}
-            className={`px-3 py-1.5 text-sm border radius-sm ${activeTab === tab ? 'border-accent text-accent bg-accent/10' : 'border-surface-700 text-text-secondary'}`}
+            aria-pressed={activeTab === tab}
+            className={`shrink-0 whitespace-nowrap px-3 py-1.5 text-sm border radius-sm content-tab-transition disabled:opacity-50 ${activeTab === tab ? 'border-accent text-accent bg-accent/10' : 'border-surface-700 text-text-secondary'}`}
+            disabled={tab !== 'observability' && !devMetricsEnabled}
+            title={tab !== 'observability' && !devMetricsEnabled ? 'DEV_OBS_DISABLED' : undefined}
             onClick={() => setActiveTab(tab)}
             type="button"
           >
@@ -411,8 +465,21 @@ export function DevObservabilityPanel({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {activeTab === 'observability' ? (
+      <div className={`min-h-0 flex-1 overflow-y-auto p-4 ${showIpcViewport ? 'flex flex-col' : ''}`}>
+        <div
+          key={activeTab}
+          className={`content-switch-enter ${showIpcViewport ? 'flex min-h-72 flex-1 flex-col gap-4' : 'space-y-4'}`}
+          data-section={activeTab}
+          data-testid="dev-obs-content"
+        >
+          {!hasSelectedSnapshot ? (
+            <SectionCard title={t('ops.r8.monitorWindow.snapshot')} testId="dev-obs-source-unavailable">
+              <div role="status" className="text-sm text-text-muted">
+                {isRefreshing ? t('common.loading') : t('observability.waiting')}
+              </div>
+            </SectionCard>
+          ) : null}
+          {activeTab === 'observability' ? (
           <ObservabilityPanel
             onExportCsv={onExportObservationCsv}
             onExportJson={onExportObservationJson}
@@ -421,7 +488,7 @@ export function DevObservabilityPanel({
           />
         ) : null}
 
-        {activeTab === 'core' ? (
+          {activeTab === 'core' && hasSelectedSnapshot ? (
           <>
             <SectionCard title={t('dev.observability.cards.mainRss', 'Main RSS')} testId="metric-main-rss">
               <div className="space-y-3">
@@ -455,7 +522,7 @@ export function DevObservabilityPanel({
 
             <SectionCard title={t('dev.observability.cards.ipcRpm', 'IPC RPM')} testId="metric-ipc-rpm">
               <DenseList
-                empty="暂无 IPC 采样"
+                empty={t('common.noData')}
                 items={snapshot?.ipcRpm.top ?? []}
                 renderItem={(item) => renderChannel(item)}
               />
@@ -463,7 +530,7 @@ export function DevObservabilityPanel({
 
             <SectionCard title={t('dev.observability.cards.reactCommits', 'React Commits')} testId="metric-react-commits">
               <DenseList
-                empty="暂无 React commit 采样"
+                empty={t('common.noData')}
                 items={snapshot?.reactCommits.top ?? []}
                 renderItem={(item) => renderCommit(item)}
               />
@@ -471,9 +538,9 @@ export function DevObservabilityPanel({
           </>
         ) : null}
 
-        {activeTab === 'ipc' ? (
+          {activeTab === 'ipc' && hasSelectedSnapshot ? (
           <>
-            <SectionCard title={t('dev.observability.cards.throttleSnapshot', 'Throttle Snapshot')} testId="metric-ipc-throttle-summary">
+            <SectionCard title={t('dev.observability.cards.throttleSnapshot', 'Throttle Snapshot')} testId="metric-ipc-throttle-summary" className="shrink-0">
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <MetricSummary label="channels" value={formatCount(throttleRows.length)} />
                 <MetricSummary
@@ -483,17 +550,13 @@ export function DevObservabilityPanel({
               </div>
             </SectionCard>
 
-            <SectionCard title={t('dev.observability.cards.inboundLimits', 'Inbound Limits')} testId="metric-ipc-throttle">
-              <DenseList
-                empty="暂无 throttle 统计"
-                items={throttleRows}
-                renderItem={(item) => renderThrottle(item)}
-              />
+            <SectionCard title={throttleLabel} testId="metric-ipc-throttle" className="flex min-h-0 flex-1 flex-col">
+              <ThrottleChannelList rows={throttleRows} label={throttleLabel} />
             </SectionCard>
           </>
         ) : null}
 
-        {activeTab === 'scanners' ? (
+          {activeTab === 'scanners' && hasSelectedSnapshot ? (
           <>
             <SectionCard title={t('dev.observability.cards.scannerHealth', 'Scanner Health')} testId="metric-scanner-health">
               <DenseList empty="暂无扫描器状态" items={scannerHealth} renderItem={(item) => renderScanner(item)} />
@@ -501,7 +564,7 @@ export function DevObservabilityPanel({
 
             <SectionCard title={t('dev.observability.cards.rendererAck', 'Renderer ACK Backpressure')} testId="metric-scanner-backpressure">
               <DenseList
-                empty="鏆傛棤 ACK 鍘嬪姏鐘舵€?"
+                empty="暂无 ACK 压力状态"
                 items={scannerBackpressure}
                 renderItem={(item) => renderBackpressure(item)}
               />
@@ -510,23 +573,23 @@ export function DevObservabilityPanel({
             <SectionCard title={t('dev.observability.cards.powerShellPool', 'PowerShell Pool')} testId="metric-ps-pool">
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <MetricSummary label="workers" value={formatCount(psPoolStats?.workers ?? Number.NaN)} />
-                <MetricSummary label="idle" value={formatCount(psPoolStats?.idle ?? Number.NaN)} />
+                <MetricSummary label={t('dev.observability.labels.idle')} value={formatCount(psPoolStats?.idle ?? Number.NaN)} />
                 <MetricSummary label="busy" value={formatCount(psPoolStats?.busy ?? Number.NaN)} />
                 <MetricSummary label="queued" value={formatCount(psPoolStats?.queued ?? Number.NaN)} />
-                <MetricSummary label="completed" value={formatCount(psPoolStats?.completedTotal ?? Number.NaN)} />
-                <MetricSummary label="failed" value={formatCount(psPoolStats?.failedTotal ?? Number.NaN)} />
+                <MetricSummary label={t('dev.observability.labels.completed')} value={formatCount(psPoolStats?.completedTotal ?? Number.NaN)} />
+                <MetricSummary label={t('dev.observability.labels.failed')} value={formatCount(psPoolStats?.failedTotal ?? Number.NaN)} />
               </div>
             </SectionCard>
           </>
         ) : null}
 
-        {activeTab === 'errors' ? (
+          {activeTab === 'errors' && hasSelectedSnapshot ? (
           <SectionCard title={t('dev.observability.cards.recentErrors', 'Recent Errors')}>
             <DenseList empty="最近没有错误" items={recentErrors} renderItem={(item) => renderError(item)} />
           </SectionCard>
         ) : null}
 
-        {activeTab === 'cache' ? (
+          {activeTab === 'cache' && hasSelectedSnapshot ? (
           <>
             <SectionCard title={t('dev.observability.cards.cacheSizes', 'Cache Sizes')}>
               <DenseList empty="暂无缓存统计" items={cacheSizes} renderItem={(item) => renderCache(item)} />
@@ -535,7 +598,8 @@ export function DevObservabilityPanel({
               <MetricSummary label="待清理对象" value={formatCount(snapshot?.extended.disposalPending ?? Number.NaN)} />
             </SectionCard>
           </>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </div>
   )

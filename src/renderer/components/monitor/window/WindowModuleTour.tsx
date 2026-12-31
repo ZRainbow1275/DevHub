@@ -1,4 +1,5 @@
 import type { WindowInfo } from '@shared/types-extended'
+import { ModuleTourFrame } from '../ModuleTourFrame'
 import { AlertIcon, CheckIcon, CloseIcon, EyeIcon, GearIcon, WindowIcon } from '../../icons'
 
 export const WINDOW_MODULE_TOUR_STORAGE_KEY = 'devhub:window-module-tour:v1'
@@ -20,6 +21,7 @@ interface WindowModuleTourProps {
   windowCount: number
   operationCount: number
   targetWindow: WindowInfo | null
+  unavailableReason?: string
   isTargetTopmost: boolean
   onStepChange: (stepIndex: number) => void
   onDismiss: () => void
@@ -78,6 +80,7 @@ export function WindowModuleTour({
   windowCount,
   operationCount,
   targetWindow,
+  unavailableReason,
   isTargetTopmost,
   onStepChange,
   onDismiss,
@@ -90,7 +93,7 @@ export function WindowModuleTour({
   const normalizedStepIndex = normalizeStepIndex(stepIndex)
   const step = WINDOW_MODULE_TOUR_STEPS[normalizedStepIndex]
   const isLastStep = normalizedStepIndex === LAST_WINDOW_TOUR_STEP_INDEX
-  const actionDisabled = windowCount === 0
+  const actionDisabled = windowCount === 0 || !targetWindow
 
   const handleAction = () => {
     if (actionDisabled) return
@@ -106,7 +109,8 @@ export function WindowModuleTour({
   }
 
   return (
-    <section
+    <ModuleTourFrame
+      onDismiss={onDismiss}
       data-testid="window-module-tour"
       data-tour-step-id={step.id}
       data-tour-step-index={normalizedStepIndex}
@@ -115,11 +119,6 @@ export function WindowModuleTour({
       data-tour-operation-count={operationCount}
       data-tour-target-topmost={String(isTargetTopmost)}
       aria-label="窗口模块导览"
-      aria-live="polite"
-      className="mx-5 mt-3 border-l-4 border-accent bg-accent/10 px-4 py-3 text-sm text-text-primary radius-sm"
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') onDismiss()
-      }}
     >
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
@@ -131,9 +130,11 @@ export function WindowModuleTour({
               <span className="text-[10px] font-bold uppercase tracking-wider text-accent">
                 窗口导览 {normalizedStepIndex + 1}/{WINDOW_MODULE_TOUR_STEPS.length}
               </span>
-              <span className="text-[10px] text-text-muted font-mono">
-                {targetWindowText(targetWindow)}
-              </span>
+              {!unavailableReason && (
+                <span className="text-[10px] text-text-muted font-mono">
+                  {targetWindowText(targetWindow)}
+                </span>
+              )}
             </div>
             <div>
               <h3 className="font-bold text-text-primary">{step.title}</h3>
@@ -156,7 +157,7 @@ export function WindowModuleTour({
                 className="flex items-center gap-1.5 text-[10px] text-warning"
               >
                 <AlertIcon size={10} />
-                <span>等待扫描到真实窗口后启用动作，不创建示例窗口。</span>
+                <span>{unavailableReason ?? '等待扫描到真实窗口后启用动作，不创建示例窗口。'}</span>
               </div>
             )}
           </div>
@@ -212,6 +213,6 @@ export function WindowModuleTour({
           </button>
         </div>
       </div>
-    </section>
+    </ModuleTourFrame>
   )
 }

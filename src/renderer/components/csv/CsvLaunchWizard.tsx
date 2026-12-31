@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { CsvLaunchSession, CsvSessionEvent } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
 
 type RunnerKind = 'devhub' | 'python' | 'cli'
 
@@ -21,11 +22,11 @@ interface LaunchResult {
   command?: string | null
 }
 
-const RUNNERS: Array<{ kind: RunnerKind; label: string; description: string }> = [
-  { kind: 'devhub', label: 'DevHub Runner', description: 'In-process queue launch for local batches.' },
-  { kind: 'python', label: 'Python Bridge', description: 'Local Python child process bridge with script integrity checks.' },
-  { kind: 'cli', label: 'CLI Command', description: 'Generate a copyable devhub run-csv command without spawning.' }
-]
+const RUNNERS = [
+  { kind: 'devhub', labelKey: 'ops.r8.csvWizard.runnerDevhub', label: 'DevHub Runner', descriptionKey: 'ops.r8.csvWizard.runnerDevhubDescription', description: 'In-process queue launch for local batches.' },
+  { kind: 'python', labelKey: 'ops.r8.csvWizard.runnerPython', label: 'Python Bridge', descriptionKey: 'ops.r8.csvWizard.runnerPythonDescription', description: 'Local Python child process bridge with script integrity checks.' },
+  { kind: 'cli', labelKey: 'ops.r8.csvWizard.runnerCli', label: 'CLI Command', descriptionKey: 'ops.r8.csvWizard.runnerCliDescription', description: 'Generate a copyable devhub run-csv command without spawning.' }
+] as const
 
 function isRunnerInfo(value: unknown): value is RunnerInfo {
   return typeof value === 'object' && value !== null && typeof (value as RunnerInfo).available === 'boolean'
@@ -40,6 +41,7 @@ function isLaunchResult(value: unknown): value is LaunchResult {
 }
 
 export function CsvLaunchWizard() {
+  const { t } = useT()
   const [csvPath, setCsvPath] = useState('')
   const [runner, setRunner] = useState<RunnerKind>('devhub')
   const [concurrent, setConcurrent] = useState(3)
@@ -100,18 +102,17 @@ export function CsvLaunchWizard() {
   return (
     <section className="space-y-4" data-testid="csv-launch-wizard">
       <div>
-        <h4 className="text-sm font-bold uppercase tracking-[0.18em] text-text-primary">CSV Launch Wizard</h4>
-        <p className="text-xs text-text-muted">三路入口：DevHub 队列、Python 子进程桥、CLI 命令生成。</p>
+        <h4 className="text-sm font-bold uppercase tracking-[0.18em] text-text-primary">{t('ops.r8.csvWizard.title', 'CSV Launch Wizard')}</h4>
+        <p className="text-xs text-text-muted">{t('ops.r8.csvWizard.description', 'Three launch paths: DevHub queue, Python subprocess bridge, and CLI command generation.')}</p>
       </div>
 
       <label className="block text-xs text-text-muted">
-        CSV Path
+        {t('ops.r8.csvWizard.path', 'CSV Path')}
         <input
           className="mt-1 w-full border border-surface-700 bg-surface-950 px-3 py-2 text-sm text-text-primary radius-sm"
           data-testid="csv-launch-path"
           value={csvPath}
           onChange={event => setCsvPath(event.currentTarget.value)}
-          placeholder="C:/Users/HP/AppData/Roaming/devhub/tasks/batch.csv"
         />
       </label>
 
@@ -127,9 +128,9 @@ export function CsvLaunchWizard() {
               type="button"
               onClick={() => setRunner(item.kind)}
             >
-              <div className="text-sm font-semibold text-text-primary">{item.label}</div>
-              <div className="mt-1 text-xs text-text-muted">{item.description}</div>
-              <div className="mt-2 font-mono text-[11px] text-text-muted">{info?.available ? `available ${info.version ?? ''}` : `unavailable ${String(info?.details.reason ?? 'checking')}`}</div>
+              <div className="text-sm font-semibold text-text-primary">{t(item.labelKey, item.label)}</div>
+              <div className="mt-1 text-xs text-text-muted">{t(item.descriptionKey, item.description)}</div>
+              <div className="mt-2 font-mono text-[11px] text-text-muted">{info?.available ? `${t('ops.r8.csvWizard.available', 'available')} ${info.version ?? ''}` : `${t('ops.r8.csvWizard.unavailable', 'unavailable')} ${String(info?.details.reason ?? t('ops.r8.csvWizard.checking', 'checking'))}`}</div>
             </button>
           )
         })}
@@ -137,7 +138,7 @@ export function CsvLaunchWizard() {
 
       <div className="flex flex-wrap items-center gap-3">
         <label className="text-xs text-text-muted">
-          Concurrent
+          {t('ops.r8.csvWizard.concurrent', 'Concurrent')}
           <input
             className="ml-2 w-20 border border-surface-700 bg-surface-950 px-2 py-1 font-mono text-text-primary radius-sm"
             max={16}
@@ -149,14 +150,14 @@ export function CsvLaunchWizard() {
         </label>
         <label className="flex items-center gap-2 text-xs text-text-muted">
           <input checked={dryRun} type="checkbox" onChange={event => setDryRun(event.currentTarget.checked)} />
-          Dry run
+          {t('ops.r8.csvWizard.dryRun', 'Dry run')}
         </label>
-        <span className="text-xs text-text-muted">Active runner: {runner}; {activeInfo?.available ? 'ready' : 'guarded'}</span>
+        <span className="text-xs text-text-muted">{t('ops.r8.csvWizard.activeRunner', 'Active runner')}: {runner}; {activeInfo?.available ? t('ops.r8.csvWizard.ready', 'ready') : t('ops.r8.csvWizard.guarded', 'guarded')}</span>
       </div>
 
       <div className="flex flex-wrap gap-2">
-        <button className="btn-secondary" data-testid="csv-generate-command" disabled={!canSubmit} type="button" onClick={() => { void generateCommand() }}>Generate CLI command</button>
-        <button className="btn-primary" data-testid="csv-launch-confirm" disabled={!canSubmit} type="button" onClick={() => { void launch() }}>Launch</button>
+        <button className="btn-secondary" data-testid="csv-generate-command" disabled={!canSubmit} type="button" onClick={() => { void generateCommand() }}>{t('ops.r8.csvWizard.generateCommand', 'Generate CLI command')}</button>
+        <button className="btn-primary" data-testid="csv-launch-confirm" disabled={!canSubmit} type="button" onClick={() => { void launch() }}>{t('ops.r8.csvWizard.launch', 'Launch')}</button>
       </div>
 
       {command?.command && (
@@ -164,7 +165,10 @@ export function CsvLaunchWizard() {
       )}
       {launchResult?.session && (
         <div className="border border-surface-700 bg-surface-900 p-3 text-xs text-text-muted radius-sm" data-testid="csv-launch-session">
-          Session {launchResult.session.sessionId}: {launchResult.session.status} via {launchResult.session.runner}
+          {t('ops.r8.csvWizard.session', 'Session {{id}}: {{status}} via {{runner}}')
+            .replace('{{id}}', launchResult.session.sessionId)
+            .replace('{{status}}', launchResult.session.status)
+            .replace('{{runner}}', launchResult.session.runner)}
         </div>
       )}
       {eventSummary.length > 0 && (

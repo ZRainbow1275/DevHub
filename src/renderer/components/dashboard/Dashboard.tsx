@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useState, type LegacyRef } from 'react'
+import { useCallback, useEffect, useMemo, useState, type LegacyRef, type ReactNode } from 'react'
 import { Responsive, useContainerWidth, type ResponsiveLayouts } from 'react-grid-layout'
 import 'react-grid-layout/css/styles.css'
 import 'react-resizable/css/styles.css'
 import { useDashboardLayout } from '../../hooks/useDashboardLayout'
-import type { DashboardBreakpoint, DashboardGridItem } from '@shared/schemas/r8-runtime'
+import { useT } from '../../hooks/useT'
+import { useWorkbenchRetention } from '../../utils/workbenchRetention'
+import type { DashboardBreakpoint, DashboardGridItem, DashboardLayout } from '@shared/schemas/r8-runtime'
 import type { FeatureFlagName } from '@shared/feature-flags'
+import type { TranslationKey } from '../../i18n/keys'
 import {
   clampLayoutsForBreakpoint,
   DASHBOARD_BREAKPOINT_WIDTHS,
@@ -19,8 +22,53 @@ import {
 } from './dashboard-widget-config'
 import { WidgetHost } from './WidgetRegistry'
 import { PanelDetachButton } from '../popout/PanelDetachButton'
+import { ResizableDetailSurface } from '../monitor/ResizableDetailSurface'
+import { AIIcon, GridIcon, PortIcon, ProcessIcon, WindowIcon } from '../icons'
+import { useScannerStore } from '../../stores/scannerStore'
+import { navigateMonitorTab, type MonitorTab } from '../../utils/navigateMonitorTab'
+import type { DetachableViewProps } from '../popout/detachable-registry'
 
 const DASHBOARD_GRID_FLAG: FeatureFlagName = 'R8.B.dashboard.grid'
+const DASHBOARD_PRESET_ORDER = ['default', 'minimal', 'monitor-focus', 'ai-focus']
+const DASHBOARD_PRESET_LABEL_KEYS: Record<string, TranslationKey> = {
+  default: 'dashboard.presets.default',
+  minimal: 'dashboard.presets.minimal',
+  'monitor-focus': 'dashboard.presets.monitorFocus',
+  'ai-focus': 'dashboard.presets.aiFocus'
+}
+
+function DashboardMetric({
+  label,
+  value,
+  delta,
+  icon,
+  monitorTab
+}: {
+  label: string
+  value: number
+  delta: number
+  icon: ReactNode
+  monitorTab: MonitorTab
+}) {
+  const deltaLabel = delta === 0 ? '–' : `${delta > 0 ? '+' : ''}${delta}`
+  return (
+    <button
+      aria-label={label}
+      className="group relative min-w-0 overflow-hidden rounded-lg border border-surface-700 bg-surface-950/55 px-3 py-2.5 text-left transition-colors hover:border-accent/70 hover:bg-surface-950/80"
+      onClick={() => navigateMonitorTab(monitorTab)}
+      type="button"
+    >
+      <span className="absolute inset-y-0 left-0 w-1 bg-accent/75" />
+      <span className="flex items-center justify-between gap-2 text-[10px] font-semibold tracking-[0.12em] text-text-muted">
+        <span className="truncate">{label}</span><span className="shrink-0 text-accent/80">{icon}</span>
+      </span>
+      <span className="mt-1.5 flex min-h-7 items-baseline gap-2">
+        <span className="truncate text-xl font-bold tabular-nums text-text-primary">{value}</span>
+        <span className={`min-w-[3ch] shrink-0 text-right text-[11px] font-semibold tabular-nums ${delta > 0 ? 'text-accent' : delta < 0 ? 'text-warning' : 'text-text-muted'}`}>{deltaLabel}</span>
+      </span>
+    </button>
+  )
+}
 
 function normalizeConfigDraft(item: DashboardGridItem): DashboardWidgetConfig {
   return parseDashboardWidgetConfig(item.widgetId, item.config)
@@ -35,23 +83,27 @@ function DashboardDisabledPanel({
   error: string | null
   onEnable: () => void
 }) {
+  const { t } = useT()
+
   return (
     <div className="h-full overflow-auto bg-surface-950 p-4" data-testid="dashboard-disabled-page">
-      <div className="rounded-lg border border-warning/50 bg-warning/10 p-5">
-        <h2 className="text-sm font-semibold uppercase tracking-[0.2em] text-warning">Dashboard feature disabled</h2>
-        <p className="mt-2 text-sm text-text-secondary">
-          `R8.B.dashboard.grid` 已通过真实 feature flag 关闭。Dashboard 路由保持存在，但不会挂载 react-grid-layout 或任何 widget 轮询。
-        </p>
+      <div className="relative overflow-hidden rounded-xl border border-warning/40 bg-surface-900 p-6 shadow-lg shadow-black/10">
+        <div className="pointer-events-none absolute inset-0 deco-diagonal opacity-10" />
+        <div className="relative">
+          <GridIcon className="mb-4 text-warning" size={24} />
+          <h2 className="text-base font-semibold tracking-[0.04em] text-text-primary">{t('dashboard.paused.title')}</h2>
+          <p className="mt-2 max-w-xl text-sm leading-6 text-text-secondary">{t('dashboard.paused.description')}</p>
         <button
-          className="mt-4 rounded border border-warning/60 px-4 py-2 text-sm text-warning hover:bg-warning/10 disabled:opacity-60"
+          className="mt-5 rounded border border-warning/60 bg-warning/10 px-4 py-2 text-sm font-semibold text-warning hover:bg-warning/15 disabled:opacity-60"
           data-testid="dashboard-feature-enable"
           disabled={busy}
           onClick={onEnable}
           type="button"
         >
-          启用 Dashboard Grid
+          {t('dashboard.paused.restore')}
         </button>
         {error ? <div className="mt-3 text-xs text-danger" data-testid="dashboard-feature-error">{error}</div> : null}
+        </div>
       </div>
     </div>
   )
@@ -68,6 +120,7 @@ function DashboardWidgetConfigEditor({
   onClose: () => void
   onSave: (widgetInstanceId: string, config: DashboardWidgetConfig) => void
 }) {
+  const { t } = useT()
   const definition = getDashboardWidgetConfigDefinition(item.widgetId)
   const [draft, setDraft] = useState<DashboardWidgetConfig>(() => normalizeConfigDraft(item))
 
@@ -83,19 +136,19 @@ function DashboardWidgetConfigEditor({
     <div className="mb-4 rounded-lg border border-accent/50 bg-surface-900 p-4" data-testid="dashboard-widget-config-editor">
       <div className="mb-3 flex items-start justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold tracking-[0.05em] text-text-primary">{definition.title}</h3>
-          <p className="mt-1 text-xs text-text-muted">实例：{item.i}；配置通过 dashboard:save-layout 持久化。</p>
+          <h3 className="text-sm font-semibold tracking-[0.05em] text-text-primary">{definition.titleKey ? t(definition.titleKey, definition.title) : definition.title}</h3>
+          <p className="mt-1 text-xs text-text-muted">{t('dashboard.config.hint')}</p>
         </div>
         <button className="rounded border border-surface-600 px-3 py-1.5 text-xs text-text-muted hover:border-accent hover:text-accent" onClick={onClose} type="button">
-          关闭
+          {t('common.close')}
         </button>
       </div>
 
       <div className="grid gap-3 md:grid-cols-2">
         {definition.fields.map(field => (
           <label className="flex flex-col gap-1.5 rounded border border-surface-700 bg-surface-950/60 p-3" key={field.key}>
-            <span className="block text-xs font-semibold tracking-[0.05em] text-text-secondary">{field.label}</span>
-            <span className="block text-[11px] text-text-muted">{field.description}</span>
+            <span className="block text-xs font-semibold tracking-[0.05em] text-text-secondary">{field.labelKey ? t(field.labelKey, field.label) : field.label}</span>
+            <span className="block text-[11px] text-text-muted">{field.descriptionKey ? t(field.descriptionKey, field.description) : field.description}</span>
             {field.kind === 'number' ? (
               <input
                 className="w-full rounded border border-surface-600 bg-surface-900 px-2 py-1.5 text-sm text-text-primary"
@@ -123,7 +176,7 @@ function DashboardWidgetConfigEditor({
                 value={String(draft[field.key] ?? field.defaultValue)}
               >
                 {(field.options ?? []).map(option => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
+                  <option key={option.value} value={option.value}>{option.labelKey ? t(option.labelKey, option.label) : option.label}</option>
                 ))}
               </select>
             )}
@@ -139,14 +192,80 @@ function DashboardWidgetConfigEditor({
           onClick={() => onSave(item.i, parseDashboardWidgetConfig(item.widgetId, draft))}
           type="button"
         >
-          保存配置
+          {t('common.save')}
         </button>
       </div>
     </div>
   )
 }
 
-export function Dashboard() {
+function DashboardResponsiveGrid({
+  layout,
+  widgetItems,
+  updateFromGrid,
+  onConfigure,
+  onMorphToDrawer
+}: {
+  layout: DashboardLayout
+  widgetItems: DashboardGridItem[]
+  updateFromGrid: (layouts: ResponsiveLayouts<DashboardBreakpoint>) => Promise<void>
+  onConfigure: (widgetInstanceId: string) => void
+  onMorphToDrawer: (widgetInstanceId: string, slot: 'right' | 'bottom') => Promise<void>
+}) {
+  const [activeBreakpoint, setActiveBreakpoint] = useState<DashboardBreakpoint>('md')
+  const gridLayouts = useMemo(() => toReactGridLayouts(layout), [layout])
+  const displayLayouts = useMemo(
+    () => clampLayoutsForBreakpoint(gridLayouts, activeBreakpoint),
+    [gridLayouts, activeBreakpoint]
+  )
+  const { width, containerRef, mounted } = useContainerWidth({ measureBeforeMount: true })
+
+  const handleLayoutChange = useCallback((_current: unknown, allLayouts: ResponsiveLayouts<DashboardBreakpoint>) => {
+    void updateFromGrid(allLayouts)
+  }, [updateFromGrid])
+
+  const handleBreakpointChange = useCallback((breakpoint: DashboardBreakpoint, _cols: number) => {
+    setActiveBreakpoint(breakpoint)
+  }, [])
+
+  return (
+    <div
+      className="min-w-0 w-full max-w-full overflow-hidden"
+      data-testid="dashboard-grid-container"
+      ref={containerRef as unknown as LegacyRef<HTMLDivElement>}
+    >
+      {mounted ? (
+        <Responsive
+          breakpoints={DASHBOARD_BREAKPOINT_WIDTHS}
+          className="dashboard-grid"
+          cols={DASHBOARD_COLS}
+          containerPadding={layout.containerPadding}
+          dragConfig={{ enabled: true, bounded: false, handle: '.widget-drag-handle', cancel: 'button', threshold: 3 }}
+          layouts={displayLayouts}
+          margin={layout.margin}
+          onBreakpointChange={handleBreakpointChange}
+          onLayoutChange={handleLayoutChange}
+          resizeConfig={{ enabled: true, handles: ['se'] }}
+          rowHeight={layout.rowHeight}
+          width={width}
+        >
+          {widgetItems.map(item => (
+            <div className="min-h-0 min-w-0 overflow-hidden" data-testid={`dashboard-grid-item-${item.i}`} key={item.i}>
+              <WidgetHost
+                item={item}
+                onConfigure={onConfigure}
+                onMorphToDrawer={(widgetInstanceId, slot) => { void onMorphToDrawer(widgetInstanceId, slot) }}
+              />
+            </div>
+          ))}
+        </Responsive>
+      ) : null}
+    </div>
+  )
+}
+
+export function Dashboard({ onContentReady, onRequestClose }: DetachableViewProps = {}) {
+  const { t } = useT()
   const {
     layout,
     presets,
@@ -163,27 +282,26 @@ export function Dashboard() {
   const [featureError, setFeatureError] = useState<string | null>(null)
   const [editingWidgetId, setEditingWidgetId] = useState<string | null>(null)
   const [configSaving, setConfigSaving] = useState(false)
-  const [activeBreakpoint, setActiveBreakpoint] = useState<DashboardBreakpoint>('md')
-  const gridLayouts = useMemo(() => toReactGridLayouts(layout), [layout])
-  const displayLayouts = useMemo(
-    () => clampLayoutsForBreakpoint(gridLayouts, activeBreakpoint),
-    [gridLayouts, activeBreakpoint]
-  )
+  useWorkbenchRetention(editingWidgetId !== null || configSaving)
+  const summary = useScannerStore(state => state.summary)
+  const summaryDelta = useScannerStore(state => state.summaryDelta)
+  const scannerInitStatus = useScannerStore(state => state.initStatus)
   const widgetItems = layout.layouts.md
   const editingItem = useMemo(
     () => widgetItems.find(item => item.i === editingWidgetId) ?? null,
     [editingWidgetId, widgetItems]
   )
-  const { width, containerRef, mounted } = useContainerWidth()
-
-  const handleLayoutChange = useCallback((_current: unknown, allLayouts: ResponsiveLayouts<DashboardBreakpoint>) => {
-    void updateFromGrid(allLayouts)
-  }, [updateFromGrid])
-
-  const handleBreakpointChange = useCallback((breakpoint: DashboardBreakpoint, _cols: number) => {
-    setActiveBreakpoint(breakpoint)
-  }, [])
-
+  const orderedPresets = useMemo(
+    () => DASHBOARD_PRESET_ORDER.filter(preset => presets.includes(preset)),
+    [presets]
+  )
+  const scannerStatusKey: TranslationKey = scannerInitStatus === 'ready'
+    ? 'dashboard.status.ready'
+    : scannerInitStatus === 'partial'
+      ? 'dashboard.status.partial'
+      : scannerInitStatus === 'error'
+        ? 'dashboard.status.error'
+        : 'dashboard.status.loading'
   const refreshFeatureFlag = useCallback(async () => {
     const bridge = window.devhub?.r8?.integrations
     if (!bridge?.getFlag) {
@@ -249,6 +367,13 @@ export function Dashboard() {
     return () => window.removeEventListener('devhub:dashboard-apply-layout', handler)
   }, [applyPreset])
 
+  useEffect(() => {
+    const scannerReady = scannerInitStatus === 'ready' || scannerInitStatus === 'partial'
+    if (featureEnabled === false || (featureEnabled === true && scannerReady && !loading && !error)) {
+      onContentReady?.()
+    }
+  }, [error, featureEnabled, loading, onContentReady, scannerInitStatus])
+
   if (featureEnabled === false) {
     return (
       <DashboardDisabledPanel
@@ -262,44 +387,76 @@ export function Dashboard() {
   if (featureEnabled === null) {
     return (
       <div className="h-full overflow-auto bg-surface-950 p-4" data-testid="dashboard-feature-loading">
-        <div className="rounded border border-surface-700 bg-surface-900 px-3 py-2 text-xs text-text-muted">
-          正在读取 `R8.B.dashboard.grid` feature flag
+        <div className="relative overflow-hidden rounded-xl border border-surface-700 bg-surface-900 px-4 py-5 text-sm text-text-muted">
+          <div className="pointer-events-none absolute inset-0 deco-diagonal opacity-10" />
+          <span className="relative inline-flex items-center gap-2"><span className="h-2 w-2 animate-pulse rounded-full bg-accent" />{t('dashboard.preparing')}</span>
         </div>
       </div>
     )
   }
 
-  return (
-    <div className="h-full overflow-y-auto overflow-x-hidden bg-surface-950 p-4" data-testid="dashboard-page">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-700 bg-surface-900/80 p-3">
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold uppercase tracking-[0.2em] text-text-primary">R8 Dashboard</h2>
-          <p className="mt-1 truncate text-xs text-text-muted">拖拽、缩放和预设持久化使用真实 dashboard IPC；主监控三栏保持不变。</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            className="rounded border border-warning/50 px-3 py-1.5 text-xs uppercase tracking-[0.12em] whitespace-nowrap text-warning hover:bg-warning/10 disabled:opacity-60"
-            data-testid="dashboard-feature-disable"
-            disabled={featureBusy || featureEnabled === null}
-            onClick={() => { void setDashboardFeatureFlag(false) }}
-            type="button"
+  const content = (
+    <div className="h-full overflow-y-auto overflow-x-hidden bg-surface-950 p-3 sm:p-4" data-dashboard-preset={layout.name} data-testid="dashboard-page">
+      <section className="relative mb-4 overflow-hidden rounded-xl border border-accent/30 bg-surface-900/95 shadow-lg shadow-black/15" data-testid="dashboard-overview">
+        <div className="pointer-events-none absolute inset-0 deco-diagonal opacity-10" />
+        <div className="pointer-events-none absolute -right-12 -top-20 h-48 w-48 rotate-12 border-l-[18px] border-accent/15" />
+        <div className="relative p-4 sm:p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-[10px] font-bold uppercase tracking-[0.22em] text-accent">{t('dashboard.eyebrow')}</p>
+              <h2 className="mt-1 text-xl font-bold tracking-[-0.02em] text-text-primary sm:text-2xl">{t('dashboard.title')}</h2>
+              <p className="mt-1 max-w-2xl text-xs leading-5 text-text-muted sm:text-sm">{t('dashboard.subtitle')}</p>
+            </div>
+            <div className={`inline-flex shrink-0 items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-semibold ${scannerInitStatus === 'error' ? 'border-danger/50 bg-danger/10 text-danger' : scannerInitStatus === 'partial' ? 'border-warning/50 bg-warning/10 text-warning' : 'border-accent/40 bg-accent/10 text-accent'}`} data-testid="dashboard-live-status">
+              <span className={`h-2 w-2 rounded-full ${scannerInitStatus === 'ready' ? 'bg-accent' : scannerInitStatus === 'error' ? 'bg-danger' : 'bg-warning'}`} />
+              {t(scannerStatusKey)}
+            </div>
+          </div>
+
+          <div
+            className="mt-4 grid gap-2"
+            data-testid="dashboard-overview-metrics"
+            style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(16rem, 100%), 1fr))' }}
           >
-            禁用 Grid
-          </button>
-          {presets.map(preset => (
-            <button
-              className={`rounded border px-3 py-1.5 text-xs uppercase tracking-[0.12em] whitespace-nowrap ${layout.name === preset ? 'border-accent text-accent' : 'border-surface-600 text-text-muted hover:border-accent hover:text-accent'}`}
-              data-testid={`dashboard-preset-${preset}`}
-              key={preset}
-              onClick={() => { void applyPreset(preset) }}
-              type="button"
-            >
-              {preset}
-            </button>
-          ))}
-          <PanelDetachButton surface="dashboard" />
+            <DashboardMetric delta={summaryDelta.processCount} icon={<ProcessIcon size={14} />} label={t('monitor.tab.process')} monitorTab="process" value={summary.processCount} />
+            <DashboardMetric delta={summaryDelta.activePortCount} icon={<PortIcon size={14} />} label={t('monitor.tab.port')} monitorTab="port" value={summary.activePortCount} />
+            <DashboardMetric delta={summaryDelta.windowCount} icon={<WindowIcon size={14} />} label={t('monitor.tab.window')} monitorTab="window" value={summary.windowCount} />
+            <DashboardMetric delta={summaryDelta.aiToolCount} icon={<AIIcon size={14} />} label={t('monitor.tab.ai')} monitorTab="ai-task" value={summary.aiToolCount} />
+          </div>
+
+          <div className="mt-4 grid gap-3 border-t border-surface-700/80 pt-3" data-testid="dashboard-layout-controls">
+            <div className="grid gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-text-muted">{t('dashboard.layout')}</span>
+              <div
+                className="grid min-w-0 grid-cols-2 gap-2"
+                data-testid="dashboard-layout-presets"
+              >
+                {orderedPresets.map(preset => (
+                  <button
+                    aria-pressed={layout.name === preset}
+                    className={`min-h-11 w-full rounded-md border px-3 py-2 text-center text-xs font-semibold transition-colors ${layout.name === preset ? 'border-accent bg-accent/10 text-accent shadow-sm' : 'border-surface-600 bg-surface-950/40 text-text-secondary hover:border-accent/70 hover:bg-surface-800 hover:text-text-primary'}`}
+                    data-testid={`dashboard-preset-${preset}`}
+                    key={preset}
+                    onClick={() => { void applyPreset(preset) }}
+                    type="button"
+                  >
+                    {DASHBOARD_PRESET_LABEL_KEYS[preset] ? t(DASHBOARD_PRESET_LABEL_KEYS[preset]) : preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="grid min-w-0" data-testid="dashboard-layout-actions">
+              <PanelDetachButton
+                ariaLabel={t('dashboard.actions.detach')}
+                className="inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-md border border-surface-600 bg-surface-900 px-3 py-2 text-sm font-semibold text-text-secondary transition-colors hover:border-accent hover:bg-accent/10 hover:text-accent"
+                label={t('dashboard.actions.detach')}
+                surface="dashboard"
+                title={t('dashboard.actions.detach')}
+              />
+            </div>
+          </div>
         </div>
-      </div>
+      </section>
 
       {featureError ? (
         <div className="mb-3 rounded border border-warning/50 bg-warning/10 px-3 py-2 text-xs text-warning" data-testid="dashboard-feature-error">
@@ -315,7 +472,7 @@ export function Dashboard() {
 
       {loading ? (
         <div className="mb-3 rounded border border-surface-700 bg-surface-900 px-3 py-2 text-xs text-text-muted">
-          正在加载 dashboard layout
+          {t('dashboard.preparing')}
         </div>
       ) : null}
 
@@ -328,34 +485,24 @@ export function Dashboard() {
         />
       ) : null}
 
-      <div ref={containerRef as unknown as LegacyRef<HTMLDivElement>}>
-        {mounted ? (
-          <Responsive
-            breakpoints={DASHBOARD_BREAKPOINT_WIDTHS}
-            className="dashboard-grid"
-            cols={DASHBOARD_COLS}
-            containerPadding={layout.containerPadding}
-            dragConfig={{ enabled: true, bounded: false, handle: '.widget-drag-handle', cancel: 'button', threshold: 3 }}
-            layouts={displayLayouts}
-            margin={layout.margin}
-            onBreakpointChange={handleBreakpointChange}
-            onLayoutChange={handleLayoutChange}
-            resizeConfig={{ enabled: true, handles: ['se'] }}
-            rowHeight={layout.rowHeight}
-            width={width}
-          >
-            {widgetItems.map(item => (
-              <div data-testid={`dashboard-grid-item-${item.i}`} key={item.i}>
-                <WidgetHost
-                  item={item}
-                  onConfigure={setEditingWidgetId}
-                  onMorphToDrawer={(widgetInstanceId, slot) => { void morphWidgetToDrawer(widgetInstanceId, slot) }}
-                />
-              </div>
-            ))}
-          </Responsive>
-        ) : null}
-      </div>
+      <DashboardResponsiveGrid
+        layout={layout}
+        onConfigure={setEditingWidgetId}
+        onMorphToDrawer={morphWidgetToDrawer}
+        updateFromGrid={updateFromGrid}
+        widgetItems={widgetItems}
+      />
     </div>
+  )
+
+  if (onRequestClose) return content
+
+  return (
+    <ResizableDetailSurface
+      dockedContents
+      surface="dashboard"
+    >
+      {content}
+    </ResizableDetailSurface>
   )
 }

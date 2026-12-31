@@ -4,6 +4,7 @@ import type { ProcessInfo } from '@shared/types-extended'
 import type { ProcessTag, ProcessTreeNode as ProcessTreeNodeModel } from '@shared/schemas/r8-runtime'
 import { useProcessTree } from '../../../hooks/useProcessTree'
 import { useProcessStore } from '../../../stores/processStore'
+import { useT } from '../../../hooks/useT'
 import { flattenTree, ProcessTreeNode } from './ProcessTreeNode'
 
 function withLazyChildren(node: ProcessTreeNodeModel, lazyChildrenByPid: Map<number, ProcessTreeNodeModel[]>): ProcessTreeNodeModel {
@@ -37,6 +38,7 @@ export function ProcessTreeView({
   onShowDetail: (pid: number) => void
   getProcessTag?: (process: ProcessInfo) => ProcessTag | undefined
 }) {
+  const { t } = useT()
   const parentRef = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
   const [lazyChildrenByPid, setLazyChildrenByPid] = useState<Map<number, ProcessTreeNodeModel[]>>(new Map())
@@ -88,15 +90,15 @@ export function ProcessTreeView({
   }
 
   return (
-    <div className="h-full overflow-hidden" data-testid="process-tree">
-      <div className="grid grid-cols-[minmax(240px,1fr)_120px_90px_120px_96px] gap-3 border-b border-surface-700 bg-surface-900 px-3 py-2 text-[10px] uppercase tracking-[0.16em] text-text-muted">
-        <span>进程树</span>
-        <span>标签</span>
+    <div className="flex h-full flex-col overflow-hidden" data-testid="process-tree">
+      <div className="grid shrink-0 grid-cols-[minmax(240px,1fr)_120px_90px_120px_96px] gap-3 border-b border-surface-700 bg-surface-900 px-3 py-2 text-[10px] uppercase tracking-[0.16em] text-text-muted">
+        <span className="border-l-2 border-accent pl-2 text-text-primary">{t('settings.process.views.tree', 'Process tree')}</span>
+        <span>{t('settings.process.columns.tag', 'Tag')}</span>
         <span>PID</span>
         <span>RSS</span>
         <span>CPU/AI</span>
       </div>
-      <div ref={parentRef} className="h-[calc(100%-33px)] overflow-auto">
+      <div ref={parentRef} className="min-h-0 flex-1 overflow-auto">
         <div style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}>
           {virtualizer.getVirtualItems().map(virtualRow => {
             const node = rows[virtualRow.index]

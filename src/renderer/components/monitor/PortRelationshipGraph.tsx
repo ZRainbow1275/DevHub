@@ -38,6 +38,7 @@ import dagre from '@dagrejs/dagre'
 import { useProcessStore } from '../../stores/processStore'
 import { usePortStore } from '../../stores/portStore'
 import { useWindowStore } from '../../stores/windowStore'
+import { useT } from '../../hooks/useT'
 import { FlowPortNode, type FlowPortNodeData } from './topology/FlowPortNode'
 import { FlowProcessNode, type FlowProcessNodeData } from './topology/FlowProcessNode'
 import { FlowWindowNode, type FlowWindowNodeData } from './topology/FlowWindowNode'
@@ -45,6 +46,12 @@ import { FlowEdge, type FlowEdgeData } from './topology/FlowEdge'
 import { NetworkIcon, SearchIcon } from '../icons'
 
 import type { ProcessInfo, PortInfo, WindowInfo } from '@shared/types-extended'
+import type { PortDetailTarget } from '@shared/schemas/r8-runtime'
+import {
+  createPortTopologyNodeId,
+  createPortTopologyScopeTargetId,
+  portTopologyTargetOwnerIsCurrent,
+} from '@shared/topology/scope'
 
 // ============ Relationship Types ============
 
@@ -53,6 +60,16 @@ export const PORT_RELATIONSHIP_DEPTH_MAX = 3
 
 type PortRelationshipDepth = 1 | 2 | 3
 type RelationshipKind = 'owns' | 'connects'
+
+interface FlowRelationshipLabels {
+  owns: string
+  connects: string
+}
+
+const DEFAULT_RELATIONSHIP_LABELS: FlowRelationshipLabels = {
+  owns: 'owns',
+  connects: 'connects',
+}
 
 interface RelationshipMetadata extends Record<string, unknown> {
   relationshipDepth: PortRelationshipDepth
@@ -228,6 +245,10 @@ function buildRemoteNodeId(foreignAddress: string): string {
   return `remote-${normalized || 'unknown'}`
 }
 
+function buildPortNodeId(port: Pick<PortInfo, 'port' | 'pid' | 'protocol' | 'localAddress'>): string {
+  return createPortTopologyNodeId(port)
+}
+
 function countNodesByType(nodes: PortRelationshipNode[]): Omit<FlowGraphData, 'nodes' | 'edges'> {
   return {
     portCount: nodes.filter((node) => node.type === 'flowPort').length,
@@ -273,6 +294,7 @@ export function buildFlowData(
   windows: WindowInfo[],
   searchQuery: string,
   maxDepth: number = PORT_RELATIONSHIP_DEPTH_MAX,
+  relationshipLabels: FlowRelationshipLabels = DEFAULT_RELATIONSHIP_LABELS,
 ): FlowGraphData {
   const nodes: PortRelationshipNode[] = []
   const edges: PortRelationshipEdge[] = []
@@ -314,7 +336,7 @@ export function buildFlowData(
   const includedPortKeys = new Set<string>()
   const includedRemoteNodeIds = new Set<string>()
   for (const port of ports) {
-    const portKey = `port-${port.port}-${port.pid}`
+    const portKey = buildPortNodeId(port)
     if (!matchesQuery([
       String(port.port),
       port.processName,
@@ -352,7 +374,7 @@ export function buildFlowData(
     if (processMap.has(port.pid)) {
       const edgeData: PortRelationshipEdgeData = {
         edgeType: 'port-binds-process',
-        label: 'owns',
+        label: relationshipLabels.owns,
         relationshipKind: 'owns',
         relationshipDepth: 1,
         sourceKind: 'port',
@@ -394,7 +416,7 @@ export function buildFlowData(
 
       const edgeData: PortRelationshipEdgeData = {
         edgeType: 'port-external',
-        label: 'connects',
+        label: relationshipLabels.connects,
         relationshipKind: 'connects',
         relationshipDepth: 3,
         sourceKind: 'port',
@@ -427,7 +449,7 @@ export function buildFlowData(
     ])) {
       // If there's a search query, check if this process has any matching ports/windows
       const hasMatchingPort = ports.some(
-        p => p.pid === pid && includedPortKeys.has(`port-${p.port}-${p.pid}`)
+        p => p.pid === pid && includedPortKeys.has(buildPortNodeId(p))
       )
       if (!hasMatchingPort && !matchesQuery([proc.name, String(proc.pid)])) continue
     }
@@ -491,7 +513,7 @@ export function buildFlowData(
     // Edge: process -> window
     const edgeData: PortRelationshipEdgeData = {
       edgeType: 'process-owns-window',
-      label: '拥有',
+      label: relationshipLabels.owns,
       relationshipKind: 'owns',
       relationshipDepth: 2,
       sourceKind: 'process',
@@ -539,16 +561,24 @@ export function buildFlowData(
 // ============ Component ============
 
 interface PortRelationshipGraphProps {
-  /** Optional: Port number to focus/highlight */
-  focusPort?: number | null
+  /** Optional exact port identity to focus/highlight without same-number aliasing. */
+  focusTarget?: PortDetailTarget | null
   /** Called when user clicks a node */
-  onNodeClick?: (nodeData: { type: string; port?: number; pid?: number; hwnd?: number }) => void
+  onNodeClick?: (nodeData: {
+    type: string
+    port?: number
+    pid?: number
+    hwnd?: number
+    protocol?: string
+    localAddress?: string
+  }) => void
 }
 
 const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
-  focusPort,
+  focusTarget,
   onNodeClick,
 }: PortRelationshipGraphProps) {
+  const { t } = useT()
   const processes = useProcessStore((s) => s.processes)
   const ports = usePortStore((s) => s.ports)
   const windows = useWindowStore((s) => s.windows)
@@ -559,12 +589,17 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([] as Edge[])
   const [stats, setStats] = useState({ portCount: 0, processCount: 0, windowCount: 0, remoteCount: 0 })
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const ownsLabel = t('monitor.port.relationship.owns', 'Owns')
+  const connectsLabel = t('monitor.port.relationship.connects', 'Connects')
 
   // Debounce data updates
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current)
     debounceRef.current = setTimeout(() => {
-      const result = buildFlowData(processes, ports, windows, searchQuery, relationshipDepth)
+      const result = buildFlowData(processes, ports, windows, searchQuery, relationshipDepth, {
+        owns: ownsLabel,
+        connects: connectsLabel,
+      })
       setNodes(result.nodes)
       setEdges(result.edges)
       setStats({
@@ -577,23 +612,33 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
-  }, [processes, ports, windows, searchQuery, relationshipDepth, setNodes, setEdges])
+  }, [processes, ports, windows, searchQuery, relationshipDepth, ownsLabel, connectsLabel, setNodes, setEdges])
 
-  // Focus port: fit view to the relevant node
+  // Focus the exact tuple only while its process generation is current.
   useEffect(() => {
-    if (focusPort === null || focusPort === undefined) return
-    const portNode = nodes.find(
-      n => n.type === 'flowPort' && getNumericNodeData(n, 'port') === focusPort
-    )
-    if (portNode) {
-      setNodes((nds) =>
-        nds.map((n) => ({
-          ...n,
-          selected: n.id === portNode.id,
-        }))
-      )
-    }
-  }, [focusPort, nodes, setNodes])
+    const targetIsCurrent = focusTarget
+      ? portTopologyTargetOwnerIsCurrent(focusTarget, processes)
+      : false
+    const portNode = targetIsCurrent ? nodes.find(node => (
+      node.type === 'flowPort'
+      && getNumericNodeData(node, 'port') === focusTarget?.port
+      && (focusTarget?.owner.kind === 'process'
+        ? getNumericNodeData(node, 'pid') === focusTarget.owner.pid
+        : (getNumericNodeData(node, 'pid') ?? 1) <= 0)
+      && node.data?.protocol === focusTarget?.protocol
+      && node.data?.localAddress === focusTarget?.localAddress
+    )) : undefined
+    setNodes(current => {
+      let changed = false
+      const next = current.map(node => {
+        const selected = portNode !== undefined && node.id === portNode.id
+        if (Boolean(node.selected) === selected) return node
+        changed = true
+        return { ...node, selected }
+      })
+      return changed ? next : current
+    })
+  }, [focusTarget, nodes, processes, setNodes])
 
   const handleNodeClick = useCallback(
     (_event: React.MouseEvent, node: Node) => {
@@ -603,6 +648,8 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
         port: getNumericNodeData(node, 'port'),
         pid: getNumericNodeData(node, 'pid'),
         hwnd: getNumericNodeData(node, 'hwnd'),
+        protocol: typeof node.data?.protocol === 'string' ? node.data.protocol : undefined,
+        localAddress: typeof node.data?.localAddress === 'string' ? node.data.localAddress : undefined,
       })
     },
     [onNodeClick]
@@ -625,7 +672,8 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
       className="h-full flex flex-col bg-surface-950"
       data-testid="port-relationship-graph-root"
       data-relationship-scope="all-monitored-ports"
-      data-focus-port={focusPort ?? 'none'}
+      data-focus-port={focusTarget?.port ?? 'none'}
+      data-focus-target={focusTarget ? createPortTopologyScopeTargetId(focusTarget) : 'none'}
       data-relationship-depth={relationshipDepth}
       data-relationship-depth-range={`${PORT_RELATIONSHIP_DEPTH_MIN}-${PORT_RELATIONSHIP_DEPTH_MAX}`}
     >
@@ -635,32 +683,32 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
           className="text-xs font-bold text-text-secondary uppercase tracking-wider"
           style={{ fontFamily: 'var(--font-display)' }}
         >
-          流程图
+          {t('monitor.port.relationship.title', 'Flow graph')}
         </span>
 
         <div className="flex items-center gap-3 text-xs text-text-muted">
           <div className="flex items-center gap-1">
             <span className="w-2 h-2 radius-sm" style={{ backgroundColor: '#22c55e' }} />
-            <span>端口: <span className="text-text-primary font-bold">{stats.portCount}</span></span>
+            <span>{t('monitor.port.relationship.ports', 'Ports')}: <span className="text-text-primary font-bold">{stats.portCount}</span></span>
           </div>
           <div className="flex items-center gap-1">
             <span className="w-2 h-2 radius-sm" style={{ backgroundColor: '#c9a227' }} />
-            <span>进程: <span className="text-text-primary font-bold">{stats.processCount}</span></span>
+            <span>{t('monitor.port.relationship.processes', 'Processes')}: <span className="text-text-primary font-bold">{stats.processCount}</span></span>
           </div>
           <div className="flex items-center gap-1">
             <span className="w-2 h-2 radius-sm" style={{ backgroundColor: '#6b7d8a' }} />
-            <span>窗口: <span className="text-text-primary font-bold">{stats.windowCount}</span></span>
+            <span>{t('monitor.port.relationship.windows', 'Windows')}: <span className="text-text-primary font-bold">{stats.windowCount}</span></span>
           </div>
           <div className="flex items-center gap-1">
             <span className="w-2 h-2 radius-sm" style={{ backgroundColor: '#f59e0b' }} />
-            <span>远端: <span className="text-text-primary font-bold">{stats.remoteCount}</span></span>
+            <span>{t('monitor.port.relationship.remotes', 'Remotes')}: <span className="text-text-primary font-bold">{stats.remoteCount}</span></span>
           </div>
         </div>
 
         <div className="flex-1" />
 
         <label className="flex items-center gap-2 text-xs text-text-muted">
-          <span>深度</span>
+          <span>{t('monitor.port.relationship.depth', 'Depth')}</span>
           <input
             type="range"
             min={PORT_RELATIONSHIP_DEPTH_MIN}
@@ -668,7 +716,7 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
             step={1}
             value={relationshipDepth}
             onChange={(event) => setRelationshipDepth(clampRelationshipDepth(Number(event.target.value)))}
-            aria-label="关系视图节点深度"
+            aria-label={t('monitor.port.relationship.depthAria', 'Relationship graph node depth')}
             data-testid="port-relationship-depth-slider"
             className="w-24 accent-[var(--color-accent)]"
           />
@@ -683,7 +731,7 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
         <div className="relative">
           <input
             type="text"
-            placeholder="搜索 PID/端口/窗口标题..."
+            placeholder={t('monitor.port.relationship.searchPlaceholder', 'Search PID, port, or window title...')}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="input-sm w-48 pl-8 text-xs"
@@ -705,12 +753,12 @@ const PortRelationshipGraphInner = memo(function PortRelationshipGraphInner({
               className="text-lg font-bold text-text-primary mb-2 uppercase tracking-wider"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              暂无流程数据
+              {t('monitor.port.relationship.emptyTitle', 'No flow data')}
             </h3>
             <p className="text-text-muted text-sm">
               {searchQuery
-                ? '未找到匹配结果,请调整搜索条件'
-                : '启动服务后可查看端口关系图'}
+                ? t('monitor.port.relationship.emptySearch', 'No matches found. Adjust the search criteria.')
+                : t('monitor.port.relationship.emptyDefault', 'Start a service to view its port relationship graph.')}
             </p>
           </div>
         ) : (

@@ -7,10 +7,45 @@ import { ContextMenu } from '../ui/ContextMenu'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { ThemeDecoration } from '../ui/ThemeDecoration'
 import { ProjectTypeBadge } from './ProjectTypeBadge'
+import { Icon } from '../icon/Icon'
+import { useT } from '../../hooks/useT'
 import { PlayIcon, StopIcon, FolderIcon, CopyIcon, TagIcon, TrashIcon, GitBranchIcon, EyeIcon, CodeIcon, ExternalLinkIcon, TerminalIcon, ChevronDownIcon, GroupIcon } from '../icons'
 
 const isElectron = typeof window !== 'undefined' && window.devhub !== undefined
 const PROJECT_DRAG_MIME = 'application/x-devhub-project'
+const PROJECT_GIT_REFRESH_MS = 120_000
+const projectGitRefreshListeners = new Set<() => void>()
+let projectGitRefreshTimer: number | null = null
+
+function subscribeProjectGitRefresh(listener: () => void): () => void {
+  projectGitRefreshListeners.add(listener)
+  if (projectGitRefreshTimer === null) {
+    projectGitRefreshTimer = window.setInterval(() => {
+      for (const refresh of projectGitRefreshListeners) refresh()
+    }, PROJECT_GIT_REFRESH_MS)
+  }
+  return () => {
+    projectGitRefreshListeners.delete(listener)
+    if (projectGitRefreshListeners.size === 0 && projectGitRefreshTimer !== null) {
+      window.clearInterval(projectGitRefreshTimer)
+      projectGitRefreshTimer = null
+    }
+  }
+}
+
+const PROJECT_TYPE_ICON_TOKEN: Record<Project['projectType'], string> = {
+  npm: 'brand:Npm',
+  pnpm: 'brand:Pnpm',
+  yarn: 'brand:Yarn',
+  venv: 'brand:Python',
+  conda: 'brand:Anaconda',
+  poetry: 'brand:Poetry',
+  rust: 'brand:Rust',
+  go: 'brand:Go',
+  'java-maven': 'brand:ApacheMaven',
+  'java-gradle': 'brand:Gradle',
+  unknown: 'lucide:Folder'
+}
 
 interface ProjectCardProps {
   project: Project
@@ -52,8 +87,9 @@ export const ProjectCard = memo(function ProjectCard({
   const [assignGroupPos, setAssignGroupPos] = useState<{ x: number; y: number } | null>(null)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [gitInfo, setGitInfo] = useState<GitInfo | null>(null)
+  const { t } = useT()
 
-  // Fetch git info on mount and periodically
+  // Cards share one timer; preload coalesces the same-tick reads into bounded batches.
   useEffect(() => {
     if (!isElectron) return
 
@@ -65,10 +101,10 @@ export const ProjectCard = memo(function ProjectCard({
     }
 
     fetchGitInfo()
-    const interval = setInterval(fetchGitInfo, 120000)
+    const unsubscribeRefresh = subscribeProjectGitRefresh(fetchGitInfo)
     return () => {
       active = false
-      clearInterval(interval)
+      unsubscribeRefresh()
     }
   }, [project.path])
 
@@ -121,27 +157,27 @@ export const ProjectCard = memo(function ProjectCard({
 
   const projectOpenMenuItems = [
     {
-      label: '在 VS Code 打开',
+      label: t('project.card.openVsCode'),
       icon: <CodeIcon size={16} />,
       onClick: () => onOpenIn('vscode' satisfies ProjectOpenTarget)
     },
     {
-      label: '在 Cursor 打开',
+      label: t('project.card.openCursor'),
       icon: <CodeIcon size={16} />,
       onClick: () => onOpenIn('cursor' satisfies ProjectOpenTarget)
     },
     {
-      label: '在资源管理器打开',
+      label: t('project.card.openExplorer'),
       icon: <FolderIcon size={16} />,
       onClick: onOpenFolder
     },
     {
-      label: '在终端打开',
+      label: t('project.card.openTerminal'),
       icon: <TerminalIcon size={16} />,
       onClick: () => onOpenIn('terminal' satisfies ProjectOpenTarget)
     },
     {
-      label: '复制路径',
+      label: t('project.card.copyPath'),
       icon: <CopyIcon size={16} />,
       onClick: onCopyPath
     }
@@ -149,24 +185,26 @@ export const ProjectCard = memo(function ProjectCard({
 
   const contextMenuItems = [
     {
-      label: isRunning ? '停止' : '启动',
+      label: isRunning ? t('project.card.stop') : t('project.card.start'),
       icon: isRunning ? <StopIcon size={16} /> : <PlayIcon size={16} />,
       onClick: () => isRunning ? onStop() : onStart(project.defaultScript)
     },
     ...(onShowDetail ? [{
-      label: '项目详情',
+      label: t('project.card.details'),
       icon: <EyeIcon size={16} />,
       onClick: onShowDetail
     }] : []),
     { label: '', onClick: () => {}, divider: true },
     ...projectOpenMenuItems,
     {
-      label: '管理标签',
+      label: t('project.card.manageTags'),
       icon: <TagIcon size={16} />,
       onClick: onManageTags
     },
     ...(onAssignGroup ? [{
-      label: project.group ? `分配到分组... (当前: ${project.group})` : '分配到分组...',
+      label: project.group
+        ? t('project.card.assignGroupCurrent').replace('{{group}}', project.group)
+        : t('project.card.assignGroup'),
       icon: <GroupIcon size={16} />,
       onClick: () => {
         // Reopen at the same anchor as the parent context menu
@@ -178,7 +216,7 @@ export const ProjectCard = memo(function ProjectCard({
     }] : []),
     { label: '', onClick: () => {}, divider: true },
     {
-      label: '删除项目',
+      label: t('project.card.delete'),
       icon: <TrashIcon size={16} />,
       onClick: () => setShowDeleteConfirm(true),
       danger: true,
@@ -189,7 +227,7 @@ export const ProjectCard = memo(function ProjectCard({
   const assignGroupMenuItems = onAssignGroup
     ? [
         {
-          label: '无 (移出分组)',
+          label: t('project.card.noGroup'),
           icon: <GroupIcon size={16} />,
           onClick: () => onAssignGroup(undefined),
           disabled: !project.group
@@ -198,7 +236,9 @@ export const ProjectCard = memo(function ProjectCard({
           ? [{ label: '', onClick: () => {}, divider: true }]
           : []),
         ...(availableGroups ?? []).map((groupName) => ({
-          label: groupName === project.group ? `${groupName} (当前)` : groupName,
+          label: groupName === project.group
+            ? t('project.card.current').replace('{{group}}', groupName)
+            : groupName,
           icon: <GroupIcon size={16} />,
           onClick: () => onAssignGroup(groupName),
           disabled: groupName === project.group
@@ -210,17 +250,25 @@ export const ProjectCard = memo(function ProjectCard({
   const quickScripts = project.scripts.filter(s =>
     ['dev', 'build', 'test', 'start', 'serve', 'lint'].includes(s)
   ).slice(0, 3)
+  const statusLabel = isRunning
+    ? t('project.card.running')
+    : isError
+      ? t('project.card.error')
+      : t('project.card.stopped')
 
   return (
     <>
       <div
         role="button"
-        aria-label={`${project.name} 项目卡片${isRunning ? '，运行中' : isError ? '，异常' : '，已停止'}`}
+        aria-label={t('project.card.aria')
+          .replace('{{name}}', project.name)
+          .replace('{{status}}', statusLabel)}
         tabIndex={0}
         draggable
         onDragStart={handleDragStart}
         onClick={onSelect}
         onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             onSelect()
@@ -233,15 +281,22 @@ export const ProjectCard = memo(function ProjectCard({
           ${isRunning ? 'card-running' : ''}
           ${isError ? 'card-error' : ''}
         `}
-        style={{ minWidth: 'var(--project-card-min-width, 16rem)' }}
         data-testid="project-card"
         data-project-status={project.status}
       >
         <ThemeDecoration config={decorationConfig} position="card-background" />
-        <div className="project-card-layout relative z-10 flex items-start justify-between gap-4 flex-wrap">
+        <div className="project-card-layout relative z-10 min-w-0">
           {/* Left: Project Info */}
           <div className="project-card-main flex-1 min-w-0">
-            <div className="project-card-title-row flex items-center gap-2 min-w-0 flex-wrap">
+            <div className="project-card-title-row flex items-center gap-2 min-w-0">
+              <span
+                className="project-card-type-icon flex-shrink-0"
+                data-testid="project-type-icon"
+                data-icon-token={PROJECT_TYPE_ICON_TOKEN[project.projectType]}
+                title={project.projectType}
+              >
+                <Icon token={PROJECT_TYPE_ICON_TOKEN[project.projectType]} size={18} />
+              </span>
               {/* Status indicator */}
               <span
                 className={`project-card-status-dot w-2.5 h-2.5 flex-shrink-0 ${
@@ -261,7 +316,7 @@ export const ProjectCard = memo(function ProjectCard({
               <ProjectTypeBadge type={project.projectType} />
               {isRunning && (
                 <span className="status-badge status-badge-running flex-shrink-0 whitespace-nowrap">
-                  运行中
+                  {t('project.card.running')}
                 </span>
               )}
             </div>
@@ -313,7 +368,7 @@ export const ProjectCard = memo(function ProjectCard({
                     key={script}
                     onClick={(e) => handleQuickScript(e, script)}
                     className="text-[10px] px-2 py-0.5 font-mono bg-surface-700 text-text-secondary hover:bg-surface-600 hover:text-text-primary transition-colors border-l-2 border-surface-500 radius-sm"
-                    title={`运行 ${script}`}
+                    title={t('project.card.runScript').replace('{{script}}', script)}
                   >
                     {script}
                   </button>
@@ -323,24 +378,24 @@ export const ProjectCard = memo(function ProjectCard({
           </div>
 
           {/* Right: Actions */}
-          <div className="project-card-actions flex items-center gap-2 action-group flex-wrap flex-shrink-0">
+          <div className="project-card-actions flex items-center gap-2 action-group flex-shrink-0">
             <div className="project-card-open-split inline-flex items-stretch radius-sm">
               <button
                 onClick={handleOpenFolderClick}
                 className="px-3 py-1.5 text-xs font-medium bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors border-l-2 border-accent/60 rounded-l-sm"
-                title="在资源管理器打开"
+                title={t('project.card.openExplorer')}
                 data-testid="project-open-button"
               >
                 <span className="project-card-open-label inline-flex items-center gap-1.5 whitespace-nowrap">
                   <ExternalLinkIcon size={14} />
-                  打开
+                  {t('project.card.open')}
                 </span>
               </button>
               <button
                 onClick={handleOpenMenu}
                 className="px-1.5 py-1.5 text-xs font-medium bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors border-l border-surface-700 rounded-r-sm"
-                title="更多打开方式"
-                aria-label="更多打开方式"
+                title={t('project.card.moreOpen')}
+                aria-label={t('project.card.moreOpen')}
                 data-testid="project-open-chevron"
               >
                 <ChevronDownIcon size={12} />
@@ -355,7 +410,7 @@ export const ProjectCard = memo(function ProjectCard({
                   onShowDetail()
                 }}
                 className="btn-icon text-text-muted hover:text-accent"
-                title="项目详情"
+                title={t('project.card.details')}
               >
                 <EyeIcon size={16} />
               </button>
@@ -366,7 +421,7 @@ export const ProjectCard = memo(function ProjectCard({
               <button
                 onClick={handleToggle}
                 className="btn-icon text-error hover:bg-error/10"
-                title="停止"
+                title={t('project.card.stop')}
               >
                 <StopIcon size={18} />
               </button>
@@ -403,9 +458,9 @@ export const ProjectCard = memo(function ProjectCard({
       {/* Delete Confirmation */}
       <ConfirmDialog
         isOpen={showDeleteConfirm}
-        title="删除项目"
-        message={`确定要从列表中移除 "${project.name}" 吗？这不会删除项目文件。`}
-        confirmText="删除"
+        title={t('project.card.delete')}
+        message={t('project.card.deleteMessage').replace('{{name}}', project.name)}
+        confirmText={t('common.delete')}
         variant="danger"
         onConfirm={() => {
           setShowDeleteConfirm(false)

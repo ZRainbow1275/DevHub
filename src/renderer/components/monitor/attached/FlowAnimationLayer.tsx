@@ -1,7 +1,7 @@
 import { memo, type ReactNode } from 'react'
 import type { FlowNode, FlowRequest } from '@shared/schemas/r8-runtime'
-import { LazyMotion, domAnimation, m } from '../../../integrations'
-import type { MotionProps, Variants } from '../../../integrations'
+import { LazyMotion, domAnimation, m } from '../../../integrations/motion-bridge'
+import type { MotionProps, Variants } from '../../../integrations/motion-bridge'
 
 interface FlowAnimationLayerProps {
   node: FlowNode

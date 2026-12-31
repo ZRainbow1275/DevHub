@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   ExportDiagnosticBundleRequest,
   ExportDiagnosticBundleResponse,
@@ -8,6 +8,7 @@ import type {
   RuntimeMetricsResetScope,
   RuntimeMetricsSnapshot
 } from '@shared/observability'
+import { DEV_OBS_CHANNELS } from '@shared/observability'
 import type {
   ObservabilityExportSnapshotResponse,
   ObservabilityMetricSample,
@@ -35,7 +36,7 @@ interface UseRuntimeMetricsResult {
 }
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '获取运行时指标失败'
+  return error instanceof Error ? error.message : typeof error === 'string' ? error : '获取运行时指标失败'
 }
 
 export function useRuntimeMetrics({
@@ -49,57 +50,76 @@ export function useRuntimeMetrics({
   const [throttleReport, setThrottleReport] = useState<IpcThrottleReport | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
+  const refreshGeneration = useRef(0)
+  const inFlightRefresh = useRef<Promise<RuntimeMetricsSnapshot | null> | null>(null)
 
   const mergeSnapshot = useCallback((mainSnapshot: RuntimeMetricsSnapshot): RuntimeMetricsSnapshot => ({
     ...mainSnapshot,
     reactCommits: getReactCommitReport()
   }), [getReactCommitReport])
 
-  const refresh = useCallback(async (): Promise<RuntimeMetricsSnapshot | null> => {
+  const refresh = useCallback((): Promise<RuntimeMetricsSnapshot | null> => {
+    const generation = refreshGeneration.current
     if (!enabled || (!window.devhub?.devObs && !window.devhub?.r8?.obs)) {
       setSnapshot(null)
       setObservabilitySnapshot(null)
       setThrottleReport(null)
       setError(null)
-      return null
+      setIsRefreshing(false)
+      return Promise.resolve(null)
     }
 
+    // A slow sample is shared by interval and manual refreshes, never superseded by another poll.
+    if (inFlightRefresh.current) return inFlightRefresh.current
+
     setIsRefreshing(true)
-    try {
-      const [mainSnapshot, nextThrottleReport, nextObservabilitySnapshot] = await Promise.all([
-        window.devhub.devObs?.getRuntimeMetrics() ?? Promise.resolve(null),
-        window.devhub.devObs?.getThrottleReport() ?? Promise.resolve(null),
-        window.devhub.r8?.obs?.getSnapshot() ?? Promise.resolve(null)
-      ])
-      const merged = mainSnapshot ? mergeSnapshot(mainSnapshot) : null
-      setSnapshot(merged)
-      setThrottleReport(nextThrottleReport)
-      setObservabilitySnapshot(nextObservabilitySnapshot)
-      setError(null)
-      return merged
-    } catch (refreshError) {
-      setError(getErrorMessage(refreshError))
-      return null
-    } finally {
-      setIsRefreshing(false)
-    }
+    const pending = (async (): Promise<RuntimeMetricsSnapshot | null> => {
+      try {
+        const results = await Promise.allSettled([
+          Promise.resolve().then(() => window.devhub.devObs?.getRuntimeMetrics() ?? null),
+          Promise.resolve().then(() => window.devhub.devObs?.getThrottleReport() ?? null),
+          Promise.resolve().then(() => window.devhub.r8?.obs?.getSnapshot() ?? null)
+        ])
+        if (generation !== refreshGeneration.current) return null
+
+        const [mainResult, throttleResult, observabilityResult] = results
+        if (throttleResult.status === 'fulfilled') setThrottleReport(throttleResult.value)
+        if (observabilityResult.status === 'fulfilled') setObservabilitySnapshot(observabilityResult.value)
+        const merged = mainResult.status === 'fulfilled' && mainResult.value
+          ? mergeSnapshot(mainResult.value)
+          : null
+        if (mainResult.status === 'fulfilled') setSnapshot(merged)
+        const channels = [DEV_OBS_CHANNELS.GET_RUNTIME_METRICS, DEV_OBS_CHANNELS.GET_THROTTLE_REPORT, 'obs:get-snapshot']
+        const failures = results.flatMap((result, index) => result.status === 'rejected'
+          ? [`${channels[index]}: ${getErrorMessage(result.reason)}`]
+          : [])
+        setError(failures.length > 0 ? failures.join('\n') : null)
+        return merged
+      } catch (refreshError) {
+        if (generation === refreshGeneration.current) setError(getErrorMessage(refreshError))
+        return null
+      } finally {
+        if (generation === refreshGeneration.current) {
+          inFlightRefresh.current = null
+          setIsRefreshing(false)
+        }
+      }
+    })()
+    inFlightRefresh.current = pending
+    return pending
   }, [enabled, mergeSnapshot])
 
   useEffect(() => {
-    if (!enabled) {
-      setSnapshot(null)
-      setObservabilitySnapshot(null)
-      setThrottleReport(null)
-      setError(null)
-      return
-    }
-
     void refresh()
+    if (!enabled) return
+
     const timer = window.setInterval(() => {
       void refresh()
     }, pollIntervalMs)
 
     return () => {
+      refreshGeneration.current += 1
+      inFlightRefresh.current = null
       window.clearInterval(timer)
     }
   }, [enabled, pollIntervalMs, refresh])
@@ -108,14 +128,19 @@ export function useRuntimeMetrics({
     scopes?: readonly RuntimeMetricsResetScope[]
   ): Promise<ResetRuntimeMetricsResponse> => {
     if (!enabled || !window.devhub?.devObs) {
-      return { cleared: [] }
+      throw new Error('DEV_OBS_DISABLED')
     }
 
+    const generation = refreshGeneration.current
     const response = await window.devhub.devObs.resetMetrics(scopes)
+    if (generation !== refreshGeneration.current) return response
     if (!scopes || scopes.length === 0 || scopes.includes('all')) {
       resetReactCommitReport()
     }
 
+    // A pre-reset sample must not serve as the post-reset refresh.
+    await inFlightRefresh.current
+    if (generation !== refreshGeneration.current) return response
     await refresh()
     return response
   }, [enabled, refresh, resetReactCommitReport])

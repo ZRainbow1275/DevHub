@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ProcessHistory } from '@shared/schemas/r8-runtime'
 import type { ProcessInfo } from '@shared/types-extended'
+import i18n from '../../i18n'
 import { useProcessStore } from '../../stores/processStore'
 import { StatusBar } from './StatusBar'
 
@@ -41,7 +42,9 @@ const processHistory24h: ProcessHistory = {
 }
 
 describe('R8.B StatusBar', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('en-US')
+    document.documentElement.dataset.theme = 'warm-light'
     useProcessStore.getState().setProcesses([])
     Object.defineProperty(window, 'devhub', {
       configurable: true,
@@ -57,6 +60,7 @@ describe('R8.B StatusBar', () => {
     expect(screen.getByTestId('status-tile-cmdk')).toHaveAttribute('data-status-badge-type', 'experimental')
     // R2.3: the theme tile no longer carries the hard-coded decorative NEW badge.
     expect(screen.getByTestId('status-tile-theme')).toHaveAttribute('data-status-badge-type', 'none')
+    expect(screen.getByTestId('status-tile-theme')).toHaveTextContent('Warm Light')
   })
 
   it('dispatches the command palette event from the cmdk tile', () => {
@@ -84,7 +88,13 @@ describe('R8.B StatusBar', () => {
   })
 
   it('renders the independent process 24h sparkline widget from the real history bridge', async () => {
-    const getProcessHistory24h = vi.fn().mockResolvedValue(processHistory24h)
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+    const getProcessHistory24h = vi.fn().mockResolvedValue({
+      target: 'node.exe|d:/repo',
+      available: true,
+      revision: processHistory24h.points.at(-1)?.ts ?? 0,
+      history: processHistory24h
+    })
     Object.defineProperty(window, 'devhub', {
       configurable: true,
       value: {
@@ -111,6 +121,7 @@ describe('R8.B StatusBar', () => {
     await waitFor(() => {
       expect(screen.getByTestId('statusbar-process-history-sparkline')).toHaveAttribute('data-latest', '21')
     })
+    expect(setIntervalSpy.mock.calls.filter(([, delay]) => delay === 60_000)).toHaveLength(1)
 
     fireEvent.click(widget)
     expect(openMonitor).toHaveBeenCalledTimes(1)
@@ -120,5 +131,6 @@ describe('R8.B StatusBar', () => {
 
     window.removeEventListener('devhub:open-monitor', openMonitor)
     window.removeEventListener('devhub:monitor-navigate', monitorNavigate)
+    setIntervalSpy.mockRestore()
   })
 })

@@ -1,4 +1,5 @@
-import type { CSSProperties } from 'react'
+import { memo, type CSSProperties } from 'react'
+import i18n from '../../i18n'
 import { useIcon, useIconDefaults } from './useIcon'
 
 export interface IconProps {
@@ -12,7 +13,7 @@ export interface IconProps {
   token: string
 }
 
-export function Icon({
+export const Icon = memo(function Icon({
   className = '',
   color,
   decorative = true,
@@ -29,7 +30,7 @@ export function Icon({
   const effectiveStrokeWidth = strokeWidth ?? defaults.strokeWidth
 
   if (!decorative && !label && import.meta.env.DEV) {
-    console.warn(`Icon rendered without explicit label: ${token}`)
+    console.warn(String(i18n.t('errors.iconMissingLabel', { token })))
   }
 
   const wrapperStyle: CSSProperties = {
@@ -70,4 +71,4 @@ export function Icon({
       })}
     </span>
   )
-}
+})
