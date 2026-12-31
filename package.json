@@ -12,8 +12,8 @@
     "dev": "node --max-old-space-size=1280 --max-semi-space-size=8 ./scripts/prepare-monaco-worker.mjs && electron-vite dev",
     "build": "node --max-old-space-size=1280 --max-semi-space-size=8 ./scripts/prepare-monaco-worker.mjs && electron-vite build",
     "preview": "electron-vite preview",
-    "package": "corepack pnpm@11.13.1 run shim:build:codex && corepack pnpm@11.13.1 run rebuild:native && node ./scripts/run-electron-builder.mjs",
-    "package:win": "corepack pnpm@11.13.1 run shim:build:codex && corepack pnpm@11.13.1 run rebuild:native && node ./scripts/run-electron-builder.mjs --win",
+    "package": "corepack pnpm@11.13.1 run shim:build:codex && node ./scripts/build-windows-inventory.mjs && corepack pnpm@11.13.1 run rebuild:native && node ./scripts/run-electron-builder.mjs",
+    "package:win": "corepack pnpm@11.13.1 run shim:build:codex && node ./scripts/build-windows-inventory.mjs && corepack pnpm@11.13.1 run rebuild:native && node ./scripts/run-electron-builder.mjs --win",
     "shim:build:codex": "node ./scripts/build-codex-shim.mjs --target host",
     "shim:build:codex:all": "node ./scripts/build-codex-shim.mjs --target all",
     "shim:verify:codex": "node ./scripts/verify-codex-shim-package.mjs",
@@ -273,6 +273,15 @@
         "to": "shims",
         "filter": [
           "codex/codex-shim-${platform}-${arch}*"
+        ]
+      },
+      {
+        "from": "out",
+        "to": "helpers",
+        "filter": [
+          "devhub-process-inventory-${platform}-${arch}.exe",
+          "devhub-graphics-inputs-${platform}-${arch}.exe",
+          "devhub-resident-${platform}-${arch}.exe"
         ]
       }
     ],

@@ -1,0 +1,19 @@
+body {
+  min-height: 100vh;
+  background: var(--surface-950, #fff9ef);
+  color: var(--text-primary, #28241e);
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+
+.contrast {
+  max-width: 1000px;
+  padding: 28px clamp(20px, 5vw, 56px);
+  margin-inline: auto;
+}
+
+.contrast header { margin-bottom: 22px; }
+.contrast h1 { margin-block: 6px; font-size: 1.75rem; font-weight: 650; }
+.contrast header > p:last-child, .contrast-status { color: var(--text-muted, #595247); }
+.contrast-brand { color: var(--accent, #bd2d2a); font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; }
+.contrast-status { margin-top: 14px; min-height: 1.5em; }
+.contrast-status[role="alert"] { color: var(--accent, #bd2d2a); }
